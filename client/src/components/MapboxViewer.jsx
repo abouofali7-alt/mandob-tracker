@@ -427,9 +427,19 @@ export default function MapboxViewer({
 
     // Target Update for Smooth LERP Animation
     const prev = targetPosRef.current || { lat: newLat, lng: newLng };
-    let heading = currentRep.heading;
-    if (!heading && (prev.lat !== newLat || prev.lng !== newLng)) {
-      heading = calculateBearing(prev.lat, prev.lng, newLat, newLng);
+    const dLat = (newLat - prev.lat) * 111000;
+    const dLng = (newLng - prev.lng) * 111000 * Math.cos((prev.lat * Math.PI) / 180);
+    const distMeters = Math.sqrt(dLat * dLat + dLng * dLng);
+
+    const isMoving = speed >= 3 && distMeters >= 3.5;
+
+    let heading = lastPosRef.current?.heading || 0;
+    if (isMoving) {
+      if (currentRep.heading != null && currentRep.heading > 0) {
+        heading = currentRep.heading;
+      } else {
+        heading = calculateBearing(prev.lat, prev.lng, newLat, newLng);
+      }
     }
 
     // Update Telemetry Elements in DOM directly
@@ -440,18 +450,28 @@ export default function MapboxViewer({
         speedLabel.style.color = speed > 0 ? '#10b981' : '#94a3b8';
       }
       const chassis = carElRef.current.querySelector('.car-chassis');
-      if (chassis && heading != null) {
+      if (chassis && heading != null && isMoving) {
         chassis.style.transform = `rotate(${Math.round(heading)}deg)`;
       }
       const beams = carElRef.current.querySelectorAll('.headlight-beam');
       beams.forEach((beam) => {
-        beam.setAttribute('opacity', speed > 2 ? '0.45' : '0');
+        beam.setAttribute('opacity', isMoving && speed > 2 ? '0.45' : '0');
       });
     }
 
-    // Setup LERP parameters
+    // If vehicle is stopped or parked: Place directly without glide animation to prevent twitching!
+    if (!isMoving) {
+      if (carMarkerRef.current) {
+        carMarkerRef.current.setLngLat([newLng, newLat]);
+        lastPosRef.current = { lat: newLat, lng: newLng, heading };
+        targetPosRef.current = { lat: newLat, lng: newLng, heading };
+      }
+      return;
+    }
+
+    // Setup LERP parameters for smooth driving glide
     animStartPosRef.current = lastPosRef.current ? { ...lastPosRef.current } : { lat: prev.lat, lng: prev.lng };
-    targetPosRef.current = { lat: newLat, lng: newLng, heading: heading || 0 };
+    targetPosRef.current = { lat: newLat, lng: newLng, heading };
     animStartTimeRef.current = performance.now();
 
     if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
@@ -466,7 +486,7 @@ export default function MapboxViewer({
 
       if (carMarkerRef.current) {
         carMarkerRef.current.setLngLat([curLng, curLat]);
-        lastPosRef.current = { lat: curLat, lng: curLng };
+        lastPosRef.current = { lat: curLat, lng: curLng, heading };
       }
 
       // Smooth Auto-Follow camera

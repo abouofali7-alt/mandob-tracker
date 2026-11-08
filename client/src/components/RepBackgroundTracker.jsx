@@ -1,14 +1,20 @@
-import React, { useEffect, useRef, useState } from 'react';
+﻿import React, { useEffect, useRef, useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { api, socket } from '../services/api';
-import { Navigation, Play, Square, Compass } from 'lucide-react';
+import { Navigation, Compass, Radio, AlertTriangle } from 'lucide-react';
+
+function calculateDistanceMeters(lat1, lng1, lat2, lng2) {
+  const dLat = (lat2 - lat1) * 111000;
+  const dLng = (lng2 - lng1) * 111000 * Math.cos((lat1 * Math.PI) / 180);
+  return Math.sqrt(dLat * dLat + dLng * dLng);
+}
 
 export default function RepBackgroundTracker() {
   const { user } = useAuth();
   const [activeTrip, setActiveTrip] = useState(null);
-  const [isSimulating, setIsSimulating] = useState(false);
   const [lastCoords, setLastCoords] = useState(null);
-  const simIntervalRef = useRef(null);
+  const [gpsAccuracy, setGpsAccuracy] = useState(null);
+  const [gpsError, setGpsError] = useState(null);
 
   // Check for active trip
   const checkTrip = async () => {
@@ -42,39 +48,51 @@ export default function RepBackgroundTracker() {
 
   const lastSentTimeRef = useRef(0);
   const lastSentPosRef = useRef(null);
+  const lastValidHeadingRef = useRef(0);
 
-  // Real GPS Sender helper with 1.8s throttling & stationary deadband filter
-  const sendLocation = (lat, lng, speed = 0, heading = null) => {
+  // Real GPS Sender with stationary deadband & accuracy filtering
+  const sendLocation = (lat, lng, speed = 0, heading = null, accuracy = 0) => {
     if (!user || !activeTrip || activeTrip.status !== 'in_progress') return;
     const now = Date.now();
+    // 1.8s throttle
     if (now - lastSentTimeRef.current < 1800) return;
 
     const numLat = Number(lat);
     const numLng = Number(lng);
     const numSpeed = Number(speed || 0);
 
-    // Filter stationary GPS jitter: if moved < 7m and speed < 3 km/h, skip jitter spam
+    // Filter stationary GPS jitter:
+    // If the vehicle is practically stopped (< 3 km/h) and has moved less than 6 meters,
+    // do NOT send a moving coordinate update so the car on the admin map stays 100% frozen!
     if (lastSentPosRef.current) {
       const prev = lastSentPosRef.current;
-      const dLat = (numLat - prev.lat) * 111000;
-      const dLng = (numLng - prev.lng) * 111000 * Math.cos(prev.lat * Math.PI / 180);
-      const dist = Math.sqrt(dLat * dLat + dLng * dLng);
+      const dist = calculateDistanceMeters(prev.lat, prev.lng, numLat, numLng);
 
-      if (dist < 7 && numSpeed < 3) {
+      if (dist < 6 && numSpeed < 3) {
+        // Vehicle is parked/stopped: don't twitch
         return;
       }
     }
 
+    // Only update heading if actually moving (speed >= 3 km/h), otherwise freeze heading!
+    let finalHeading = lastValidHeadingRef.current;
+    if (heading != null && numSpeed >= 3) {
+      finalHeading = Number(heading);
+      lastValidHeadingRef.current = finalHeading;
+    }
+
     lastSentTimeRef.current = now;
     lastSentPosRef.current = { lat: numLat, lng: numLng };
-    setLastCoords({ lat: numLat, lng: numLng, time: new Date() });
+    setLastCoords({ lat: numLat, lng: numLng, speed: numSpeed, time: new Date() });
+    setGpsAccuracy(Math.round(accuracy));
 
     const payload = {
       rep_id: user.id,
       latitude: numLat,
       longitude: numLng,
       speed: numSpeed,
-      heading: heading != null ? Number(heading) : null,
+      heading: finalHeading,
+      accuracy: Math.round(accuracy),
       trip_id: activeTrip.id
     };
 
@@ -86,128 +104,101 @@ export default function RepBackgroundTracker() {
     }
   };
 
-  // Continuous Real GPS Watcher (ONLY active during in_progress trip!)
+  // Continuous High-Accuracy GPS Watcher (ONLY active during in_progress trip)
   useEffect(() => {
-    if (!user || user.role !== 'rep' || !navigator.geolocation || isSimulating || !activeTrip || activeTrip.status !== 'in_progress') return;
+    if (!user || user.role !== 'rep' || !navigator.geolocation || !activeTrip || activeTrip.status !== 'in_progress') return;
 
-    // Geolocation Watcher with high precision
+    // High precision satellite GPS options
+    const options = {
+      enableHighAccuracy: true,
+      maximumAge: 0, // Force fresh satellite reading directly from hardware GPS
+      timeout: 12000
+    };
+
     const watchId = navigator.geolocation.watchPosition(
       (pos) => {
-        // Convert m/s to km/h (pos.coords.speed * 3.6)
-        const speedKmh = pos.coords.speed ? Math.round(pos.coords.speed * 3.6) : 0;
+        setGpsError(null);
+        const accuracy = pos.coords.accuracy || 0;
+        // Convert m/s to km/h
+        const speedKmh = pos.coords.speed && pos.coords.speed > 0 ? Math.round(pos.coords.speed * 3.6) : 0;
+
         sendLocation(
           pos.coords.latitude,
           pos.coords.longitude,
           speedKmh,
-          pos.coords.heading
+          pos.coords.heading,
+          accuracy
         );
       },
-      (err) => console.warn('GPS error:', err.message),
-      { enableHighAccuracy: true, maximumAge: 1000, timeout: 5000 }
+      (err) => {
+        console.warn('GPS Watcher Error:', err.message);
+        if (err.code === 1) {
+          setGpsError('تم رفض إذن الوصول إلى الموقع. يرجى تفعيل الموقع في المتصفح.');
+        } else if (err.code === 2) {
+          setGpsError('تعذر تحديد موقع GPS بدقة. تأكد من تفعيل الـ GPS في الهاتف.');
+        }
+      },
+      options
     );
 
-    // WakeLock to keep mobile screen active
+    // Keep screen awake via WakeLock API on mobile
     let wakeLock = null;
     if ('wakeLock' in navigator) {
-      navigator.wakeLock.request('screen').then(lock => { wakeLock = lock; }).catch(() => {});
+      navigator.wakeLock.request('screen').then((lock) => { wakeLock = lock; }).catch(() => {});
     }
 
     return () => {
       navigator.geolocation.clearWatch(watchId);
       if (wakeLock) wakeLock.release();
     };
-  }, [user, activeTrip, isSimulating]);
-
-  // Realistic Road Simulation (navigates along real street waypoints with turns, acceleration, and stops)
-  const toggleSimulation = () => {
-    if (isSimulating) {
-      setIsSimulating(false);
-      if (simIntervalRef.current) clearInterval(simIntervalRef.current);
-    } else {
-      setIsSimulating(true);
-
-      // Realistic street route waypoints (Giza - Faisal - Cairo University network)
-      const roadWaypoints = [
-        { lat: 29.9870, lng: 31.1450 }, // شارع فيصل غرب
-        { lat: 29.9884, lng: 31.1525 }, // تقاطع العشرين
-        { lat: 29.9899, lng: 31.1610 }, // حسن محمد
-        { lat: 29.9918, lng: 31.1710 }, // مدكور
-        { lat: 29.9935, lng: 31.1810 }, // محطة المساحة
-        { lat: 29.9960, lng: 31.1890 }, // ميدان الجيزة
-        { lat: 30.0030, lng: 31.1915 }, // شارع جامعة القاهرة
-        { lat: 30.0110, lng: 31.1940 }, // أمام الباب الرئيسي لجامعة القاهرة
-        { lat: 30.0160, lng: 31.2020 }, // كوبري الجامعة
-        { lat: 30.0140, lng: 31.2090 }, // كورنيش النيل
-        { lat: 30.0070, lng: 31.2110 }, // المنيل
-        { lat: 29.9980, lng: 31.2050 }  // كوبري عباس
-      ];
-
-      // Interpolate smooth road steps between waypoints
-      let waypoints = [];
-      for (let i = 0; i < roadWaypoints.length - 1; i++) {
-        const p1 = roadWaypoints[i];
-        const p2 = roadWaypoints[i + 1];
-        const stepsPerLeg = 10; // 10 smooth mini-steps per segment
-        for (let s = 0; s < stepsPerLeg; s++) {
-          const t = s / stepsPerLeg;
-          waypoints.push({
-            lat: p1.lat + (p2.lat - p1.lat) * t,
-            lng: p1.lng + (p2.lng - p1.lng) * t
-          });
-        }
-      }
-
-      let currentStepIndex = 0;
-
-      simIntervalRef.current = setInterval(() => {
-        if (currentStepIndex >= waypoints.length) {
-          currentStepIndex = 0; // Loop the route
-        }
-
-        const point = waypoints[currentStepIndex];
-        const nextPoint = waypoints[(currentStepIndex + 1) % waypoints.length];
-
-        // Simulate realistic city driving speeds: 30 - 48 km/h with occasional slow-down at turns
-        const isTurning = currentStepIndex % 10 === 0;
-        const speedKmh = isTurning ? 18 : Math.floor(32 + Math.random() * 14);
-
-        sendLocation(point.lat, point.lng, speedKmh);
-        currentStepIndex += 1;
-      }, 2000);
-    }
-  };
+  }, [user, activeTrip]);
 
   if (!user || user.role !== 'rep' || !activeTrip || activeTrip.status !== 'in_progress') return null;
 
   return (
-    <div className="fixed bottom-3 left-3 right-3 sm:right-auto z-40 bg-slate-900/95 text-white backdrop-blur-md px-4 py-2.5 rounded-2xl border border-slate-700 shadow-xl flex items-center justify-between gap-3 text-xs">
-      <div className="flex items-center gap-2">
-        <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-ping" />
+    <div className="fixed bottom-3 left-3 right-3 sm:right-auto z-40 bg-slate-900/95 text-white backdrop-blur-md px-4 py-3 rounded-2xl border border-slate-700 shadow-2xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs max-w-md">
+      <div className="flex items-center gap-3">
+        <div className="w-9 h-9 rounded-xl bg-blue-600/30 border border-blue-500/40 flex items-center justify-center text-blue-400">
+          <Radio className="w-5 h-5 text-emerald-400 animate-pulse" />
+        </div>
         <div>
-          <div className="font-bold flex items-center gap-1.5">
-            <Navigation className="w-3.5 h-3.5 text-blue-400" />
-            <span>تتبع GPS نشط ومستمر</span>
+          <div className="font-bold flex items-center gap-1.5 text-white">
+            <span>بث موقع GPS الحقيقي متصل</span>
+            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
           </div>
           {lastCoords && (
-            <div className="text-[10px] text-slate-400 font-mono">
-              ({lastCoords.lat.toFixed(4)}, {lastCoords.lng.toFixed(4)}) • {lastCoords.time.toLocaleTimeString('ar-EG')}
+            <div className="text-[10px] text-slate-300 font-mono mt-0.5 flex items-center gap-2">
+              <span>{lastCoords.lat.toFixed(5)}, {lastCoords.lng.toFixed(5)}</span>
+              <span>•</span>
+              <span className={lastCoords.speed > 0 ? 'text-emerald-400 font-bold' : 'text-slate-400'}>
+                {lastCoords.speed > 0 ? `${lastCoords.speed} كم/س` : 'متوقف'}
+              </span>
             </div>
           )}
         </div>
       </div>
 
-      {/* Simulator Button for Instant Testing */}
-      <button
-        onClick={toggleSimulation}
-        className={`px-3 py-1.5 rounded-xl font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
-          isSimulating 
-            ? 'bg-rose-500 hover:bg-rose-600 text-white animate-pulse' 
-            : 'bg-blue-600 hover:bg-blue-700 text-white'
-        }`}
-      >
-        {isSimulating ? <Square className="w-3 h-3" /> : <Play className="w-3 h-3" />}
-        <span>{isSimulating ? 'إيقاف المحاكاة' : 'محاكاة حركة حية'}</span>
-      </button>
+      {/* GPS Accuracy Indicator */}
+      <div className="flex items-center gap-2 text-[11px] self-end sm:self-center">
+        {gpsAccuracy != null && (
+          <div className={`px-2.5 py-1 rounded-lg font-bold border flex items-center gap-1 ${
+            gpsAccuracy <= 25 
+              ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30' 
+              : gpsAccuracy <= 60
+                ? 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+                : 'bg-rose-500/20 text-rose-300 border-rose-500/30'
+          }`}>
+            <span>دقة: ±{gpsAccuracy}م</span>
+          </div>
+        )}
+      </div>
+
+      {gpsError && (
+        <div className="w-full text-[10px] text-rose-400 bg-rose-950/50 p-2 rounded-lg border border-rose-800/50 flex items-center gap-1.5">
+          <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0" />
+          <span>{gpsError}</span>
+        </div>
+      )}
     </div>
   );
 }

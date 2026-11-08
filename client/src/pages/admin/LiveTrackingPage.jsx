@@ -248,18 +248,6 @@ export default function LiveTrackingPage() {
 
         {/* Action Controls */}
         <div className="flex flex-wrap items-center gap-2">
-          {/* SIMULATION BUTTON FOR INSTANT REAL-TIME PROOF */}
-          <button
-            onClick={handleToggleSimulation}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all shadow-md flex items-center gap-1.5 cursor-pointer ${
-              isSimulating
-                ? 'bg-rose-500 hover:bg-rose-600 text-white animate-pulse'
-                : 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-emerald-500/20'
-            }`}
-          >
-            {isSimulating ? <Square className="w-4 h-4" /> : <Play className="w-4 h-4" />}
-            <span>{isSimulating ? 'إيقاف محاكاة السير' : 'تشغيل محاكاة حركة السيارة لايف'}</span>
-          </button>
 
           {selectedRep && (
             <>

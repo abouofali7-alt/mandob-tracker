@@ -1,4 +1,4 @@
-﻿import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Navigation, RefreshCw, AlertCircle, Eye, ExternalLink } from 'lucide-react';
 
 function calculateBearing(lat1, lng1, lat2, lng2) {
@@ -317,6 +317,14 @@ export default function GoogleMapsViewer({
             };
             this.animId = requestAnimationFrame(step);
           }
+          setPositionDirect(newLat, newLng, speed, heading) {
+            if (this.animId) cancelAnimationFrame(this.animId);
+            this.lat = newLat;
+            this.lng = newLng;
+            this.speed = speed;
+            this.heading = heading;
+            this.draw();
+          }
           onRemove() {
             if (this.animId) cancelAnimationFrame(this.animId);
             if (this.div && this.div.parentNode) {
@@ -335,7 +343,7 @@ export default function GoogleMapsViewer({
           hasCenteredRef.current = true;
         }
       } else {
-        // Calculate bearing & animate
+        // Calculate bearing & animate ONLY if actively moving
         const prevLat = overlayItem.lat;
         const prevLng = overlayItem.lng;
         let newHeading = overlayItem.heading;
@@ -344,13 +352,18 @@ export default function GoogleMapsViewer({
         const dLng = (targetLng - prevLng) * 111000 * Math.cos(prevLat * Math.PI / 180);
         const dist = Math.sqrt(dLat * dLat + dLng * dLng);
 
-        if (dist >= 1.5) {
-          newHeading = calculateBearing(prevLat, prevLng, targetLat, targetLng);
-        } else if (rep.heading != null) {
-          newHeading = rep.heading;
-        }
+        const isVehicleMoving = targetSpeed >= 3 && dist >= 3.5;
 
-        overlayItem.animateTo(targetLat, targetLng, targetSpeed, newHeading);
+        if (isVehicleMoving) {
+          if (rep.heading != null && rep.heading > 0) {
+            newHeading = rep.heading;
+          } else {
+            newHeading = calculateBearing(prevLat, prevLng, targetLat, targetLng);
+          }
+          overlayItem.animateTo(targetLat, targetLng, targetSpeed, newHeading);
+        } else {
+          overlayItem.setPositionDirect(targetLat, targetLng, targetSpeed, newHeading);
+        }
       }
     });
   }, [reps, isAutoFollow]);

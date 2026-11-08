@@ -472,12 +472,16 @@ export default function LeafletMap({
           const dLng = (targetLng - prevLng) * 111000 * Math.cos((prevLat * Math.PI) / 180);
           const distMeters = Math.sqrt(dLat * dLat + dLng * dLng);
 
-          // Compute realistic bearing if vehicle moved >= 1.5 meters
+          // Compute realistic bearing ONLY if vehicle is actively moving (speed >= 3 km/h and moved >= 3.5m)
+          const isVehicleMoving = targetSpeed >= 3 && distMeters >= 3.5;
+
           let newHeading = state.heading;
-          if (distMeters >= 1.5) {
-            newHeading = calculateBearing(prevLat, prevLng, targetLat, targetLng);
-          } else if (rep.heading != null) {
-            newHeading = rep.heading;
+          if (isVehicleMoving) {
+            if (rep.heading != null && rep.heading > 0) {
+              newHeading = rep.heading;
+            } else {
+              newHeading = calculateBearing(prevLat, prevLng, targetLat, targetLng);
+            }
           }
 
           // Update icon with new heading & speed
@@ -488,10 +492,10 @@ export default function LeafletMap({
             cancelAnimationFrame(state.animFrameId);
           }
 
-          // Animate smoothly if moved reasonable distance (1.5m to 2000m)
-          if (distMeters >= 1.5 && distMeters < 2000) {
+          // Animate smoothly ONLY if vehicle is actively moving (speed >= 3 km/h and moved >= 3.5m)
+          if (isVehicleMoving && distMeters < 2000) {
             const startTime = performance.now();
-            const duration = 1400; // 1.4s smooth glide between 2s updates
+            const duration = 1400; // 1.4s smooth glide between updates
 
             const animateStep = (now) => {
               const elapsed = now - startTime;
@@ -521,15 +525,13 @@ export default function LeafletMap({
 
             state.animFrameId = requestAnimationFrame(animateStep);
           } else {
-            // Direct placement for very small jitter or huge jumps
+            // Static placement when parked or vehicle standing still (ZERO twitching/moving!)
             marker.setLatLng([targetLat, targetLng]);
             state.lat = targetLat;
             state.lng = targetLng;
             state.heading = newHeading;
             state.speed = targetSpeed;
-            if (isAutoFollow && mapInstanceRef.current) {
-              mapInstanceRef.current.panTo([targetLat, targetLng], { animate: true, duration: 0.6 });
-            }
+            state.animFrameId = null;
           }
         }
       }
