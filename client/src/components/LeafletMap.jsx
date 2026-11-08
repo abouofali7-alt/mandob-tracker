@@ -9,21 +9,93 @@ L.Icon.Default.mergeOptions({
   shadowUrl: 'https://unpkg.com/leaflet@1.9.4/dist/images/marker-shadow.png',
 });
 
-function createRepIcon(name, speed = 0) {
+function calculateBearing(lat1, lng1, lat2, lng2) {
+  if (lat1 === lat2 && lng1 === lng2) return 0;
+  const toRad = (d) => (d * Math.PI) / 180;
+  const toDeg = (r) => (r * 180) / Math.PI;
+  const phi1 = toRad(lat1);
+  const phi2 = toRad(lat2);
+  const deltaLambda = toRad(lng2 - lng1);
+
+  const y = Math.sin(deltaLambda) * Math.cos(phi2);
+  const x = Math.cos(phi1) * Math.sin(phi2) - Math.sin(phi1) * Math.cos(phi2) * Math.cos(deltaLambda);
+  const theta = toDeg(Math.atan2(y, x));
+  return (theta + 360) % 360;
+}
+
+function createRepIcon(name, speed = 0, heading = 0) {
+  const roundedSpeed = Math.round(speed || 0);
+  const speedLabel = roundedSpeed > 0 ? `${roundedSpeed} كم/س` : 'متوقف';
+  const speedColor = roundedSpeed > 0 ? '#10b981' : '#94a3b8';
+
   return L.divIcon({
-    className: 'custom-rep-marker',
+    className: 'uber-rep-marker',
     html: `
-      <div style="position: relative; display: flex; flex-direction: column; align-items: center; transform: translate(-50%, -100%);">
-        <div style="background: #0f172a; color: white; border: 2px solid #38bdf8; padding: 2px 8px; border-radius: 9999px; font-size: 11px; font-weight: bold; box-shadow: 0 4px 10px rgba(0,0,0,0.3); white-space: nowrap; margin-bottom: 2px;">
-          🚗 ${name} ${speed > 0 ? `(${Math.round(speed)} كم/س)` : ''}
+      <div style="position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center; width: 80px; height: 90px; pointer-events: none;">
+        
+        <!-- Top Badge: Driver Name & Speed (Always horizontal, does not rotate) -->
+        <div style="position: absolute; top: 0; left: 50%; transform: translateX(-50%); background: rgba(15, 23, 42, 0.94); color: white; border: 1.5px solid #38bdf8; padding: 2px 8px; border-radius: 9999px; font-size: 11px; font-weight: 800; box-shadow: 0 4px 12px rgba(0,0,0,0.35); white-space: nowrap; display: flex; align-items: center; gap: 5px; z-index: 25; backdrop-filter: blur(4px); pointer-events: auto;">
+          <span style="color: #38bdf8;">🚗</span>
+          <span style="font-family: Cairo, sans-serif;">${name}</span>
+          <span style="color: ${speedColor}; font-family: monospace; font-size: 10px;">${speedLabel}</span>
         </div>
-        <div style="position: relative; width: 32px; height: 32px; background: #10b981; border-radius: 50%; border: 3px solid white; box-shadow: 0 0 10px rgba(0,0,0,0.4); display: flex; align-items: center; justify-content: center; font-size: 15px;">
-          🚗
+
+        <!-- Radar Pulse Ring Under Car -->
+        <div style="position: absolute; top: 52px; left: 50%; transform: translate(-50%, -50%); width: 44px; height: 44px; border-radius: 50%; background: rgba(16, 185, 129, 0.25); border: 1.5px solid rgba(16, 185, 129, 0.7); animation: uberPulse 2s cubic-bezier(0, 0.2, 0.8, 1) infinite; z-index: 5;"></div>
+
+        <!-- Rotating 3D Top-Down Car Chassis -->
+        <div style="position: absolute; top: 52px; left: 50%; width: 32px; height: 54px; margin-left: -16px; margin-top: -27px; transform: rotate(${Math.round(heading)}deg); transform-origin: center center; transition: transform 0.45s cubic-bezier(0.4, 0, 0.2, 1); z-index: 10; filter: drop-shadow(0 6px 10px rgba(0,0,0,0.5));">
+          <svg viewBox="0 0 48 80" width="32" height="54" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <linearGradient id="uberBodyGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+                <stop offset="0%" stop-color="#0284c7"/>
+                <stop offset="50%" stop-color="#38bdf8"/>
+                <stop offset="100%" stop-color="#0369a1"/>
+              </linearGradient>
+            </defs>
+
+            <!-- Headlight Cones (active when moving) -->
+            ${roundedSpeed > 2 ? `
+            <polygon points="12,12 2,-10 20,-10" fill="#fef08a" opacity="0.38" />
+            <polygon points="36,12 28,-10 46,-10" fill="#fef08a" opacity="0.38" />
+            ` : ''}
+
+            <!-- 4 Wheels -->
+            <rect x="2" y="14" width="5" height="12" rx="2.5" fill="#0f172a" />
+            <rect x="41" y="14" width="5" height="12" rx="2.5" fill="#0f172a" />
+            <rect x="2" y="54" width="5" height="12" rx="2.5" fill="#0f172a" />
+            <rect x="41" y="54" width="5" height="12" rx="2.5" fill="#0f172a" />
+
+            <!-- Side Mirrors -->
+            <rect x="3" y="24" width="4" height="6" rx="2" fill="#0284c7" />
+            <rect x="41" y="24" width="4" height="6" rx="2" fill="#0284c7" />
+
+            <!-- Main Chassis -->
+            <rect x="7" y="8" width="34" height="64" rx="14" fill="url(#uberBodyGrad)" stroke="#ffffff" stroke-width="1.8" />
+
+            <!-- Front Windshield -->
+            <path d="M13 28 Q24 23 35 28 L33 37 Q24 34 15 37 Z" fill="#0f172a" stroke="#38bdf8" stroke-width="0.8" />
+
+            <!-- Roof / Cabin -->
+            <rect x="14" y="36" width="20" height="17" rx="3" fill="#0284c7" stroke="#38bdf8" stroke-width="0.5" />
+
+            <!-- Rear Windshield -->
+            <path d="M15 54 Q24 56 33 54 L34 59 Q24 61 14 59 Z" fill="#0f172a" />
+
+            <!-- Headlights (Yellow/White) -->
+            <rect x="10" y="9" width="7" height="3" rx="1.5" fill="#fef08a" />
+            <rect x="31" y="9" width="7" height="3" rx="1.5" fill="#fef08a" />
+
+            <!-- Taillights (Red) -->
+            <rect x="10" y="69" width="7" height="2.5" rx="1" fill="#ef4444" />
+            <rect x="31" y="69" width="7" height="2.5" rx="1" fill="#ef4444" />
+          </svg>
         </div>
+
       </div>
     `,
-    iconSize: [36, 48],
-    iconAnchor: [18, 48]
+    iconSize: [80, 90],
+    iconAnchor: [40, 52]
   });
 }
 
@@ -70,21 +142,30 @@ export default function LeafletMap({
   onLocationPick = null,
   focusCoords = null,
   fitAllTrigger = null,
+  autoFollow = false,
   initialTileStyle = 'google_roadmap', // 'google_roadmap' | 'google_hybrid' | 'cartodb'
   className = "h-[580px] w-full rounded-2xl overflow-hidden border border-slate-200 shadow-inner relative z-0"
 }) {
   const mapContainerRef = useRef(null);
   const mapInstanceRef = useRef(null);
   const [mapStyle, setMapStyle] = useState(initialTileStyle);
+  const [isAutoFollow, setIsAutoFollow] = useState(autoFollow);
   const tileLayerRef = useRef(null);
   
   // Persistent layers
   const markersLayerRef = useRef(null);
   const trailPolylineRef = useRef(null);
+  const trailInnerPolylineRef = useRef(null);
   const repMarkersMapRef = useRef(new Map());
+  const repStatesRef = useRef(new Map()); // id -> { lat, lng, heading, speed, animFrameId }
   const customerMarkersMapRef = useRef(new Map());
   const salesMarkersMapRef = useRef(new Map());
   const hasInitialCenteredRef = useRef(false);
+
+  // Sync autoFollow prop changes
+  useEffect(() => {
+    setIsAutoFollow(autoFollow);
+  }, [autoFollow]);
 
   const getTileConfig = (style) => {
     if (style === 'google_hybrid') {
@@ -124,12 +205,23 @@ export default function LeafletMap({
 
     markersLayerRef.current = L.layerGroup().addTo(map);
 
-    // Dedicated persistent polyline for the trip path
+    // Dedicated dual-stroke polyline for Google/Uber route navigation style
     trailPolylineRef.current = L.polyline([], {
-      color: '#2563eb',
-      weight: 5,
+      color: '#1d4ed8',
+      weight: 7,
       opacity: 0.9,
-      lineJoin: 'round'
+      lineJoin: 'round',
+      lineCap: 'round',
+      smoothFactor: 1.5
+    }).addTo(map);
+
+    trailInnerPolylineRef.current = L.polyline([], {
+      color: '#38bdf8',
+      weight: 3.5,
+      opacity: 0.95,
+      lineJoin: 'round',
+      lineCap: 'round',
+      smoothFactor: 1.5
     }).addTo(map);
 
     mapInstanceRef.current = map;
@@ -142,6 +234,10 @@ export default function LeafletMap({
     }, 300);
 
     return () => {
+      // Cancel any ongoing rep animation frames
+      repStatesRef.current.forEach((st) => {
+        if (st.animFrameId) cancelAnimationFrame(st.animFrameId);
+      });
       map.remove();
       mapInstanceRef.current = null;
     };
@@ -223,18 +319,21 @@ export default function LeafletMap({
     return () => map.off('click', handleMapClick);
   }, [pickerMode, pickerLocation?.lat, pickerLocation?.lng, onLocationPick]);
 
-  // Update Trail Polyline WITHOUT recreating or clearing layers!
+  // Update Trail Polylines WITHOUT recreating layers
   useEffect(() => {
-    const polyline = trailPolylineRef.current;
-    if (!polyline) return;
+    const outer = trailPolylineRef.current;
+    const inner = trailInnerPolylineRef.current;
+    if (!outer || !inner) return;
 
     if (trail && trail.length > 0) {
       const latlngs = trail
         .filter((p) => p && p.latitude != null && p.longitude != null && !isNaN(p.latitude) && !isNaN(p.longitude))
         .map((p) => [Number(p.latitude), Number(p.longitude)]);
-      polyline.setLatLngs(latlngs);
+      outer.setLatLngs(latlngs);
+      inner.setLatLngs(latlngs);
     } else {
-      polyline.setLatLngs([]);
+      outer.setLatLngs([]);
+      inner.setLatLngs([]);
     }
   }, [trail]);
 
@@ -269,57 +368,139 @@ export default function LeafletMap({
     });
   }, [customers]);
 
-  // Update Reps Markers smoothly using setLatLng (NO flickering, NO shaking!)
+  // Update Reps Markers with 60 FPS Smooth LERP Glide Animation & Heading Rotation (Uber / DiDi style)
   useEffect(() => {
     const map = mapInstanceRef.current;
     const markersLayer = markersLayerRef.current;
     if (!map || !markersLayer) return;
 
     const existingMap = repMarkersMapRef.current;
+    const statesMap = repStatesRef.current;
 
     reps.forEach((rep) => {
       if (rep.current_lat && rep.current_lng) {
-        let marker = existingMap.get(rep.id);
+        const targetLat = Number(rep.current_lat);
+        const targetLng = Number(rep.current_lng);
+        const targetSpeed = Number(rep.speed || 0);
 
-        if (!marker) {
-          marker = L.marker([rep.current_lat, rep.current_lng], {
-            icon: createRepIcon(rep.name, rep.speed || 0),
+        let marker = existingMap.get(rep.id);
+        let state = statesMap.get(rep.id);
+
+        if (!marker || !state) {
+          // First creation of vehicle marker
+          const initialHeading = rep.heading != null ? rep.heading : 0;
+          state = {
+            lat: targetLat,
+            lng: targetLng,
+            heading: initialHeading,
+            speed: targetSpeed,
+            animFrameId: null
+          };
+          statesMap.set(rep.id, state);
+
+          marker = L.marker([targetLat, targetLng], {
+            icon: createRepIcon(rep.name, targetSpeed, initialHeading),
             zIndexOffset: 1000
           }).bindPopup(`
             <div style="direction: rtl; text-align: right; font-family: Cairo, sans-serif; font-size: 13px;">
-              <b style="color: #2563eb; font-size: 14px;">🚗 ${rep.name}</b><br/>
-              <span>الحالة: <b style="color: #10b981">في رحلة عمل نشطة</b></span><br/>
-              <span>السرعة: <b>${Math.round(rep.speed || 0)} كم/س</b></span>
+              <b style="color: #0284c7; font-size: 14px;">🚗 ${rep.name}</b><br/>
+              <span>الحالة: <b style="color: #10b981">في رحلة عمل نشطة (Uber Mode)</b></span><br/>
+              <span>السرعة: <b>${Math.round(targetSpeed)} كم/س</b></span>
             </div>
           `);
           markersLayer.addLayer(marker);
           existingMap.set(rep.id, marker);
 
-          // Frame map on first arrival
+          // Initial centering on first arrival
           if (!hasInitialCenteredRef.current) {
-            const allPoints = [[Number(rep.current_lat), Number(rep.current_lng)]];
-            customers.forEach(c => {
+            const allPoints = [[targetLat, targetLng]];
+            customers.forEach((c) => {
               if (c.latitude && c.longitude) allPoints.push([Number(c.latitude), Number(c.longitude)]);
             });
             if (allPoints.length > 1) {
               try {
-                map.fitBounds(L.latLngBounds(allPoints), { padding: [50, 50], maxZoom: 15 });
+                map.fitBounds(L.latLngBounds(allPoints), { padding: [50, 50], maxZoom: 16 });
               } catch (e) {
-                map.setView([rep.current_lat, rep.current_lng], 15);
+                map.setView([targetLat, targetLng], 16);
               }
             } else {
-              map.setView([rep.current_lat, rep.current_lng], 15);
+              map.setView([targetLat, targetLng], 16);
             }
             hasInitialCenteredRef.current = true;
           }
         } else {
-          // Smoothly glide marker to new position with NO recreation
-          marker.setLatLng([rep.current_lat, rep.current_lng]);
-          marker.setIcon(createRepIcon(rep.name, rep.speed || 0));
+          // Marker exists: calculate bearing and glide smoothly!
+          const prevLat = state.lat;
+          const prevLng = state.lng;
+
+          // Calculate displacement in meters
+          const dLat = (targetLat - prevLat) * 111000;
+          const dLng = (targetLng - prevLng) * 111000 * Math.cos((prevLat * Math.PI) / 180);
+          const distMeters = Math.sqrt(dLat * dLat + dLng * dLng);
+
+          // Compute realistic bearing if vehicle moved >= 1.5 meters
+          let newHeading = state.heading;
+          if (distMeters >= 1.5) {
+            newHeading = calculateBearing(prevLat, prevLng, targetLat, targetLng);
+          } else if (rep.heading != null) {
+            newHeading = rep.heading;
+          }
+
+          // Update icon with new heading & speed
+          marker.setIcon(createRepIcon(rep.name, targetSpeed, newHeading));
+
+          // Cancel any running animation for this vehicle
+          if (state.animFrameId) {
+            cancelAnimationFrame(state.animFrameId);
+          }
+
+          // Animate smoothly if moved reasonable distance (1.5m to 2000m)
+          if (distMeters >= 1.5 && distMeters < 2000) {
+            const startTime = performance.now();
+            const duration = 1400; // 1.4s smooth glide between 2s updates
+
+            const animateStep = (now) => {
+              const elapsed = now - startTime;
+              const progress = Math.min(elapsed / duration, 1);
+              // Ease-out quad curve
+              const ease = 1 - (1 - progress) * (1 - progress);
+
+              const curLat = prevLat + (targetLat - prevLat) * ease;
+              const curLng = prevLng + (targetLng - prevLng) * ease;
+
+              marker.setLatLng([curLat, curLng]);
+
+              if (isAutoFollow && mapInstanceRef.current) {
+                mapInstanceRef.current.panTo([curLat, curLng], { animate: false });
+              }
+
+              if (progress < 1) {
+                state.animFrameId = requestAnimationFrame(animateStep);
+              } else {
+                state.lat = targetLat;
+                state.lng = targetLng;
+                state.heading = newHeading;
+                state.speed = targetSpeed;
+                state.animFrameId = null;
+              }
+            };
+
+            state.animFrameId = requestAnimationFrame(animateStep);
+          } else {
+            // Direct placement for very small jitter or huge jumps
+            marker.setLatLng([targetLat, targetLng]);
+            state.lat = targetLat;
+            state.lng = targetLng;
+            state.heading = newHeading;
+            state.speed = targetSpeed;
+            if (isAutoFollow && mapInstanceRef.current) {
+              mapInstanceRef.current.panTo([targetLat, targetLng], { animate: true, duration: 0.6 });
+            }
+          }
         }
       }
     });
-  }, [reps]);
+  }, [reps, isAutoFollow]);
 
   // Update Sales Points
   useEffect(() => {
@@ -347,6 +528,13 @@ export default function LeafletMap({
 
   return (
     <div className={className}>
+      <style>{`
+        @keyframes uberPulse {
+          0% { transform: translate(-50%, -50%) scale(0.6); opacity: 0.95; }
+          100% { transform: translate(-50%, -50%) scale(2.0); opacity: 0; }
+        }
+      `}</style>
+
       <div ref={mapContainerRef} className="w-full h-full min-h-[400px]" style={{ zIndex: 1 }} />
 
       {/* Layer Toggle: Google Maps vs Satellite */}
@@ -372,6 +560,23 @@ export default function LeafletMap({
           }`}
         >
           🛰️ قمر صناعي
+        </button>
+      </div>
+
+      {/* Auto-Follow Camera Button (Uber/DiDi style) */}
+      <div className="absolute top-3 right-3 z-[1000] flex items-center gap-2">
+        <button
+          type="button"
+          onClick={() => setIsAutoFollow(!isAutoFollow)}
+          className={`px-3 py-1.5 rounded-xl font-bold text-xs shadow-md transition-all flex items-center gap-1.5 cursor-pointer backdrop-blur-md ${
+            isAutoFollow
+              ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-emerald-500/30 ring-2 ring-emerald-400'
+              : 'bg-white/95 text-slate-700 hover:bg-slate-100 border border-slate-200'
+          }`}
+          title="تثبيت الكاميرا مع سيارة المندوب تلقائياً"
+        >
+          <span className={`w-2 h-2 rounded-full ${isAutoFollow ? 'bg-white animate-ping' : 'bg-slate-400'}`} />
+          <span>{isAutoFollow ? '📍 المتابعة نشطة (Auto-Follow)' : '📍 تثبيت الكاميرا'}</span>
         </button>
       </div>
     </div>

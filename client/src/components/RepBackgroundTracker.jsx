@@ -42,12 +42,11 @@ export default function RepBackgroundTracker() {
 
   const lastSentTimeRef = useRef(0);
 
-  // Real GPS Sender helper with throttling
-  const sendLocation = (lat, lng, speed = 0) => {
+  // Real GPS Sender helper with 1.8s throttling for 60fps smooth animation
+  const sendLocation = (lat, lng, speed = 0, heading = null) => {
     if (!user || !activeTrip || activeTrip.status !== 'in_progress') return;
     const now = Date.now();
-    // Throttle to avoid flooding network and database
-    if (now - lastSentTimeRef.current < 2500) return;
+    if (now - lastSentTimeRef.current < 1800) return;
     lastSentTimeRef.current = now;
 
     setLastCoords({ lat, lng, time: new Date() });
@@ -57,6 +56,7 @@ export default function RepBackgroundTracker() {
       latitude: Number(lat),
       longitude: Number(lng),
       speed: Number(speed || 0),
+      heading: heading != null ? Number(heading) : null,
       trip_id: activeTrip.id
     };
 
@@ -72,27 +72,40 @@ export default function RepBackgroundTracker() {
   useEffect(() => {
     if (!user || user.role !== 'rep' || !navigator.geolocation || isSimulating || !activeTrip || activeTrip.status !== 'in_progress') return;
 
-    // A. Geolocation Watcher
+    // A. Geolocation Watcher with high precision
     const watchId = navigator.geolocation.watchPosition(
       (pos) => {
-        sendLocation(pos.coords.latitude, pos.coords.longitude, pos.coords.speed);
+        // Convert m/s to km/h (pos.coords.speed * 3.6)
+        const speedKmh = pos.coords.speed ? Math.round(pos.coords.speed * 3.6) : 0;
+        sendLocation(
+          pos.coords.latitude,
+          pos.coords.longitude,
+          speedKmh,
+          pos.coords.heading
+        );
       },
       (err) => console.warn('GPS error:', err.message),
-      { enableHighAccuracy: true, maximumAge: 3000, timeout: 8000 }
+      { enableHighAccuracy: true, maximumAge: 1000, timeout: 5000 }
     );
 
-    // B. Periodic Heartbeat every 6 seconds to guarantee updates even if stationary!
+    // B. Periodic Heartbeat every 5 seconds to guarantee updates even when stopped at light/customer
     const heartbeat = setInterval(() => {
       navigator.geolocation.getCurrentPosition(
         (pos) => {
-          sendLocation(pos.coords.latitude, pos.coords.longitude, pos.coords.speed);
+          const speedKmh = pos.coords.speed ? Math.round(pos.coords.speed * 3.6) : 0;
+          sendLocation(
+            pos.coords.latitude,
+            pos.coords.longitude,
+            speedKmh,
+            pos.coords.heading
+          );
         },
         () => {},
-        { enableHighAccuracy: true, timeout: 5000 }
+        { enableHighAccuracy: true, timeout: 4000 }
       );
-    }, 6000);
+    }, 5000);
 
-    // C. WakeLock to keep mobile screen awake
+    // C. WakeLock to keep mobile screen active
     let wakeLock = null;
     if ('wakeLock' in navigator) {
       navigator.wakeLock.request('screen').then(lock => { wakeLock = lock; }).catch(() => {});
@@ -105,27 +118,62 @@ export default function RepBackgroundTracker() {
     };
   }, [user, activeTrip, isSimulating]);
 
-  // Movement Simulation (for easy testing without walking in the street!)
+  // Realistic Road Simulation (navigates along real street waypoints with turns, acceleration, and stops)
   const toggleSimulation = () => {
     if (isSimulating) {
       setIsSimulating(false);
       if (simIntervalRef.current) clearInterval(simIntervalRef.current);
     } else {
       setIsSimulating(true);
-      // Start from current coords or Giza/Cairo location
-      let currentLat = lastCoords?.lat || 29.9424;
-      let currentLng = lastCoords?.lng || 30.9175;
-      let step = 0;
+
+      // Realistic street route waypoints (Giza - Faisal - Cairo University network)
+      const roadWaypoints = [
+        { lat: 29.9870, lng: 31.1450 }, // شارع فيصل غرب
+        { lat: 29.9884, lng: 31.1525 }, // تقاطع العشرين
+        { lat: 29.9899, lng: 31.1610 }, // حسن محمد
+        { lat: 29.9918, lng: 31.1710 }, // مدكور
+        { lat: 29.9935, lng: 31.1810 }, // محطة المساحة
+        { lat: 29.9960, lng: 31.1890 }, // ميدان الجيزة
+        { lat: 30.0030, lng: 31.1915 }, // شارع جامعة القاهرة
+        { lat: 30.0110, lng: 31.1940 }, // أمام الباب الرئيسي لجامعة القاهرة
+        { lat: 30.0160, lng: 31.2020 }, // كوبري الجامعة
+        { lat: 30.0140, lng: 31.2090 }, // كورنيش النيل
+        { lat: 30.0070, lng: 31.2110 }, // المنيل
+        { lat: 29.9980, lng: 31.2050 }  // كوبري عباس
+      ];
+
+      // Interpolate smooth road steps between waypoints
+      let waypoints = [];
+      for (let i = 0; i < roadWaypoints.length - 1; i++) {
+        const p1 = roadWaypoints[i];
+        const p2 = roadWaypoints[i + 1];
+        const stepsPerLeg = 10; // 10 smooth mini-steps per segment
+        for (let s = 0; s < stepsPerLeg; s++) {
+          const t = s / stepsPerLeg;
+          waypoints.push({
+            lat: p1.lat + (p2.lat - p1.lat) * t,
+            lng: p1.lng + (p2.lng - p1.lng) * t
+          });
+        }
+      }
+
+      let currentStepIndex = 0;
 
       simIntervalRef.current = setInterval(() => {
-        // Move slightly north-east each tick (simulate driving on road)
-        step += 1;
-        currentLat += (Math.random() * 0.0008 + 0.0003);
-        currentLng += (Math.random() * 0.0008 + 0.0003);
-        const speedKmh = Math.floor(25 + Math.random() * 20);
+        if (currentStepIndex >= waypoints.length) {
+          currentStepIndex = 0; // Loop the route
+        }
 
-        sendLocation(currentLat, currentLng, speedKmh);
-      }, 3000);
+        const point = waypoints[currentStepIndex];
+        const nextPoint = waypoints[(currentStepIndex + 1) % waypoints.length];
+
+        // Simulate realistic city driving speeds: 30 - 48 km/h with occasional slow-down at turns
+        const isTurning = currentStepIndex % 10 === 0;
+        const speedKmh = isTurning ? 18 : Math.floor(32 + Math.random() * 14);
+
+        sendLocation(point.lat, point.lng, speedKmh);
+        currentStepIndex += 1;
+      }, 2000);
     }
   };
 

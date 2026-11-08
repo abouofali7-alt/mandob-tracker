@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { api, socket } from '../services/api';
 import LeafletMap from './LeafletMap';
-import { X, Crosshair, Eye, ExternalLink, Radio } from 'lucide-react';
+import { X, Crosshair, Eye, ExternalLink, Radio, Navigation, Gauge, Compass } from 'lucide-react';
 
 function formatTimeSafe(dateVal) {
   if (!dateVal) return 'الآن';
@@ -23,10 +23,12 @@ export default function LiveTrackingModal({ trip, onClose }) {
     lat: trip?.current_lat || null,
     lng: trip?.current_lng || null,
     speed: 0,
+    heading: trip?.heading || 0,
     lastActive: trip?.last_active || null
   });
   const [focusCoords, setFocusCoords] = useState(null);
   const [fitAllTrigger, setFitAllTrigger] = useState(0);
+  const [autoFollow, setAutoFollow] = useState(true);
   const [lastSignalTime, setLastSignalTime] = useState(new Date());
 
   // Fetch initial trail & stops
@@ -58,6 +60,7 @@ export default function LiveTrackingModal({ trip, onClose }) {
         lat: data.latitude,
         lng: data.longitude,
         speed: data.speed || 0,
+        heading: data.heading || 0,
         battery: data.battery,
         lastActive: data.timestamp
       });
@@ -128,8 +131,13 @@ export default function LiveTrackingModal({ trip, onClose }) {
     name: trip.rep_name,
     current_lat: currentCoords.lat,
     current_lng: currentCoords.lng,
-    speed: currentCoords.speed
+    speed: currentCoords.speed,
+    heading: currentCoords.heading
   }] : [];
+
+  const currentSpeed = Math.round(currentCoords.speed || 0);
+  const drivingStatus = currentSpeed > 45 ? 'طريق سريع 🚀' : currentSpeed > 5 ? 'سير في الشارع 🚗' : 'متوقف مؤقتاً ⏸️';
+  const drivingStatusColor = currentSpeed > 45 ? 'text-cyan-400' : currentSpeed > 5 ? 'text-emerald-400' : 'text-amber-400';
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-2 sm:p-4 animate-in fade-in duration-200">
@@ -146,8 +154,9 @@ export default function LiveTrackingModal({ trip, onClose }) {
                 <h3 className="text-base sm:text-lg font-bold text-white">
                   🚗 تتبع المندوب: {trip.rep_name}
                 </h3>
-                <span className="text-[10px] px-2.5 py-0.5 rounded-full font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-                  مباشر لايف
+                <span className="text-[10px] px-2.5 py-0.5 rounded-full font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 flex items-center gap-1">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping"></span>
+                  <span>مباشر 60 FPS</span>
                 </span>
               </div>
               <div className="text-xs text-slate-400 flex items-center gap-3 mt-0.5">
@@ -159,33 +168,38 @@ export default function LiveTrackingModal({ trip, onClose }) {
           </div>
 
           {/* Action buttons & Close */}
-          <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
+          <div className="flex items-center gap-2 w-full sm:w-auto justify-end flex-wrap">
+            {/* Auto-Follow Camera Button */}
+            <button
+              onClick={() => setAutoFollow(!autoFollow)}
+              className={`px-3 py-2 rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer ${
+                autoFollow
+                  ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-emerald-500/25 ring-2 ring-emerald-400'
+                  : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700'
+              }`}
+              title="تثبيت الكاميرا مع حركة السيارة التلقائية (مثل أوبر)"
+            >
+              <Navigation className={`w-3.5 h-3.5 ${autoFollow ? 'animate-pulse text-emerald-200' : ''}`} />
+              <span>{autoFollow ? 'المتابعة: مفعّلة' : 'تثبيت الكاميرا'}</span>
+            </button>
+
             {/* Open Google Maps Button */}
             <button
               onClick={handleOpenGoogleMaps}
               disabled={!currentCoords.lat}
-              className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold transition-all shadow-md shadow-emerald-600/20 flex items-center gap-1.5 cursor-pointer"
+              className="px-3.5 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold transition-all shadow-md shadow-blue-600/20 flex items-center gap-1.5 cursor-pointer"
               title="فتح الموقع الحي داخل تطبيق خرائط جوجل"
             >
-              <ExternalLink className="w-4 h-4" />
-              <span>فتح في Google Maps</span>
-            </button>
-
-            {/* Center on Car */}
-            <button
-              onClick={handleCenterOnCar}
-              className="px-3 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1 cursor-pointer"
-            >
-              <Crosshair className="w-4 h-4" />
-              <span className="hidden sm:inline">تركيز الكاميرا</span>
+              <ExternalLink className="w-3.5 h-3.5" />
+              <span>Google Maps</span>
             </button>
 
             {/* Fit All */}
             <button
               onClick={handleFitAll}
-              className="px-3 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1 cursor-pointer"
+              className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1 cursor-pointer"
             >
-              <Eye className="w-4 h-4" />
+              <Eye className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">كامل المسار</span>
             </button>
 
@@ -200,18 +214,21 @@ export default function LiveTrackingModal({ trip, onClose }) {
           </div>
         </div>
 
-        {/* Real-time Metrics Ribbon */}
+        {/* Real-time Telemetry Ribbon (Uber / DiDi Dashboard) */}
         <div className="bg-slate-800 text-slate-200 px-4 py-2.5 text-xs grid grid-cols-2 sm:grid-cols-4 gap-2 text-center border-b border-slate-700">
           <div>
-            <span className="text-slate-400">السرعة الحالية: </span>
-            <b className="text-emerald-400 font-mono text-sm">{Math.round(currentCoords.speed || 0)} كم/س</b>
+            <span className="text-slate-400">السرعة والحالة: </span>
+            <b className={`${drivingStatusColor} font-mono text-sm`}>
+              {currentSpeed} كم/س
+            </b>
+            <span className="text-[10px] text-slate-400 mr-1.5 font-bold">({drivingStatus})</span>
           </div>
           <div>
             <span className="text-slate-400">المسافة المقطوعة: </span>
             <b className="text-blue-400 font-mono text-sm">{calculateDistanceKm()} كم</b>
           </div>
           <div>
-            <span className="text-slate-400">المحطات المحددة: </span>
+            <span className="text-slate-400">المحطات المطلوبة: </span>
             <b className="text-amber-400 font-mono text-sm">{assignedStops.length} عملاء</b>
           </div>
           <div>
@@ -220,17 +237,18 @@ export default function LiveTrackingModal({ trip, onClose }) {
           </div>
         </div>
 
-        {/* Interactive Map Area with Google Maps Tiles */}
+        {/* Interactive Map Area with Google Maps Tiles & Uber Animation */}
         <div className="flex-1 relative w-full h-full min-h-[300px]">
           <LeafletMap
             center={currentCoords.lat ? [currentCoords.lat, currentCoords.lng] : [29.9737, 31.1350]}
-            zoom={14}
+            zoom={15}
             reps={repList}
             customers={assignedStops}
             trail={trail}
             salesPoints={salesPoints}
             focusCoords={focusCoords}
             fitAllTrigger={fitAllTrigger}
+            autoFollow={autoFollow}
             initialTileStyle="google_roadmap"
             className="w-full h-full"
           />

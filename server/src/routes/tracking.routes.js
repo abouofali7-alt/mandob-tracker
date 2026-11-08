@@ -1,4 +1,4 @@
-﻿const express = require('express');
+const express = require('express');
 const router = express.Router();
 const { db } = require('../config/db');
 const { verifyToken, requireAdmin } = require('../middleware/auth');
@@ -58,7 +58,7 @@ router.get('/trip-trail/:tripId', verifyToken, requireAdmin, async (req, res) =>
 
 // POST /api/tracking/update-location (REST location update)
 router.post('/update-location', verifyToken, async (req, res) => {
-  const { latitude, longitude, speed, battery } = req.body;
+  const { latitude, longitude, speed, heading, battery } = req.body;
 
   if (!latitude || !longitude) {
     return res.status(400).json({ success: false, message: 'الإحداثيات مطلوبة' });
@@ -99,6 +99,7 @@ router.post('/update-location', verifyToken, async (req, res) => {
         latitude: lat,
         longitude: lng,
         speed: speed || 0,
+        heading: heading != null ? Number(heading) : null,
         battery: battery || null,
         trip_id: trip ? trip.id : null,
         timestamp: new Date().toISOString()
