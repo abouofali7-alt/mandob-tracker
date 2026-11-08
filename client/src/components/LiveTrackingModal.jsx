@@ -1,11 +1,11 @@
-﻿import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect } from 'react';
 import { api, socket } from '../services/api';
 import LeafletMap from './LeafletMap';
 import GoogleMapsViewer from './GoogleMapsViewer';
 import GoogleMapsKeyModal from './GoogleMapsKeyModal';
 import MapboxViewer from './MapboxViewer';
 import MapboxKeyModal from './MapboxKeyModal';
-import { X, Crosshair, Eye, ExternalLink, Radio, Navigation, Key, Sparkles } from 'lucide-react';
+import { X, Crosshair, Eye, ExternalLink, Radio, Navigation, Key, Sparkles, Trash2 } from 'lucide-react';
 
 function formatTimeSafe(dateVal) {
   if (!dateVal) return 'الآن';
@@ -86,10 +86,22 @@ export default function LiveTrackingModal({ trip, onClose }) {
         lastActive: data.timestamp
       });
 
-      setTrail((prev) => [
-        ...prev,
-        { latitude: data.latitude, longitude: data.longitude, speed: data.speed }
-      ]);
+      setTrail((prev) => {
+        const newPt = { latitude: data.latitude, longitude: data.longitude, speed: data.speed };
+        if (!prev || prev.length === 0) return [newPt];
+
+        const last = prev[prev.length - 1];
+        if (last?.latitude != null && last?.longitude != null) {
+          const dLat = (data.latitude - last.latitude) * 111000;
+          const dLng = (data.longitude - last.longitude) * 111000 * Math.cos(last.latitude * Math.PI / 180);
+          const dist = Math.sqrt(dLat * dLat + dLng * dLng);
+
+          // Skip stationary micro-jitter (< 6m)
+          if (dist < 6 && (data.speed || 0) < 3) return prev;
+        }
+
+        return [...prev, newPt];
+      });
 
       setLastSignalTime(new Date());
     }
@@ -99,6 +111,23 @@ export default function LiveTrackingModal({ trip, onClose }) {
       socket.off('rep-location-update', onLocationUpdate);
     };
   }, [trip.rep_id]);
+
+  const handleClearTrail = async () => {
+    if (!trip?.id) return;
+    if (!window.confirm('هل تريد مسح الخطوط القديمة للمسار والبدء من مكان السيارة الحالي؟')) return;
+    try {
+      const res = await api.clearTripTrail(trip.id);
+      if (res.success) {
+        setTrail(currentCoords.lat && currentCoords.lng ? [{
+          latitude: currentCoords.lat,
+          longitude: currentCoords.lng,
+          speed: currentCoords.speed
+        }] : []);
+      }
+    } catch (e) {
+      alert('خطأ في مسح المسار');
+    }
+  };
 
   const handleCenterOnCar = () => {
     if (currentCoords.lat && currentCoords.lng) {
@@ -232,6 +261,16 @@ export default function LiveTrackingModal({ trip, onClose }) {
             >
               <Eye className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">كامل المسار</span>
+            </button>
+
+            {/* Clear Trail Button */}
+            <button
+              onClick={handleClearTrail}
+              className="px-2.5 py-2 bg-slate-800 hover:bg-rose-900/60 text-slate-300 hover:text-rose-200 border border-slate-700 hover:border-rose-500/50 rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1 cursor-pointer"
+              title="مسح أثر المسار القديم للرحلة"
+            >
+              <Trash2 className="w-3.5 h-3.5 text-rose-400" />
+              <span className="hidden sm:inline">مسح المسار</span>
             </button>
 
             {/* Close Button */}

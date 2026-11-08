@@ -319,18 +319,52 @@ export default function LeafletMap({
     return () => map.off('click', handleMapClick);
   }, [pickerMode, pickerLocation?.lat, pickerLocation?.lng, onLocationPick]);
 
-  // Update Trail Polylines WITHOUT recreating layers
+  // Update Trail Polylines with Multi-Segment & Jitter Filtering (Prevents Random Cross-City Lines)
   useEffect(() => {
     const outer = trailPolylineRef.current;
     const inner = trailInnerPolylineRef.current;
     if (!outer || !inner) return;
 
     if (trail && trail.length > 0) {
-      const latlngs = trail
-        .filter((p) => p && p.latitude != null && p.longitude != null && !isNaN(p.latitude) && !isNaN(p.longitude))
-        .map((p) => [Number(p.latitude), Number(p.longitude)]);
-      outer.setLatLngs(latlngs);
-      inner.setLatLngs(latlngs);
+      const segments = [];
+      let currentSegment = [];
+
+      trail.forEach((p) => {
+        if (!p || p.latitude == null || p.longitude == null || isNaN(p.latitude) || isNaN(p.longitude)) return;
+        const lat = Number(p.latitude);
+        const lng = Number(p.longitude);
+
+        if (currentSegment.length === 0) {
+          currentSegment.push([lat, lng]);
+          return;
+        }
+
+        const prev = currentSegment[currentSegment.length - 1];
+        const dLat = (lat - prev[0]) * 111000;
+        const dLng = (lng - prev[1]) * 111000 * Math.cos((prev[0] * Math.PI) / 180);
+        const dist = Math.sqrt(dLat * dLat + dLng * dLng);
+
+        // Skip stationary micro-jitter (< 5m)
+        if (dist < 5 && (p.speed || 0) < 3) return;
+
+        // If jump > 1500m (teleportation/disconnected test), start a fresh line segment!
+        if (dist > 1500) {
+          if (currentSegment.length > 1) {
+            segments.push(currentSegment);
+          }
+          currentSegment = [[lat, lng]];
+          return;
+        }
+
+        currentSegment.push([lat, lng]);
+      });
+
+      if (currentSegment.length > 1) {
+        segments.push(currentSegment);
+      }
+
+      outer.setLatLngs(segments);
+      inner.setLatLngs(segments);
     } else {
       outer.setLatLngs([]);
       inner.setLatLngs([]);

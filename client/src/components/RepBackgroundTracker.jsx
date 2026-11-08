@@ -41,21 +41,39 @@ export default function RepBackgroundTracker() {
   }, [user]);
 
   const lastSentTimeRef = useRef(0);
+  const lastSentPosRef = useRef(null);
 
-  // Real GPS Sender helper with 1.8s throttling for 60fps smooth animation
+  // Real GPS Sender helper with 1.8s throttling & stationary deadband filter
   const sendLocation = (lat, lng, speed = 0, heading = null) => {
     if (!user || !activeTrip || activeTrip.status !== 'in_progress') return;
     const now = Date.now();
     if (now - lastSentTimeRef.current < 1800) return;
-    lastSentTimeRef.current = now;
 
-    setLastCoords({ lat, lng, time: new Date() });
+    const numLat = Number(lat);
+    const numLng = Number(lng);
+    const numSpeed = Number(speed || 0);
+
+    // Filter stationary GPS jitter: if moved < 7m and speed < 3 km/h, skip jitter spam
+    if (lastSentPosRef.current) {
+      const prev = lastSentPosRef.current;
+      const dLat = (numLat - prev.lat) * 111000;
+      const dLng = (numLng - prev.lng) * 111000 * Math.cos(prev.lat * Math.PI / 180);
+      const dist = Math.sqrt(dLat * dLat + dLng * dLng);
+
+      if (dist < 7 && numSpeed < 3) {
+        return;
+      }
+    }
+
+    lastSentTimeRef.current = now;
+    lastSentPosRef.current = { lat: numLat, lng: numLng };
+    setLastCoords({ lat: numLat, lng: numLng, time: new Date() });
 
     const payload = {
       rep_id: user.id,
-      latitude: Number(lat),
-      longitude: Number(lng),
-      speed: Number(speed || 0),
+      latitude: numLat,
+      longitude: numLng,
+      speed: numSpeed,
       heading: heading != null ? Number(heading) : null,
       trip_id: activeTrip.id
     };
@@ -68,11 +86,11 @@ export default function RepBackgroundTracker() {
     }
   };
 
-  // Continuous Real GPS Watcher + Heartbeat Timer (ONLY active during in_progress trip!)
+  // Continuous Real GPS Watcher (ONLY active during in_progress trip!)
   useEffect(() => {
     if (!user || user.role !== 'rep' || !navigator.geolocation || isSimulating || !activeTrip || activeTrip.status !== 'in_progress') return;
 
-    // A. Geolocation Watcher with high precision
+    // Geolocation Watcher with high precision
     const watchId = navigator.geolocation.watchPosition(
       (pos) => {
         // Convert m/s to km/h (pos.coords.speed * 3.6)
@@ -88,24 +106,7 @@ export default function RepBackgroundTracker() {
       { enableHighAccuracy: true, maximumAge: 1000, timeout: 5000 }
     );
 
-    // B. Periodic Heartbeat every 5 seconds to guarantee updates even when stopped at light/customer
-    const heartbeat = setInterval(() => {
-      navigator.geolocation.getCurrentPosition(
-        (pos) => {
-          const speedKmh = pos.coords.speed ? Math.round(pos.coords.speed * 3.6) : 0;
-          sendLocation(
-            pos.coords.latitude,
-            pos.coords.longitude,
-            speedKmh,
-            pos.coords.heading
-          );
-        },
-        () => {},
-        { enableHighAccuracy: true, timeout: 4000 }
-      );
-    }, 5000);
-
-    // C. WakeLock to keep mobile screen active
+    // WakeLock to keep mobile screen active
     let wakeLock = null;
     if ('wakeLock' in navigator) {
       navigator.wakeLock.request('screen').then(lock => { wakeLock = lock; }).catch(() => {});
@@ -113,7 +114,6 @@ export default function RepBackgroundTracker() {
 
     return () => {
       navigator.geolocation.clearWatch(watchId);
-      clearInterval(heartbeat);
       if (wakeLock) wakeLock.release();
     };
   }, [user, activeTrip, isSimulating]);

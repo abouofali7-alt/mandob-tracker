@@ -1,4 +1,4 @@
-﻿import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Navigation, Layers, Compass, Crosshair, Eye, Settings, ShieldCheck, AlertCircle } from 'lucide-react';
 
 function calculateBearing(lat1, lng1, lat2, lng2) {
@@ -282,20 +282,57 @@ export default function MapboxViewer({
     } catch (e) {}
   };
 
-  // Update Route Trail Data
+  // Update Route Trail Data with Smart Multi-Segment Filtering (Prevents Random Cross-City Lines)
   const updateRouteTrail = (map, points) => {
     if (!map || !map.getSource('route-trail-source')) return;
 
-    const coordinates = (points || [])
-      .filter((p) => p && p.latitude != null && p.longitude != null)
-      .map((p) => [Number(p.longitude), Number(p.latitude)]);
+    const lines = [];
+    let currentLine = [];
+
+    (points || []).forEach((p) => {
+      if (!p || p.latitude == null || p.longitude == null) return;
+      const lat = Number(p.latitude);
+      const lng = Number(p.longitude);
+      if (isNaN(lat) || isNaN(lng)) return;
+
+      if (currentLine.length === 0) {
+        currentLine.push([lng, lat]);
+        return;
+      }
+
+      const prev = currentLine[currentLine.length - 1];
+      const prevLng = prev[0];
+      const prevLat = prev[1];
+
+      const dLat = (lat - prevLat) * 111000;
+      const dLng = (lng - prevLng) * 111000 * Math.cos((prevLat * Math.PI) / 180);
+      const dist = Math.sqrt(dLat * dLat + dLng * dLng);
+
+      // Skip stationary micro-jitter (< 5m)
+      if (dist < 5 && (p.speed || 0) < 3) return;
+
+      // If jump > 1500m (disconnected points / teleportation), start a fresh line segment!
+      if (dist > 1500) {
+        if (currentLine.length > 1) {
+          lines.push(currentLine);
+        }
+        currentLine = [[lng, lat]];
+        return;
+      }
+
+      currentLine.push([lng, lat]);
+    });
+
+    if (currentLine.length > 1) {
+      lines.push(currentLine);
+    }
 
     const geojson = {
       type: 'Feature',
       properties: {},
       geometry: {
-        type: 'LineString',
-        coordinates: coordinates
+        type: 'MultiLineString',
+        coordinates: lines
       }
     };
 

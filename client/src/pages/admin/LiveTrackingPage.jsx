@@ -145,10 +145,22 @@ export default function LiveTrackingPage() {
 
       // Append to trail smoothly WITHOUT moving or hijacking camera
       if (selectedRepRef.current && selectedRepRef.current.id === data.rep_id) {
-        setTrail((prev) => [
-          ...prev,
-          { latitude: data.latitude, longitude: data.longitude, speed: data.speed }
-        ]);
+        setTrail((prev) => {
+          const newPt = { latitude: data.latitude, longitude: data.longitude, speed: data.speed };
+          if (!prev || prev.length === 0) return [newPt];
+
+          const last = prev[prev.length - 1];
+          if (last?.latitude != null && last?.longitude != null) {
+            const dLat = (data.latitude - last.latitude) * 111000;
+            const dLng = (data.longitude - last.longitude) * 111000 * Math.cos(last.latitude * Math.PI / 180);
+            const dist = Math.sqrt(dLat * dLat + dLng * dLng);
+
+            // Skip stationary micro-jitter (< 6m)
+            if (dist < 6 && (data.speed || 0) < 3) return prev;
+          }
+
+          return [...prev, newPt];
+        });
       }
 
       setLastUpdate(new Date());

@@ -22,6 +22,44 @@ router.get('/active-reps', verifyToken, requireAdmin, async (req, res) => {
   }
 });
 
+// Helper: Filter out stationary jitter and teleportation anomalies
+function filterCleanTrail(rawLogs) {
+  if (!rawLogs || !Array.isArray(rawLogs) || rawLogs.length === 0) return [];
+  const clean = [];
+
+  for (let i = 0; i < rawLogs.length; i++) {
+    const pt = rawLogs[i];
+    if (pt.latitude == null || pt.longitude == null || isNaN(pt.latitude) || isNaN(pt.longitude)) continue;
+    const lat = Number(pt.latitude);
+    const lng = Number(pt.longitude);
+    const speed = Number(pt.speed || 0);
+
+    if (clean.length === 0) {
+      clean.push({ ...pt, latitude: lat, longitude: lng, speed });
+      continue;
+    }
+
+    const prev = clean[clean.length - 1];
+    const dLat = (lat - prev.latitude) * 111000;
+    const dLng = (lng - prev.longitude) * 111000 * Math.cos(prev.latitude * Math.PI / 180);
+    const distMeters = Math.sqrt(dLat * dLat + dLng * dLng);
+
+    // Filter stationary micro-jitter (< 8 meters when vehicle is stopped)
+    if (distMeters < 8 && speed < 3) {
+      continue;
+    }
+
+    // Filter impossible teleportation jumps (> 2500 meters in a single step)
+    if (distMeters > 2500) {
+      continue;
+    }
+
+    clean.push({ ...pt, latitude: lat, longitude: lng, speed });
+  }
+
+  return clean;
+}
+
 // GET /api/tracking/trip-trail/:tripId (Admin gets route path of a trip)
 router.get('/trip-trail/:tripId', verifyToken, requireAdmin, async (req, res) => {
   const tripId = req.params.tripId;
@@ -50,9 +88,40 @@ router.get('/trip-trail/:tripId', verifyToken, requireAdmin, async (req, res) =>
       WHERE tc.trip_id = ?
     `, [tripId]);
 
-    res.json({ success: true, trail: logs, salesPoints, assignedStops });
+    // Apply smart trail cleaning filter
+    const cleanTrail = filterCleanTrail(logs);
+
+    res.json({ success: true, trail: cleanTrail, salesPoints, assignedStops });
   } catch (err) {
     res.status(500).json({ success: false, message: 'خطأ في جلب مسار الرحلة' });
+  }
+});
+
+// POST /api/tracking/clear-trail/:tripId (Admin can clear messy trail for a trip)
+router.post('/clear-trail/:tripId', verifyToken, requireAdmin, async (req, res) => {
+  const tripId = req.params.tripId;
+  try {
+    const trip = await db.getAsync(`SELECT * FROM trips WHERE id = ?`, [tripId]);
+    if (!trip) {
+      return res.status(404).json({ success: false, message: 'الرحلة غير موجودة' });
+    }
+
+    // Keep only the most recent coordinate of the rep as the fresh starting point
+    const user = await db.getAsync(`SELECT current_lat, current_lng FROM users WHERE id = ?`, [trip.rep_id]);
+
+    await db.runAsync(`DELETE FROM location_logs WHERE trip_id = ?`, [tripId]);
+
+    if (user && user.current_lat && user.current_lng) {
+      await db.runAsync(
+        `INSERT INTO location_logs (trip_id, rep_id, latitude, longitude, speed) VALUES (?, ?, ?, ?, 0)`,
+        [tripId, trip.rep_id, user.current_lat, user.current_lng]
+      );
+    }
+
+    res.json({ success: true, message: 'تم تنظيف مسار الرحلة بنجاح وبدء مسار جديد نقي' });
+  } catch (err) {
+    console.error('Error clearing trail:', err);
+    res.status(500).json({ success: false, message: 'خطأ في تنظيف مسار الرحلة' });
   }
 });
 
@@ -67,6 +136,7 @@ router.post('/update-location', verifyToken, async (req, res) => {
   try {
     const lat = Number(latitude);
     const lng = Number(longitude);
+    const numSpeed = Number(speed || 0);
 
     // Update user's current coordinates & timestamp
     await db.runAsync(
@@ -76,18 +146,33 @@ router.post('/update-location', verifyToken, async (req, res) => {
       [lat, lng, req.user.id]
     );
 
-    // If on a trip, log to location_logs
+    // If on a trip, log to location_logs (prevent stationary jitter flood)
     const trip = await db.getAsync(
       `SELECT id FROM trips WHERE rep_id = ? AND status IN ('in_progress', 'returned')`,
       [req.user.id]
     );
 
     if (trip) {
-      await db.runAsync(
-        `INSERT INTO location_logs (trip_id, rep_id, latitude, longitude, speed, battery)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-        [trip.id, req.user.id, lat, lng, Number(speed || 0), battery ? Number(battery) : null]
+      const lastLog = await db.getAsync(
+        `SELECT latitude, longitude FROM location_logs WHERE trip_id = ? ORDER BY id DESC LIMIT 1`,
+        [trip.id]
       );
+      let shouldLog = true;
+      if (lastLog) {
+        const dLat = (lat - lastLog.latitude) * 111000;
+        const dLng = (lng - lastLog.longitude) * 111000 * Math.cos(lat * Math.PI / 180);
+        const dist = Math.sqrt(dLat * dLat + dLng * dLng);
+        if (dist < 8 && numSpeed < 3) {
+          shouldLog = false; // Stationary drift filter
+        }
+      }
+      if (shouldLog) {
+        await db.runAsync(
+          `INSERT INTO location_logs (trip_id, rep_id, latitude, longitude, speed, battery)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          [trip.id, req.user.id, lat, lng, numSpeed, battery ? Number(battery) : null]
+        );
+      }
     }
 
     // Broadcast via socket

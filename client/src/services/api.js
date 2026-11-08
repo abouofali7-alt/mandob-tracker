@@ -117,6 +117,9 @@ export const api = {
   // Tracking
   getActiveRepsTracking: () => apiFetch('/api/tracking/active-reps'),
   getTripTrail: (tripId) => apiFetch(`/api/tracking/trip-trail/${tripId}`),
+  clearTripTrail: (tripId) => apiFetch(`/api/tracking/clear-trail/${tripId}`, {
+    method: 'POST'
+  }),
   updateLocationREST: (coords) => apiFetch('/api/tracking/update-location', {
     method: 'POST',
     body: JSON.stringify(coords)
