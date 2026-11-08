@@ -1,0 +1,17 @@
+﻿version: '3.8'
+
+services:
+  mandob-app:
+    build:
+      context: ..
+      dockerfile: deployment/Dockerfile
+    container_name: mandob_tracker_app
+    restart: always
+    ports:
+      - "5000:5000"
+    volumes:
+      - ../server/data.db:/app/server/data.db
+    environment:
+      - PORT=5000
+      - NODE_ENV=production
+      - JWT_SECRET=mandob_production_secret_key_change_me
