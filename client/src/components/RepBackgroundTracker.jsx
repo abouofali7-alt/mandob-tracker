@@ -25,15 +25,26 @@ export default function RepBackgroundTracker() {
 
   useEffect(() => {
     checkTrip();
-    const interval = setInterval(checkTrip, 15000);
-    return () => clearInterval(interval);
+    const interval = setInterval(checkTrip, 10000);
+
+    const onTripChange = () => checkTrip();
+    socket.on('trip-started', onTripChange);
+    socket.on('trip-dispatched', onTripChange);
+    socket.on('trip-settled', onTripChange);
+
+    return () => {
+      clearInterval(interval);
+      socket.off('trip-started', onTripChange);
+      socket.off('trip-dispatched', onTripChange);
+      socket.off('trip-settled', onTripChange);
+    };
   }, [user]);
 
   const lastSentTimeRef = useRef(0);
 
   // Real GPS Sender helper with throttling
   const sendLocation = (lat, lng, speed = 0) => {
-    if (!user) return;
+    if (!user || !activeTrip || activeTrip.status !== 'in_progress') return;
     const now = Date.now();
     // Throttle to avoid flooding network and database
     if (now - lastSentTimeRef.current < 2500) return;
@@ -46,7 +57,7 @@ export default function RepBackgroundTracker() {
       latitude: Number(lat),
       longitude: Number(lng),
       speed: Number(speed || 0),
-      trip_id: activeTrip ? activeTrip.id : null
+      trip_id: activeTrip.id
     };
 
     // Send via Socket.io if connected, otherwise fallback to REST
@@ -57,9 +68,9 @@ export default function RepBackgroundTracker() {
     }
   };
 
-  // Continuous Real GPS Watcher + Heartbeat Timer
+  // Continuous Real GPS Watcher + Heartbeat Timer (ONLY active during in_progress trip!)
   useEffect(() => {
-    if (!user || user.role !== 'rep' || !navigator.geolocation || isSimulating) return;
+    if (!user || user.role !== 'rep' || !navigator.geolocation || isSimulating || !activeTrip || activeTrip.status !== 'in_progress') return;
 
     // A. Geolocation Watcher
     const watchId = navigator.geolocation.watchPosition(
@@ -118,7 +129,7 @@ export default function RepBackgroundTracker() {
     }
   };
 
-  if (!user || user.role !== 'rep') return null;
+  if (!user || user.role !== 'rep' || !activeTrip || activeTrip.status !== 'in_progress') return null;
 
   return (
     <div className="fixed bottom-3 left-3 right-3 sm:right-auto z-40 bg-slate-900/95 text-white backdrop-blur-md px-4 py-2.5 rounded-2xl border border-slate-700 shadow-xl flex items-center justify-between gap-3 text-xs">

@@ -1,4 +1,4 @@
-﻿import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect } from 'react';
 import { api, socket } from '../../services/api';
 import StatCard from '../../components/StatCard';
 import { 
@@ -74,10 +74,10 @@ export default function AdminDashboard({ setActiveTab }) {
         </div>
         <div className="flex gap-2">
           <button
-            onClick={() => setActiveTab('tracking')}
+            onClick={() => setActiveTab('active-trips')}
             className="px-4 py-2.5 bg-white text-blue-700 hover:bg-blue-50 font-semibold rounded-xl text-xs sm:text-sm shadow-md transition-all flex items-center gap-1.5 cursor-pointer"
           >
-            <span>فتح الخريطة الحية</span>
+            <span>الرحلات الجارية والمتابعة</span>
             <ArrowUpRight className="w-4 h-4" />
           </button>
           <button

@@ -1,4 +1,4 @@
-﻿import { io } from 'socket.io-client';
+import { io } from 'socket.io-client';
 
 const API_BASE = '';
 
@@ -95,6 +95,9 @@ export const api = {
   }),
   getActiveTrips: () => apiFetch('/api/trips/active'),
   getMyActiveTrip: () => apiFetch('/api/trips/my-active'),
+  startTrip: (tripId) => apiFetch(`/api/trips/${tripId}/start`, {
+    method: 'POST'
+  }),
   returnTrip: (tripId) => apiFetch(`/api/trips/${tripId}/return`, {
     method: 'POST'
   }),

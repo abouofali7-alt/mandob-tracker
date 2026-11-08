@@ -1,4 +1,4 @@
-﻿import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { socket } from '../services/api';
 import { 
@@ -44,7 +44,7 @@ export default function Navbar({ activeTab, setActiveTab }) {
 
   const adminTabs = [
     { id: 'dashboard', label: 'الرئيسية', icon: BarChart3 },
-    { id: 'tracking', label: 'المتابعة الحية', icon: Navigation, highlight: true },
+    { id: 'active-trips', label: 'الرحلات الجارية', icon: Navigation, highlight: true },
     { id: 'dispatch', label: 'تسليم عهدة', icon: Truck },
     { id: 'settlement', label: 'تسوية العهدة', icon: FileCheck },
     { id: 'products', label: 'المخزن والمنتجات', icon: Package },

@@ -1,4 +1,4 @@
-﻿const express = require('express');
+const express = require('express');
 const router = express.Router();
 const { db } = require('../config/db');
 const { verifyToken, requireAdmin } = require('../middleware/auth');
@@ -34,9 +34,9 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
       }
     }
 
-    // Begin Trip creation
+    // Begin Trip creation with status 'pending_start'
     const tripResult = await db.runAsync(
-      `INSERT INTO trips (rep_id, status, notes) VALUES (?, 'in_progress', ?)`,
+      `INSERT INTO trips (rep_id, status, notes) VALUES (?, 'pending_start', ?)`,
       [rep_id, notes || '']
     );
     const tripId = tripResult.lastID;
@@ -70,20 +70,59 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
     // Update rep status
     await db.runAsync(`UPDATE users SET is_on_trip = 1 WHERE id = ?`, [rep_id]);
 
-    // Socket notification if available
+    // Socket notification
     const io = req.app.get('io');
     if (io) {
-      io.emit('trip-dispatched', { tripId, rep_id });
+      io.emit('trip-dispatched', { tripId, rep_id, status: 'pending_start' });
     }
 
-    res.status(201).json({ success: true, message: 'تم تسليم العهدة وتحديد العملاء وبدء الرحلة بنجاح', tripId });
+    res.status(201).json({ success: true, message: 'تم تسليم العهدة وتحديد العملاء بنجاح وبانتظار انطلاق المندوب', tripId });
   } catch (err) {
     console.error('Dispatch error:', err);
     res.status(500).json({ success: false, message: 'خطأ في إنشاء الرحلة والعهدة' });
   }
 });
 
-// GET /api/trips/active (Admin gets all ongoing trips)
+// POST /api/trips/:id/start (Rep confirms departure & starts the trip)
+router.post('/:id/start', verifyToken, async (req, res) => {
+  const tripId = req.params.id;
+
+  try {
+    const trip = await db.getAsync('SELECT * FROM trips WHERE id = ?', [tripId]);
+    if (!trip) {
+      return res.status(404).json({ success: false, message: 'الرحلة غير موجودة' });
+    }
+
+    if (req.user.role !== 'admin' && trip.rep_id !== req.user.id) {
+      return res.status(403).json({ success: false, message: 'غير مصرح لك ببدء هذه الرحلة' });
+    }
+
+    if (trip.status !== 'pending_start') {
+      return res.status(400).json({ success: false, message: 'الرحلة مبدوءة بالفعل أو تم الانتهاء منها' });
+    }
+
+    await db.runAsync(
+      `UPDATE trips SET status = 'in_progress', start_time = CURRENT_TIMESTAMP WHERE id = ?`,
+      [tripId]
+    );
+
+    const io = req.app.get('io');
+    if (io) {
+      io.emit('trip-started', {
+        tripId: Number(tripId),
+        rep_id: trip.rep_id,
+        start_time: new Date().toISOString()
+      });
+    }
+
+    res.json({ success: true, message: 'تم بدء الرحلة بنجاح وبدء تتبع الـ GPS المباشر' });
+  } catch (err) {
+    console.error('Start trip error:', err);
+    res.status(500).json({ success: false, message: 'خطأ في بدء الرحلة' });
+  }
+});
+
+// GET /api/trips/active (Admin gets all active trips: pending_start, in_progress, returned)
 router.get('/active', verifyToken, requireAdmin, async (req, res) => {
   try {
     const trips = await db.allAsync(`
@@ -91,7 +130,7 @@ router.get('/active', verifyToken, requireAdmin, async (req, res) => {
              u.current_lat, u.current_lng, u.last_active
       FROM trips t
       JOIN users u ON u.id = t.rep_id
-      WHERE t.status IN ('in_progress', 'returned')
+      WHERE t.status IN ('pending_start', 'in_progress', 'returned')
       ORDER BY t.start_time DESC
     `);
 
@@ -134,7 +173,7 @@ router.get('/my-active', verifyToken, async (req, res) => {
   try {
     const trip = await db.getAsync(`
       SELECT * FROM trips 
-      WHERE rep_id = ? AND status IN ('in_progress', 'returned')
+      WHERE rep_id = ? AND status IN ('pending_start', 'in_progress', 'returned')
       ORDER BY id DESC LIMIT 1
     `, [req.user.id]);
 

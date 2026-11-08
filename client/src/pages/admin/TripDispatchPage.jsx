@@ -1,4 +1,4 @@
-﻿import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect } from 'react';
 import { api } from '../../services/api';
 import { 
   Truck, Package, Plus, Trash2, CheckCircle2, AlertTriangle, 
@@ -136,7 +136,7 @@ export default function TripDispatchPage({ setActiveTab }) {
 
       const res = await api.dispatchTrip(selectedRepId, itemsPayload, customerIdsPayload, notes);
       if (res.success) {
-        setSuccessMsg('✅ تم تسليم العهدة وتثبيت اللوكيشنات للمندوب وبدء الرحلة بنجاح!');
+        setSuccessMsg('✅ تم تسليم العهدة وتثبيت العملاء بنجاح! الرحلة الآن بانتظار خروج المندوب وبدء الرحلة.');
         setDispatchItems([]);
         setSelectedCustomers([]);
         setSelectedRepId('');
@@ -144,7 +144,7 @@ export default function TripDispatchPage({ setActiveTab }) {
         loadData();
         setTimeout(() => {
           setSuccessMsg('');
-          setActiveTab('tracking');
+          setActiveTab('active-trips');
         }, 1500);
       }
     } catch (err) {

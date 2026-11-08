@@ -1,9 +1,9 @@
-﻿import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect } from 'react';
 import { api, socket } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 import { 
   Truck, Package, Navigation, ReceiptText, CheckCircle2, 
-  MapPin, Phone, Send, ExternalLink, ShieldCheck, ArrowRight 
+  MapPin, Phone, Send, ExternalLink, ShieldCheck, ArrowRight, Play 
 } from 'lucide-react';
 
 export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
@@ -16,6 +16,7 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
   const [currentCoords, setCurrentCoords] = useState(null);
   const [wakeLockActive, setWakeLockActive] = useState(false);
   const [actionMsg, setActionMsg] = useState('');
+  const [startingTrip, setStartingTrip] = useState(false);
 
   const loadMyTrip = async () => {
     try {
@@ -29,6 +30,22 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
       console.error(err);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleStartTrip = async () => {
+    if (!tripData) return;
+    setStartingTrip(true);
+    try {
+      const res = await api.startTrip(tripData.id);
+      if (res.success) {
+        setActionMsg('🚀 تم بدء الرحلة بنجاح! بدأ تتبع الـ GPS وتفعلت المتابعة المباشرة للإدارة.');
+        await loadMyTrip();
+      }
+    } catch (err) {
+      alert(err.message || 'فشل في بدء الرحلة');
+    } finally {
+      setStartingTrip(false);
     }
   };
 
@@ -152,22 +169,34 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
 
           <span className={`text-xs px-3 py-1 rounded-full font-bold flex items-center gap-1.5 ${
             tripData
-              ? 'bg-emerald-400/20 text-emerald-300 border border-emerald-400/30'
+              ? (tripData.status === 'pending_start'
+                  ? 'bg-amber-400/20 text-amber-300 border border-amber-400/30'
+                  : (tripData.status === 'returned'
+                      ? 'bg-blue-400/20 text-blue-300 border border-blue-400/30'
+                      : 'bg-emerald-400/20 text-emerald-300 border border-emerald-400/30'))
               : 'bg-white/10 text-slate-200'
           }`}>
-            <span className={`w-2 h-2 rounded-full ${tripData ? 'bg-emerald-400 animate-pulse' : 'bg-slate-400'}`}></span>
-            <span>{tripData ? (tripData.status === 'returned' ? 'في طريق العودة للمقر' : 'رحلة عمل نشطة') : 'لا توجد رحلة حالياً'}</span>
+            <span className={`w-2 h-2 rounded-full ${
+              tripData 
+                ? (tripData.status === 'pending_start' ? 'bg-amber-400' : (tripData.status === 'returned' ? 'bg-blue-400' : 'bg-emerald-400 animate-pulse'))
+                : 'bg-slate-400'
+            }`}></span>
+            <span>
+              {tripData 
+                ? (tripData.status === 'pending_start' ? 'بانتظار خروجك وبدء الرحلة' : (tripData.status === 'returned' ? 'في طريق العودة للمقر' : 'في الميدان - رحلة نشطة'))
+                : 'لا توجد رحلة حالياً'}
+            </span>
           </span>
         </div>
 
         {/* GPS Live Status Indicator */}
         <div className="bg-black/20 rounded-2xl p-3 backdrop-blur-md flex items-center justify-between text-xs">
           <div className="flex items-center gap-2">
-            <Navigation className={`w-4 h-4 ${isTracking ? 'text-emerald-400 animate-spin-slow' : 'text-slate-400'}`} />
+            <Navigation className={`w-4 h-4 ${tripData?.status === 'in_progress' ? 'text-emerald-400 animate-spin-slow' : 'text-slate-400'}`} />
             <span>
-              {isTracking 
-                ? (currentCoords ? `GPS متصل (${currentCoords.lat.toFixed(4)}, ${currentCoords.lng.toFixed(4)})` : 'جاري التقاط إشارة الأقمار الصناعية...')
-                : 'التتبع متوقف'}
+              {tripData?.status === 'in_progress'
+                ? (currentCoords ? `GPS مباشر متصل (${currentCoords.lat.toFixed(4)}, ${currentCoords.lng.toFixed(4)})` : 'جاري التقاط إشارة الأقمار الصناعية...')
+                : (tripData?.status === 'pending_start' ? 'التتبع في وضع الاستعداد حتى تبدأ الرحلة' : 'التتبع متوقف')}
             </span>
           </div>
           {wakeLockActive && (
@@ -177,6 +206,32 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
           )}
         </div>
       </div>
+
+      {/* START TRIP PROMPT BANNER FOR PENDING_START */}
+      {tripData && tripData.status === 'pending_start' && (
+        <div className="bg-linear-to-r from-amber-500 via-orange-500 to-amber-600 text-white rounded-3xl p-5 shadow-xl space-y-3">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-3">
+              <div className="w-11 h-11 bg-white/20 rounded-2xl flex items-center justify-center text-xl">
+                🚗
+              </div>
+              <div>
+                <h2 className="text-base font-bold">لديك رحلة وعهدة جديدة بانتظار الانطلاق!</h2>
+                <p className="text-amber-100 text-xs">اضغط على الزر أدناه عند خروجك الفعلي من المقر لبدء الرحلة وتفعيل تتبع الـ GPS</p>
+              </div>
+            </div>
+          </div>
+
+          <button
+            onClick={handleStartTrip}
+            disabled={startingTrip}
+            className="w-full py-3.5 bg-white text-orange-700 hover:bg-amber-50 rounded-2xl font-black text-sm shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-98"
+          >
+            <Play className="w-5 h-5 fill-orange-700" />
+            <span>{startingTrip ? 'جاري تأكيد الخروج...' : '🚗 بدء الرحلة الآن (خروج من المخزن للميدان)'}</span>
+          </button>
+        </div>
+      )}
 
       {tripData ? (
         <div className="space-y-4">

@@ -60,7 +60,7 @@ function createSaleIcon(amount) {
 
 export default function LeafletMap({
   center = [29.9737, 31.1350], // Cairo / Giza central hub
-  zoom = 12,
+  zoom = 13,
   reps = [],
   customers = [],
   trail = [],
@@ -70,10 +70,13 @@ export default function LeafletMap({
   onLocationPick = null,
   focusCoords = null,
   fitAllTrigger = null,
+  initialTileStyle = 'google_roadmap', // 'google_roadmap' | 'google_hybrid' | 'cartodb'
   className = "h-[580px] w-full rounded-2xl overflow-hidden border border-slate-200 shadow-inner relative z-0"
 }) {
   const mapContainerRef = useRef(null);
   const mapInstanceRef = useRef(null);
+  const [mapStyle, setMapStyle] = useState(initialTileStyle);
+  const tileLayerRef = useRef(null);
   
   // Persistent layers
   const markersLayerRef = useRef(null);
@@ -83,7 +86,27 @@ export default function LeafletMap({
   const salesMarkersMapRef = useRef(new Map());
   const hasInitialCenteredRef = useRef(false);
 
-  // Initialize Map Once with CartoDB Voyager tiles (High performance, crisp Arabic labels, no throttling)
+  const getTileConfig = (style) => {
+    if (style === 'google_hybrid') {
+      return {
+        url: 'https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}',
+        options: { maxZoom: 20, subdomains: ['mt0', 'mt1', 'mt2', 'mt3'] }
+      };
+    }
+    if (style === 'cartodb') {
+      return {
+        url: 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',
+        options: { maxZoom: 19, subdomains: 'abcd' }
+      };
+    }
+    // Default: Google Roadmap (High quality, familiar streets, Arabic labels)
+    return {
+      url: 'https://mt1.google.com/vt/lyrs=m&x={x}&y={y}&z={z}',
+      options: { maxZoom: 20, subdomains: ['mt0', 'mt1', 'mt2', 'mt3'] }
+    };
+  };
+
+  // Initialize Map Once
   useEffect(() => {
     if (!mapContainerRef.current) return;
     if (mapInstanceRef.current) return;
@@ -96,11 +119,8 @@ export default function LeafletMap({
       attributionControl: false
     }).setView([initialLat, initialLng], zoom);
 
-    // Fast, ultra-reliable tiles with full Middle East edge support
-    L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', {
-      subdomains: 'abcd',
-      maxZoom: 19,
-    }).addTo(map);
+    const cfg = getTileConfig(initialTileStyle);
+    tileLayerRef.current = L.tileLayer(cfg.url, cfg.options).addTo(map);
 
     markersLayerRef.current = L.layerGroup().addTo(map);
 
@@ -126,6 +146,20 @@ export default function LeafletMap({
       mapInstanceRef.current = null;
     };
   }, []);
+
+  // Switch Tile Style on user toggle
+  const switchMapStyle = (newStyle) => {
+    const map = mapInstanceRef.current;
+    if (!map) return;
+    setMapStyle(newStyle);
+
+    if (tileLayerRef.current) {
+      map.removeLayer(tileLayerRef.current);
+    }
+
+    const cfg = getTileConfig(newStyle);
+    tileLayerRef.current = L.tileLayer(cfg.url, cfg.options).addTo(map);
+  };
 
   // Center/Zoom on Rep ONLY when explicitly requested (e.g. clicking "تركيز الكاميرا")
   useEffect(() => {
@@ -314,6 +348,32 @@ export default function LeafletMap({
   return (
     <div className={className}>
       <div ref={mapContainerRef} className="w-full h-full min-h-[400px]" style={{ zIndex: 1 }} />
+
+      {/* Layer Toggle: Google Maps vs Satellite */}
+      <div className="absolute top-3 left-3 z-[1000] bg-white/95 backdrop-blur-md rounded-xl p-1 border border-slate-200 shadow-md flex items-center gap-1 text-[11px] font-bold">
+        <button
+          type="button"
+          onClick={() => switchMapStyle('google_roadmap')}
+          className={`px-2.5 py-1 rounded-lg transition-all cursor-pointer ${
+            mapStyle === 'google_roadmap'
+              ? 'bg-blue-600 text-white shadow-xs'
+              : 'text-slate-600 hover:bg-slate-100'
+          }`}
+        >
+          🗺️ خرائط Google
+        </button>
+        <button
+          type="button"
+          onClick={() => switchMapStyle('google_hybrid')}
+          className={`px-2.5 py-1 rounded-lg transition-all cursor-pointer ${
+            mapStyle === 'google_hybrid'
+              ? 'bg-blue-600 text-white shadow-xs'
+              : 'text-slate-600 hover:bg-slate-100'
+          }`}
+        >
+          🛰️ قمر صناعي
+        </button>
+      </div>
     </div>
   );
 }

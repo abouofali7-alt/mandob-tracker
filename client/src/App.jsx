@@ -7,6 +7,7 @@ import ErrorBoundary from './components/ErrorBoundary';
 
 // Admin Pages
 import AdminDashboard from './pages/admin/AdminDashboard';
+import ActiveTripsPage from './pages/admin/ActiveTripsPage';
 import LiveTrackingPage from './pages/admin/LiveTrackingPage';
 import TripDispatchPage from './pages/admin/TripDispatchPage';
 import SettlementPage from './pages/admin/SettlementPage';
@@ -51,9 +52,9 @@ function MainApp() {
         {isAdmin ? (
           <>
             {adminTab === 'dashboard' && <AdminDashboard setActiveTab={setAdminTab} />}
-            {adminTab === 'tracking' && (
+            {(adminTab === 'active-trips' || adminTab === 'tracking') && (
               <ErrorBoundary>
-                <LiveTrackingPage />
+                <ActiveTripsPage setActiveTab={setAdminTab} />
               </ErrorBoundary>
             )}
             {adminTab === 'dispatch' && <TripDispatchPage setActiveTab={setAdminTab} />}
