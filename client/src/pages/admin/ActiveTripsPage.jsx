@@ -1,8 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import { api, socket } from '../../services/api';
 import LiveTrackingModal from '../../components/LiveTrackingModal';
+import GoogleMapsKeyModal from '../../components/GoogleMapsKeyModal';
 import { 
-  Truck, Navigation, RefreshCw, Package, ArrowRight, Lock 
+  Truck, Navigation, RefreshCw, Package, ArrowRight, Lock, Key 
 } from 'lucide-react';
 
 function formatTimeSafe(dateVal) {
@@ -21,6 +22,7 @@ export default function ActiveTripsPage({ setActiveTab }) {
   const [trips, setTrips] = useState([]);
   const [loading, setLoading] = useState(true);
   const [selectedTripForModal, setSelectedTripForModal] = useState(null);
+  const [showKeyModal, setShowKeyModal] = useState(false);
   const [filter, setFilter] = useState('all'); // all, in_progress, pending_start, returned
 
   const loadTrips = async () => {
@@ -114,6 +116,15 @@ export default function ActiveTripsPage({ setActiveTab }) {
               <span>تسليم عهدة جديدة</span>
             </button>
           )}
+
+          <button
+            onClick={() => setShowKeyModal(true)}
+            className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shadow-xs"
+            title="إعداد وتفعيل مفتاح Google Maps API الرسمي"
+          >
+            <Key className="w-3.5 h-3.5 text-blue-600" />
+            <span className="hidden sm:inline">إعدادات Google API</span>
+          </button>
 
           <button
             onClick={loadTrips}
@@ -311,6 +322,13 @@ export default function ActiveTripsPage({ setActiveTab }) {
         <LiveTrackingModal
           trip={selectedTripForModal}
           onClose={() => setSelectedTripForModal(null)}
+        />
+      )}
+
+      {/* Google Maps API Key Settings Modal */}
+      {showKeyModal && (
+        <GoogleMapsKeyModal
+          onClose={() => setShowKeyModal(false)}
         />
       )}
     </div>

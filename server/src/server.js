@@ -1,4 +1,4 @@
-﻿const express = require('express');
+const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
 const cors = require('cors');
@@ -38,6 +38,7 @@ app.use('/api/users', require('./routes/user.routes'));
 app.use('/api/trips', require('./routes/trip.routes'));
 app.use('/api/invoices', require('./routes/invoice.routes'));
 app.use('/api/tracking', require('./routes/tracking.routes'));
+app.use('/api/settings', require('./routes/settings.routes'));
 
 // Overview Stats Endpoint (Admin)
 app.get('/api/stats', verifyToken, async (req, res) => {

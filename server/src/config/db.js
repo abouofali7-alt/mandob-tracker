@@ -1,4 +1,4 @@
-﻿const sqlite3 = require('sqlite3').verbose();
+const sqlite3 = require('sqlite3').verbose();
 const path = require('path');
 const bcrypt = require('bcryptjs');
 
@@ -176,6 +176,15 @@ async function initDB() {
       recorded_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       FOREIGN KEY (rep_id) REFERENCES users(id),
       FOREIGN KEY (trip_id) REFERENCES trips(id)
+    );
+  `);
+
+  // System Settings table (for Google Maps API Key and app configs)
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS system_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
     );
   `);
 

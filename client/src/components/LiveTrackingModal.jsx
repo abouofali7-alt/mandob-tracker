@@ -1,7 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import { api, socket } from '../services/api';
 import LeafletMap from './LeafletMap';
-import { X, Crosshair, Eye, ExternalLink, Radio, Navigation, Gauge, Compass } from 'lucide-react';
+import GoogleMapsViewer from './GoogleMapsViewer';
+import GoogleMapsKeyModal from './GoogleMapsKeyModal';
+import { X, Crosshair, Eye, ExternalLink, Radio, Navigation, Key } from 'lucide-react';
 
 function formatTimeSafe(dateVal) {
   if (!dateVal) return 'الآن';
@@ -29,6 +31,8 @@ export default function LiveTrackingModal({ trip, onClose }) {
   const [focusCoords, setFocusCoords] = useState(null);
   const [fitAllTrigger, setFitAllTrigger] = useState(0);
   const [autoFollow, setAutoFollow] = useState(true);
+  const [googleMapsKey, setGoogleMapsKey] = useState('');
+  const [showKeyModal, setShowKeyModal] = useState(false);
   const [lastSignalTime, setLastSignalTime] = useState(new Date());
 
   // Fetch initial trail & stops
@@ -49,6 +53,17 @@ export default function LiveTrackingModal({ trip, onClose }) {
 
     return () => { isMounted = false; };
   }, [trip?.id]);
+
+  // Fetch Google Maps API Key
+  useEffect(() => {
+    api.getGoogleMapsKey()
+      .then((res) => {
+        if (res.success && res.key) {
+          setGoogleMapsKey(res.key);
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   // Real-time socket listener for rep's movements
   useEffect(() => {
@@ -169,6 +184,16 @@ export default function LiveTrackingModal({ trip, onClose }) {
 
           {/* Action buttons & Close */}
           <div className="flex items-center gap-2 w-full sm:w-auto justify-end flex-wrap">
+            {/* Google Maps API Key Button */}
+            <button
+              onClick={() => setShowKeyModal(true)}
+              className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer"
+              title="إعداد مفتاح Google Maps API الرسمي"
+            >
+              <Key className="w-3.5 h-3.5 text-blue-400" />
+              <span className="hidden sm:inline">{googleMapsKey ? 'Google Maps مفعّل' : 'تفعيل Google API'}</span>
+            </button>
+
             {/* Auto-Follow Camera Button */}
             <button
               onClick={() => setAutoFollow(!autoFollow)}
@@ -237,21 +262,51 @@ export default function LiveTrackingModal({ trip, onClose }) {
           </div>
         </div>
 
-        {/* Interactive Map Area with Google Maps Tiles & Uber Animation */}
+        {/* Interactive Map Area (Official Google Maps SDK vs Leaflet Fallback) */}
         <div className="flex-1 relative w-full h-full min-h-[300px]">
-          <LeafletMap
-            center={currentCoords.lat ? [currentCoords.lat, currentCoords.lng] : [29.9737, 31.1350]}
-            zoom={15}
-            reps={repList}
-            customers={assignedStops}
-            trail={trail}
-            salesPoints={salesPoints}
-            focusCoords={focusCoords}
-            fitAllTrigger={fitAllTrigger}
-            autoFollow={autoFollow}
-            initialTileStyle="google_roadmap"
-            className="w-full h-full"
-          />
+          {googleMapsKey ? (
+            <GoogleMapsViewer
+              apiKey={googleMapsKey}
+              center={{ lat: currentCoords.lat || 29.9737, lng: currentCoords.lng || 31.1350 }}
+              zoom={15}
+              reps={repList}
+              customers={assignedStops}
+              trail={trail}
+              salesPoints={salesPoints}
+              autoFollow={autoFollow}
+              onOpenSettings={() => setShowKeyModal(true)}
+              className="w-full h-full"
+            />
+          ) : (
+            <div className="w-full h-full relative">
+              {/* Informative Floating Banner */}
+              <div className="absolute top-3 left-1/2 -translate-x-1/2 z-[1000] bg-slate-900/95 text-white backdrop-blur-md px-3.5 py-1.5 rounded-full border border-blue-500/40 shadow-lg text-[11px] font-bold flex items-center gap-2">
+                <span className="w-2 h-2 rounded-full bg-blue-400 animate-pulse"></span>
+                <span>الخريطة بالوضع التلقائي</span>
+                <span className="text-slate-500">•</span>
+                <button
+                  onClick={() => setShowKeyModal(true)}
+                  className="text-blue-300 hover:text-white underline cursor-pointer"
+                >
+                  تفعيل Google Maps SDK الرسمي 🔑
+                </button>
+              </div>
+
+              <LeafletMap
+                center={currentCoords.lat ? [currentCoords.lat, currentCoords.lng] : [29.9737, 31.1350]}
+                zoom={15}
+                reps={repList}
+                customers={assignedStops}
+                trail={trail}
+                salesPoints={salesPoints}
+                focusCoords={focusCoords}
+                fitAllTrigger={fitAllTrigger}
+                autoFollow={autoFollow}
+                initialTileStyle="google_roadmap"
+                className="w-full h-full"
+              />
+            </div>
+          )}
         </div>
 
         {/* Modal Footer Summary */}
@@ -266,6 +321,14 @@ export default function LiveTrackingModal({ trip, onClose }) {
         </div>
 
       </div>
+
+      {/* Google Maps API Key Modal */}
+      {showKeyModal && (
+        <GoogleMapsKeyModal
+          onClose={() => setShowKeyModal(false)}
+          onKeySaved={(newKey) => setGoogleMapsKey(newKey)}
+        />
+      )}
     </div>
   );
 }

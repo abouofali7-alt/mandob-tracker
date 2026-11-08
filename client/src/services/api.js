@@ -127,5 +127,12 @@ export const api = {
   }),
 
   // Stats
-  getStats: () => apiFetch('/api/stats')
+  getStats: () => apiFetch('/api/stats'),
+
+  // Settings
+  getGoogleMapsKey: () => apiFetch('/api/settings/google-maps-key'),
+  saveGoogleMapsKey: (key) => apiFetch('/api/settings/google-maps-key', {
+    method: 'POST',
+    body: JSON.stringify({ key })
+  })
 };
