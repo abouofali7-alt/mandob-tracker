@@ -134,5 +134,15 @@ export const api = {
   saveGoogleMapsKey: (key) => apiFetch('/api/settings/google-maps-key', {
     method: 'POST',
     body: JSON.stringify({ key })
+  }),
+  getMapboxToken: () => apiFetch('/api/settings/mapbox-token'),
+  saveMapboxToken: (token) => apiFetch('/api/settings/mapbox-token', {
+    method: 'POST',
+    body: JSON.stringify({ token })
+  }),
+  getMapConfig: () => apiFetch('/api/settings/map-config'),
+  saveMapConfig: (provider) => apiFetch('/api/settings/map-config', {
+    method: 'POST',
+    body: JSON.stringify({ provider })
   })
 };

@@ -1,7 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { api, socket } from '../../services/api';
 import LeafletMap from '../../components/LeafletMap';
-import { RefreshCw, Crosshair, Eye, Play, Square, Radio } from 'lucide-react';
+import MapboxViewer from '../../components/MapboxViewer';
+import MapboxKeyModal from '../../components/MapboxKeyModal';
+import { RefreshCw, Crosshair, Eye, Play, Square, Radio, Sparkles } from 'lucide-react';
 
 function formatTimeSafe(dateVal) {
   if (!dateVal) return 'الآن';
@@ -27,6 +29,19 @@ export default function LiveTrackingPage() {
   const [isSimulating, setIsSimulating] = useState(false);
   const [loading, setLoading] = useState(true);
   const [lastUpdate, setLastUpdate] = useState(new Date());
+  const [mapboxToken, setMapboxToken] = useState('');
+  const [showMapboxModal, setShowMapboxModal] = useState(false);
+
+  // Fetch Mapbox token
+  useEffect(() => {
+    api.getMapboxToken()
+      .then((res) => {
+        if (res.success && res.token) {
+          setMapboxToken(res.token);
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   // Keep ref in sync without triggering effects
   useEffect(() => {
@@ -256,6 +271,15 @@ export default function LiveTrackingPage() {
           )}
 
           <button
+            onClick={() => setShowMapboxModal(true)}
+            className="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer"
+            title="إعداد وتفعيل خرائط Mapbox المتطورة"
+          >
+            <Sparkles className="w-4 h-4 text-cyan-400" />
+            <span>{mapboxToken ? 'Mapbox 3D مفعّل' : 'تفعيل Mapbox (مجاني)'}</span>
+          </button>
+
+          <button
             onClick={() => loadData(false)}
             className="p-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl transition-colors cursor-pointer text-xs"
             title="تحديث"
@@ -356,15 +380,46 @@ export default function LiveTrackingPage() {
 
         {/* Map Area */}
         <div className="lg:col-span-3 h-[620px] rounded-2xl overflow-hidden border border-slate-200 shadow-xs relative">
-          <LeafletMap
-            reps={reps}
-            customers={tripCustomers}
-            trail={trail}
-            salesPoints={salesPoints}
-            focusCoords={focusCoords}
-            fitAllTrigger={fitAllTrigger}
-            className="w-full h-full"
-          />
+          {mapboxToken ? (
+            <MapboxViewer
+              accessToken={mapboxToken}
+              center={selectedRep?.current_lat ? { lat: selectedRep.current_lat, lng: selectedRep.current_lng } : { lat: 29.9737, lng: 31.1350 }}
+              zoom={15}
+              reps={selectedRep && selectedRep.current_lat ? [selectedRep] : reps}
+              customers={tripCustomers}
+              trail={trail}
+              salesPoints={salesPoints}
+              autoFollow={true}
+              onOpenSettings={() => setShowMapboxModal(true)}
+              className="w-full h-full"
+            />
+          ) : (
+            <div className="w-full h-full relative">
+              {/* Informative Floating Banner */}
+              <div className="absolute top-3 left-1/2 -translate-x-1/2 z-[1000] bg-slate-900/95 text-white backdrop-blur-md px-4 py-1.5 rounded-full border border-cyan-500/40 shadow-lg text-[11px] font-bold flex items-center gap-2">
+                <span className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse"></span>
+                <span>الخريطة بالوضع التلقائي</span>
+                <span className="text-slate-500">•</span>
+                <button
+                  onClick={() => setShowMapboxModal(true)}
+                  className="text-cyan-300 hover:text-white underline cursor-pointer flex items-center gap-1 font-bold"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-cyan-400 inline" />
+                  <span>تفعيل Mapbox ثلاثي الأبعاد 3D (مجاني وبدون فيزا)</span>
+                </button>
+              </div>
+
+              <LeafletMap
+                reps={reps}
+                customers={tripCustomers}
+                trail={trail}
+                salesPoints={salesPoints}
+                focusCoords={focusCoords}
+                fitAllTrigger={fitAllTrigger}
+                className="w-full h-full"
+              />
+            </div>
+          )}
 
           {/* Map Overlay Badge */}
           <div className="absolute bottom-4 right-4 bg-white/95 backdrop-blur-md p-3.5 rounded-xl border border-slate-200 shadow-md text-xs space-y-1.5 z-20 pointer-events-none">
@@ -384,6 +439,14 @@ export default function LiveTrackingPage() {
           </div>
         </div>
       </div>
+
+      {/* Mapbox Token Settings Modal */}
+      {showMapboxModal && (
+        <MapboxKeyModal
+          onClose={() => setShowMapboxModal(false)}
+          onTokenSaved={(newToken) => setMapboxToken(newToken)}
+        />
+      )}
     </div>
   );
 }

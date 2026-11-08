@@ -1,9 +1,11 @@
-import React, { useState, useEffect } from 'react';
+﻿import React, { useState, useEffect } from 'react';
 import { api, socket } from '../services/api';
 import LeafletMap from './LeafletMap';
 import GoogleMapsViewer from './GoogleMapsViewer';
 import GoogleMapsKeyModal from './GoogleMapsKeyModal';
-import { X, Crosshair, Eye, ExternalLink, Radio, Navigation, Key } from 'lucide-react';
+import MapboxViewer from './MapboxViewer';
+import MapboxKeyModal from './MapboxKeyModal';
+import { X, Crosshair, Eye, ExternalLink, Radio, Navigation, Key, Sparkles } from 'lucide-react';
 
 function formatTimeSafe(dateVal) {
   if (!dateVal) return 'الآن';
@@ -31,8 +33,11 @@ export default function LiveTrackingModal({ trip, onClose }) {
   const [focusCoords, setFocusCoords] = useState(null);
   const [fitAllTrigger, setFitAllTrigger] = useState(0);
   const [autoFollow, setAutoFollow] = useState(true);
+  
+  const [mapboxToken, setMapboxToken] = useState('');
   const [googleMapsKey, setGoogleMapsKey] = useState('');
-  const [showKeyModal, setShowKeyModal] = useState(false);
+  const [showMapboxModal, setShowMapboxModal] = useState(false);
+  const [showGoogleModal, setShowGoogleModal] = useState(false);
   const [lastSignalTime, setLastSignalTime] = useState(new Date());
 
   // Fetch initial trail & stops
@@ -54,12 +59,13 @@ export default function LiveTrackingModal({ trip, onClose }) {
     return () => { isMounted = false; };
   }, [trip?.id]);
 
-  // Fetch Google Maps API Key
+  // Fetch Map Configuration (Mapbox & Google Maps)
   useEffect(() => {
-    api.getGoogleMapsKey()
+    api.getMapConfig()
       .then((res) => {
-        if (res.success && res.key) {
-          setGoogleMapsKey(res.key);
+        if (res.success) {
+          if (res.mapboxToken) setMapboxToken(res.mapboxToken);
+          if (res.googleMapsKey) setGoogleMapsKey(res.googleMapsKey);
         }
       })
       .catch(() => {});
@@ -184,14 +190,14 @@ export default function LiveTrackingModal({ trip, onClose }) {
 
           {/* Action buttons & Close */}
           <div className="flex items-center gap-2 w-full sm:w-auto justify-end flex-wrap">
-            {/* Google Maps API Key Button */}
+            {/* Mapbox Token Settings Button */}
             <button
-              onClick={() => setShowKeyModal(true)}
+              onClick={() => setShowMapboxModal(true)}
               className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer"
-              title="إعداد مفتاح Google Maps API الرسمي"
+              title="إعداد وتفعيل خرائط Mapbox المتطورة بدون بطاقة بنكية"
             >
-              <Key className="w-3.5 h-3.5 text-blue-400" />
-              <span className="hidden sm:inline">{googleMapsKey ? 'Google Maps مفعّل' : 'تفعيل Google API'}</span>
+              <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
+              <span>{mapboxToken ? 'Mapbox مفعّل 🚀' : 'تفعيل Mapbox (مجاني)'}</span>
             </button>
 
             {/* Auto-Follow Camera Button */}
@@ -208,7 +214,7 @@ export default function LiveTrackingModal({ trip, onClose }) {
               <span>{autoFollow ? 'المتابعة: مفعّلة' : 'تثبيت الكاميرا'}</span>
             </button>
 
-            {/* Open Google Maps Button */}
+            {/* Open External Google Maps Button */}
             <button
               onClick={handleOpenGoogleMaps}
               disabled={!currentCoords.lat}
@@ -262,9 +268,22 @@ export default function LiveTrackingModal({ trip, onClose }) {
           </div>
         </div>
 
-        {/* Interactive Map Area (Official Google Maps SDK vs Leaflet Fallback) */}
+        {/* Interactive Map Area (Mapbox GL vs Google Maps vs Leaflet Fallback) */}
         <div className="flex-1 relative w-full h-full min-h-[300px]">
-          {googleMapsKey ? (
+          {mapboxToken ? (
+            <MapboxViewer
+              accessToken={mapboxToken}
+              center={{ lat: currentCoords.lat || 29.9737, lng: currentCoords.lng || 31.1350 }}
+              zoom={15.5}
+              reps={repList}
+              customers={assignedStops}
+              trail={trail}
+              salesPoints={salesPoints}
+              autoFollow={autoFollow}
+              onOpenSettings={() => setShowMapboxModal(true)}
+              className="w-full h-full"
+            />
+          ) : googleMapsKey ? (
             <GoogleMapsViewer
               apiKey={googleMapsKey}
               center={{ lat: currentCoords.lat || 29.9737, lng: currentCoords.lng || 31.1350 }}
@@ -274,21 +293,22 @@ export default function LiveTrackingModal({ trip, onClose }) {
               trail={trail}
               salesPoints={salesPoints}
               autoFollow={autoFollow}
-              onOpenSettings={() => setShowKeyModal(true)}
+              onOpenSettings={() => setShowGoogleModal(true)}
               className="w-full h-full"
             />
           ) : (
             <div className="w-full h-full relative">
               {/* Informative Floating Banner */}
-              <div className="absolute top-3 left-1/2 -translate-x-1/2 z-[1000] bg-slate-900/95 text-white backdrop-blur-md px-3.5 py-1.5 rounded-full border border-blue-500/40 shadow-lg text-[11px] font-bold flex items-center gap-2">
-                <span className="w-2 h-2 rounded-full bg-blue-400 animate-pulse"></span>
+              <div className="absolute top-3 left-1/2 -translate-x-1/2 z-[1000] bg-slate-900/95 text-white backdrop-blur-md px-4 py-2 rounded-full border border-cyan-500/40 shadow-lg text-[11px] font-bold flex items-center gap-2">
+                <span className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse"></span>
                 <span>الخريطة بالوضع التلقائي</span>
                 <span className="text-slate-500">•</span>
                 <button
-                  onClick={() => setShowKeyModal(true)}
-                  className="text-blue-300 hover:text-white underline cursor-pointer"
+                  onClick={() => setShowMapboxModal(true)}
+                  className="text-cyan-300 hover:text-white underline cursor-pointer flex items-center gap-1 font-bold"
                 >
-                  تفعيل Google Maps SDK الرسمي 🔑
+                  <Sparkles className="w-3.5 h-3.5 text-cyan-400 inline" />
+                  <span>تفعيل Mapbox ثلاثي الأبعاد 3D (مجاني وبدون فيزا)</span>
                 </button>
               </div>
 
@@ -322,10 +342,18 @@ export default function LiveTrackingModal({ trip, onClose }) {
 
       </div>
 
+      {/* Mapbox Token Modal */}
+      {showMapboxModal && (
+        <MapboxKeyModal
+          onClose={() => setShowMapboxModal(false)}
+          onTokenSaved={(newToken) => setMapboxToken(newToken)}
+        />
+      )}
+
       {/* Google Maps API Key Modal */}
-      {showKeyModal && (
+      {showGoogleModal && (
         <GoogleMapsKeyModal
-          onClose={() => setShowKeyModal(false)}
+          onClose={() => setShowGoogleModal(false)}
           onKeySaved={(newKey) => setGoogleMapsKey(newKey)}
         />
       )}
