@@ -5,7 +5,7 @@ const API_BASE = '';
 export const socket = io(window.location.origin, {
   autoConnect: true,
   reconnection: true,
-  reconnectionAttempts: 10,
+  reconnectionAttempts: 20,
   reconnectionDelay: 1000,
 });
 
@@ -88,7 +88,7 @@ export const api = {
     method: 'DELETE'
   }),
 
-  // Trips & Custody (Now with customer_ids!)
+  // Trips & Custody
   dispatchTrip: (rep_id, items, customer_ids, notes) => apiFetch('/api/trips/dispatch', {
     method: 'POST',
     body: JSON.stringify({ rep_id, items, customer_ids, notes })
@@ -117,6 +117,10 @@ export const api = {
   updateLocationREST: (coords) => apiFetch('/api/tracking/update-location', {
     method: 'POST',
     body: JSON.stringify(coords)
+  }),
+  simulateMovement: (rep_id, enable) => apiFetch('/api/tracking/simulate-movement', {
+    method: 'POST',
+    body: JSON.stringify({ rep_id, enable })
   }),
 
   // Stats

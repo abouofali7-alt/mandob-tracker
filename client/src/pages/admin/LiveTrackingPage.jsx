@@ -1,29 +1,45 @@
-﻿import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect } from 'react';
 import { api, socket } from '../../services/api';
 import LeafletMap from '../../components/LeafletMap';
 import { 
-  Navigation, RefreshCw, Battery, Gauge, User, MapPin, 
-  Clock, CheckCircle, Eye, AlertCircle, ShoppingBag 
+  Navigation, RefreshCw, Crosshair, MapPin, 
+  Clock, Gauge, Eye, Play, Square, AlertCircle, ShoppingBag, Radio 
 } from 'lucide-react';
 
 export default function LiveTrackingPage() {
   const [reps, setReps] = useState([]);
-  const [customers, setCustomers] = useState([]);
+  const [tripCustomers, setTripCustomers] = useState([]);
   const [selectedRep, setSelectedRep] = useState(null);
+  const selectedRepRef = useRef(null);
   const [trail, setTrail] = useState([]);
   const [salesPoints, setSalesPoints] = useState([]);
+  const [focusCoords, setFocusCoords] = useState(null);
+  const [fitAllTrigger, setFitAllTrigger] = useState(0);
+  const [isSimulating, setIsSimulating] = useState(false);
   const [loading, setLoading] = useState(true);
   const [lastUpdate, setLastUpdate] = useState(new Date());
 
-  const loadData = async () => {
-    try {
-      const [repsRes, custRes] = await Promise.all([
-        api.getActiveRepsTracking(),
-        api.getCustomers()
-      ]);
+  // Keep ref in sync without triggering effects
+  useEffect(() => {
+    selectedRepRef.current = selectedRep;
+  }, [selectedRep]);
 
-      if (repsRes.success) setReps(repsRes.reps);
-      if (custRes.success) setCustomers(custRes.customers);
+  const loadData = async (isFirst = false) => {
+    try {
+      const repsRes = await api.getActiveRepsTracking();
+
+      if (repsRes.success) {
+        const fetchedReps = repsRes.reps || [];
+        setReps(fetchedReps);
+
+        // Auto-select on initial mount
+        if (isFirst && !selectedRepRef.current) {
+          const activeOnTrip = fetchedReps.find(r => r.is_on_trip) || fetchedReps[0];
+          if (activeOnTrip) {
+            handleSelectRep(activeOnTrip, true);
+          }
+        }
+      }
       setLastUpdate(new Date());
     } catch (err) {
       console.error(err);
@@ -32,10 +48,27 @@ export default function LiveTrackingPage() {
     }
   };
 
+  // Mount once: polling & real-time socket subscription
   useEffect(() => {
-    loadData();
+    loadData(true);
 
-    // Listen for live location pings
+    const interval = setInterval(async () => {
+      await loadData(false);
+
+      const currentSel = selectedRepRef.current;
+      if (currentSel && currentSel.active_trip_id) {
+        try {
+          const res = await api.getTripTrail(currentSel.active_trip_id);
+          if (res.success) {
+            setTrail(res.trail || []);
+            setSalesPoints(res.salesPoints || []);
+            if (res.assignedStops) setTripCustomers(res.assignedStops);
+          }
+        } catch (e) {}
+      }
+    }, 3500);
+
+    // Socket real-time location stream
     function onLocationUpdate(data) {
       setReps((prevReps) =>
         prevReps.map((r) => {
@@ -53,9 +86,12 @@ export default function LiveTrackingPage() {
         })
       );
 
-      // If this is the currently selected rep, append to trail
-      if (selectedRep && selectedRep.id === data.rep_id) {
-        setTrail((prev) => [...prev, { latitude: data.latitude, longitude: data.longitude }]);
+      // Append to trail smoothly WITHOUT moving or hijacking camera
+      if (selectedRepRef.current && selectedRepRef.current.id === data.rep_id) {
+        setTrail((prev) => [
+          ...prev,
+          { latitude: data.latitude, longitude: data.longitude, speed: data.speed }
+        ]);
       }
 
       setLastUpdate(new Date());
@@ -64,16 +100,23 @@ export default function LiveTrackingPage() {
     socket.on('rep-location-update', onLocationUpdate);
 
     return () => {
+      clearInterval(interval);
       socket.off('rep-location-update', onLocationUpdate);
     };
-  }, [selectedRep]);
+  }, []);
 
-  // Load trail & sales points when a rep is selected
-  const handleSelectRep = async (rep) => {
+  const handleSelectRep = async (rep, isInitial = false) => {
     setSelectedRep(rep);
+    selectedRepRef.current = rep;
+
+    if (rep.current_lat && rep.current_lng) {
+      setFocusCoords({ lat: rep.current_lat, lng: rep.current_lng, timestamp: Date.now() });
+    }
+
     if (!rep.active_trip_id) {
       setTrail([]);
       setSalesPoints([]);
+      setTripCustomers([]);
       return;
     }
 
@@ -82,57 +125,158 @@ export default function LiveTrackingPage() {
       if (res.success) {
         setTrail(res.trail || []);
         setSalesPoints(res.salesPoints || []);
+        setTripCustomers(res.assignedStops || []);
+
+        if (isInitial) {
+          setTimeout(() => setFitAllTrigger(Date.now()), 500);
+        }
       }
     } catch (err) {
       console.error(err);
     }
   };
 
+  const handleCenterOnRep = () => {
+    if (selectedRep && selectedRep.current_lat && selectedRep.current_lng) {
+      setFocusCoords({
+        lat: selectedRep.current_lat,
+        lng: selectedRep.current_lng,
+        timestamp: Date.now()
+      });
+    }
+  };
+
+  const handleFitAll = () => {
+    setFitAllTrigger(Date.now());
+  };
+
+  // Toggle Live Simulation from Admin Dashboard
+  const handleToggleSimulation = async () => {
+    const nextState = !isSimulating;
+    setIsSimulating(nextState);
+
+    try {
+      await api.simulateMovement(selectedRep?.id || 2, nextState);
+    } catch (err) {
+      alert(err.message || 'فشل في تشغيل المحاكاة');
+      setIsSimulating(!nextState);
+    }
+  };
+
+  // Calculate approximate distance traveled
+  const calculateDistanceKm = () => {
+    if (!trail || trail.length < 2) return 0;
+    let totalMeters = 0;
+    for (let i = 1; i < trail.length; i++) {
+      const p1 = trail[i - 1];
+      const p2 = trail[i];
+      // Haversine approximation
+      const dLat = (p2.latitude - p1.latitude) * 111000;
+      const dLng = (p2.longitude - p1.longitude) * 111000 * Math.cos(p1.latitude * Math.PI / 180);
+      totalMeters += Math.sqrt(dLat * dLat + dLng * dLng);
+    }
+    return (totalMeters / 1000).toFixed(2);
+  };
+
   return (
     <div className="space-y-4">
-      {/* Header bar */}
-      <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 bg-white p-4 rounded-2xl border border-slate-200 shadow-xs">
+      {/* Top Header Bar */}
+      <div className="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-3 bg-white p-4 rounded-2xl border border-slate-200 shadow-xs">
         <div className="flex items-center gap-3">
           <div className="w-10 h-10 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center">
-            <Navigation className="w-5 h-5 animate-spin-slow" />
+            <Radio className="w-5 h-5 text-emerald-500 animate-pulse" />
           </div>
           <div>
-            <h2 className="text-lg font-bold text-slate-800">شاشة المتابعة الحية للرحلات</h2>
-            <div className="text-xs text-slate-500">
-              تحديث تلقائي لحظي عبر الأقمار الصناعية والـ GPS • آخر إشارة: {lastUpdate.toLocaleTimeString('ar-EG')}
+            <h2 className="text-base sm:text-lg font-bold text-slate-800">شاشة التتبع المباشر لخط السير</h2>
+            <div className="text-xs text-slate-500 flex items-center gap-2">
+              <span className="inline-flex items-center gap-1 text-emerald-600 font-bold">
+                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping"></span>
+                <span>البث اللحظي متصل</span>
+              </span>
+              <span>•</span>
+              <span>آخر إشارة: {lastUpdate.toLocaleTimeString('ar-EG')}</span>
             </div>
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
-          {selectedRep && (
-            <button
-              onClick={() => { setSelectedRep(null); setTrail([]); setSalesPoints([]); }}
-              className="px-3 py-1.5 text-xs bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg font-medium transition-colors cursor-pointer"
-            >
-              عرض جميع المناديب
-            </button>
-          )}
+        {/* Action Controls */}
+        <div className="flex flex-wrap items-center gap-2">
+          {/* SIMULATION BUTTON FOR INSTANT REAL-TIME PROOF */}
           <button
-            onClick={loadData}
-            className="p-2 bg-blue-50 hover:bg-blue-100 text-blue-700 rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 text-xs font-semibold"
+            onClick={handleToggleSimulation}
+            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all shadow-md flex items-center gap-1.5 cursor-pointer ${
+              isSimulating
+                ? 'bg-rose-500 hover:bg-rose-600 text-white animate-pulse'
+                : 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-emerald-500/20'
+            }`}
+          >
+            {isSimulating ? <Square className="w-4 h-4" /> : <Play className="w-4 h-4" />}
+            <span>{isSimulating ? 'إيقاف محاكاة السير' : 'تشغيل محاكاة حركة السيارة لايف'}</span>
+          </button>
+
+          {selectedRep && (
+            <>
+              <button
+                onClick={handleCenterOnRep}
+                className="px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer"
+              >
+                <Crosshair className="w-4 h-4" />
+                <span>تركيز الكاميرا على السيارة</span>
+              </button>
+
+              <button
+                onClick={handleFitAll}
+                className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer"
+                title="عرض جميع نقاط الرحلة والعملاء"
+              >
+                <Eye className="w-4 h-4" />
+                <span>عرض كامل المسار والعملاء</span>
+              </button>
+            </>
+          )}
+
+          <button
+            onClick={() => loadData(false)}
+            className="p-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl transition-colors cursor-pointer text-xs"
+            title="تحديث"
           >
             <RefreshCw className="w-4 h-4" />
-            <span className="hidden sm:inline">تحديث يدوي</span>
           </button>
         </div>
       </div>
 
-      {/* Main Grid: Reps Sidebar + Full Map */}
+      {/* Live Driving Metrics Banner */}
+      {selectedRep && (
+        <div className="bg-slate-900 text-white p-4 rounded-2xl shadow-md grid grid-cols-2 sm:grid-cols-4 gap-4 text-center text-xs">
+          <div>
+            <div className="text-slate-400">المندوب المتابع</div>
+            <div className="text-sm font-bold text-white mt-0.5">🚗 {selectedRep.name}</div>
+          </div>
+          <div>
+            <div className="text-slate-400">السرعة الحالية</div>
+            <div className="text-sm font-bold text-emerald-400 mt-0.5">{Math.round(selectedRep.speed || 0)} كم/س</div>
+          </div>
+          <div>
+            <div className="text-slate-400">المسافة المقطوعة بالرحلة</div>
+            <div className="text-sm font-bold text-blue-400 mt-0.5">{calculateDistanceKm()} كم</div>
+          </div>
+          <div>
+            <div className="text-slate-400">نقاط المسار المسجلة</div>
+            <div className="text-sm font-bold text-amber-400 mt-0.5">{trail.length} نقطة</div>
+          </div>
+        </div>
+      )}
+
+      {/* Main Grid: Reps List + Street-Focused Map */}
       <div className="grid grid-cols-1 lg:grid-cols-4 gap-4">
-        {/* Sidebar: Reps List */}
-        <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs flex flex-col max-h-[600px] overflow-hidden">
+        {/* Sidebar */}
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs flex flex-col max-h-[620px] overflow-hidden">
           <div className="font-bold text-slate-800 text-sm mb-3 flex items-center justify-between">
-            <span>المناديب المتصلين ({reps.length})</span>
-            <span className="text-xs text-blue-600 font-normal">اختر مندوباً لعرض مساره</span>
+            <span>المناديب في الميدان ({reps.length})</span>
+            <span className="text-xs text-blue-600 font-semibold">اضغط لمتابعة المندوب</span>
           </div>
 
-          <div className="space-y-2 overflow-y-auto pr-1">
+          <div className="space-y-2 overflow-y-auto pr-1 flex-1">
             {reps.map((rep) => {
               const isSelected = selectedRep?.id === rep.id;
               const hasCoords = rep.current_lat && rep.current_lng;
@@ -141,34 +285,39 @@ export default function LiveTrackingPage() {
                 <div
                   key={rep.id}
                   onClick={() => handleSelectRep(rep)}
-                  className={`p-3 rounded-xl border text-right cursor-pointer transition-all ${
+                  className={`p-3.5 rounded-xl border text-right cursor-pointer transition-all ${
                     isSelected
-                      ? 'border-blue-600 bg-blue-50/60 shadow-xs'
-                      : 'border-slate-100 bg-slate-50/50 hover:bg-slate-100/70'
+                      ? 'border-blue-600 bg-blue-50/70 shadow-xs ring-2 ring-blue-500/20'
+                      : 'border-slate-100 bg-slate-50/60 hover:bg-slate-100'
                   }`}
                 >
                   <div className="flex items-center justify-between">
-                    <div className="font-semibold text-sm text-slate-900 flex items-center gap-1.5">
+                    <div className="font-bold text-sm text-slate-900 flex items-center gap-1.5">
                       <span>🚗 {rep.name}</span>
                     </div>
                     <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${
-                      rep.is_on_trip ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-600'
+                      rep.is_on_trip ? 'bg-emerald-100 text-emerald-800 animate-pulse' : 'bg-slate-200 text-slate-600'
                     }`}>
-                      {rep.is_on_trip ? 'في رحلة نشطة' : 'متوقف بالمقر'}
+                      {rep.is_on_trip ? 'في رحلة نشطة' : 'متوقف'}
                     </span>
                   </div>
 
-                  <div className="text-xs text-slate-500 mt-2 flex items-center justify-between">
-                    <span>الهاتف: {rep.phone || 'غير مسجل'}</span>
-                    <span className="text-[11px] font-mono">
-                      {hasCoords ? '📍 إحداثيات نشطة' : '⚠️ لا توجد إشارة'}
-                    </span>
+                  <div className="text-xs text-slate-600 mt-2 flex items-center justify-between">
+                    <span>الهاتف: {rep.phone || 'بدون هاتف'}</span>
+                    {hasCoords ? (
+                      <span className="text-[11px] font-mono text-emerald-600 font-bold flex items-center gap-1">
+                        <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping"></span>
+                        <span>مباشر</span>
+                      </span>
+                    ) : (
+                      <span className="text-[10px] text-slate-400">لا توجد إشارة</span>
+                    )}
                   </div>
 
-                  {rep.last_active && (
-                    <div className="text-[10px] text-slate-400 mt-1 flex items-center gap-1">
-                      <Clock className="w-3 h-3" />
-                      <span>آخر اتصال: {new Date(rep.last_active).toLocaleTimeString('ar-EG')}</span>
+                  {hasCoords && (
+                    <div className="text-[10px] text-slate-500 font-mono mt-1 pt-1 border-t border-slate-200/60 flex items-center justify-between">
+                      <span>السرعة: {Math.round(rep.speed || 0)} كم/س</span>
+                      <span>آخر اتصال: {rep.last_active ? new Date(rep.last_active).toLocaleTimeString('ar-EG') : 'الآن'}</span>
                     </div>
                   )}
                 </div>
@@ -177,49 +326,41 @@ export default function LiveTrackingPage() {
           </div>
 
           {selectedRep && (
-            <div className="mt-4 pt-3 border-t border-slate-100 text-xs text-slate-600 bg-blue-50/40 p-3 rounded-xl">
-              <div className="font-bold text-blue-900 mb-1">بيانات رحلة {selectedRep.name}:</div>
-              <div>• نقاط المسار المسجلة: <b>{trail.length} نقطة</b></div>
-              <div>• عمليات البيع المنفذة: <b>{salesPoints.length} فاتورة</b></div>
+            <div className="mt-4 pt-3 border-t border-slate-100 text-xs text-slate-700 bg-blue-50/60 p-3 rounded-xl space-y-1">
+              <div className="font-bold text-blue-900 text-xs mb-1">تفاصيل خط السير الحالي:</div>
+              <div>• المحطات المحددة للمندوب: <b>{tripCustomers.length} محطات</b></div>
+              <div>• الفواتير المنفذة: <b>{salesPoints.length} فاتورة</b></div>
             </div>
           )}
         </div>
 
         {/* Map Area */}
-        <div className="lg:col-span-3 h-[600px] rounded-2xl overflow-hidden border border-slate-200 shadow-xs relative">
+        <div className="lg:col-span-3 h-[620px] rounded-2xl overflow-hidden border border-slate-200 shadow-xs relative">
           <LeafletMap
-            reps={selectedRep ? [selectedRep] : reps}
-            customers={customers}
+            reps={reps}
+            customers={tripCustomers}
             trail={trail}
             salesPoints={salesPoints}
+            focusCoords={focusCoords}
+            fitAllTrigger={fitAllTrigger}
             className="w-full h-full"
           />
 
-          {/* Map Legend Overlay */}
-          <div className="absolute bottom-4 right-4 bg-white/95 backdrop-blur-xs p-3 rounded-xl border border-slate-200 shadow-md text-xs space-y-1.5 z-20 pointer-events-none">
+          {/* Map Overlay Badge */}
+          <div className="absolute bottom-4 right-4 bg-white/95 backdrop-blur-md p-3.5 rounded-xl border border-slate-200 shadow-md text-xs space-y-1.5 z-20 pointer-events-none">
             <div className="font-bold text-slate-800 mb-1">دليل الخريطة:</div>
             <div className="flex items-center gap-2">
-              <span className="w-3 h-3 rounded-full bg-emerald-500 inline-block"></span>
-              <span>مندوب في رحلة نشطة</span>
+              <span className="w-3.5 h-3.5 rounded-full bg-emerald-500 inline-block animate-pulse"></span>
+              <span>🚗 سيارة المندوب (متحركة لايف مع السرعة)</span>
             </div>
             <div className="flex items-center gap-2">
-              <span className="w-3 h-3 rounded-full bg-blue-500 inline-block"></span>
-              <span>مندوب متوقف / بالمقر</span>
+              <span className="w-4 h-1 bg-blue-600 inline-block rounded"></span>
+              <span>خط سير الرحلة (المسار المقطوع فعلياً)</span>
             </div>
             <div className="flex items-center gap-2">
-              <span className="w-3 h-3 rounded-full bg-amber-500 inline-block"></span>
-              <span>محل / عميل مسجل</span>
+              <span className="w-3.5 h-3.5 rounded-full bg-amber-500 inline-block"></span>
+              <span>🏪 محطات العميل المحددة للرحلة</span>
             </div>
-            <div className="flex items-center gap-2">
-              <span className="w-3 h-3 rounded-full bg-emerald-700 inline-block"></span>
-              <span>عملية بيع منفذة (فاتورة)</span>
-            </div>
-            {trail.length > 0 && (
-              <div className="flex items-center gap-2">
-                <span className="w-4 h-1 bg-blue-600 inline-block"></span>
-                <span>خط سير المندوب الفعلي</span>
-              </div>
-            )}
           </div>
         </div>
       </div>

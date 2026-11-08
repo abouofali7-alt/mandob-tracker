@@ -2,6 +2,7 @@
 import { AuthProvider, useAuth } from './context/AuthContext';
 import Navbar from './components/Navbar';
 import LoginPage from './pages/LoginPage';
+import RepBackgroundTracker from './components/RepBackgroundTracker';
 
 // Admin Pages
 import AdminDashboard from './pages/admin/AdminDashboard';
@@ -74,6 +75,9 @@ function MainApp() {
           </>
         )}
       </main>
+
+      {/* Global Continuous Background GPS Tracker for Representatives */}
+      {!isAdmin && <RepBackgroundTracker />}
     </div>
   );
 }
