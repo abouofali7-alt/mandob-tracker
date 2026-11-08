@@ -1,8 +1,9 @@
-﻿import React, { useState } from 'react';
+import React, { useState } from 'react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import Navbar from './components/Navbar';
 import LoginPage from './pages/LoginPage';
 import RepBackgroundTracker from './components/RepBackgroundTracker';
+import ErrorBoundary from './components/ErrorBoundary';
 
 // Admin Pages
 import AdminDashboard from './pages/admin/AdminDashboard';
@@ -50,7 +51,11 @@ function MainApp() {
         {isAdmin ? (
           <>
             {adminTab === 'dashboard' && <AdminDashboard setActiveTab={setAdminTab} />}
-            {adminTab === 'tracking' && <LiveTrackingPage />}
+            {adminTab === 'tracking' && (
+              <ErrorBoundary>
+                <LiveTrackingPage />
+              </ErrorBoundary>
+            )}
             {adminTab === 'dispatch' && <TripDispatchPage setActiveTab={setAdminTab} />}
             {adminTab === 'settlement' && <SettlementPage />}
             {adminTab === 'products' && <ProductsPage />}

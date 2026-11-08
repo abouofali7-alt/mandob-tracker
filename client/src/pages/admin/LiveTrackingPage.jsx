@@ -1,10 +1,19 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { api, socket } from '../../services/api';
 import LeafletMap from '../../components/LeafletMap';
-import { 
-  Navigation, RefreshCw, Crosshair, MapPin, 
-  Clock, Gauge, Eye, Play, Square, AlertCircle, ShoppingBag, Radio 
-} from 'lucide-react';
+import { RefreshCw, Crosshair, Eye, Play, Square, Radio } from 'lucide-react';
+
+function formatTimeSafe(dateVal) {
+  if (!dateVal) return 'الآن';
+  try {
+    const str = typeof dateVal === 'string' ? dateVal.replace(' ', 'T') : dateVal;
+    const d = new Date(str);
+    if (isNaN(d.getTime())) return 'الآن';
+    return d.toLocaleTimeString('ar-EG');
+  } catch (e) {
+    return 'الآن';
+  }
+}
 
 export default function LiveTrackingPage() {
   const [reps, setReps] = useState([]);
@@ -24,11 +33,43 @@ export default function LiveTrackingPage() {
     selectedRepRef.current = selectedRep;
   }, [selectedRep]);
 
+  // Declared BEFORE loadData to prevent Temporal Dead Zone ReferenceError!
+  const handleSelectRep = async (rep, isInitial = false) => {
+    setSelectedRep(rep);
+    selectedRepRef.current = rep;
+
+    if (rep && rep.current_lat && rep.current_lng) {
+      setFocusCoords({ lat: rep.current_lat, lng: rep.current_lng, timestamp: Date.now() });
+    }
+
+    if (!rep || !rep.active_trip_id) {
+      setTrail([]);
+      setSalesPoints([]);
+      setTripCustomers([]);
+      return;
+    }
+
+    try {
+      const res = await api.getTripTrail(rep.active_trip_id);
+      if (res.success) {
+        setTrail(res.trail || []);
+        setSalesPoints(res.salesPoints || []);
+        setTripCustomers(res.assignedStops || []);
+
+        if (isInitial) {
+          setTimeout(() => setFitAllTrigger(Date.now()), 600);
+        }
+      }
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
   const loadData = async (isFirst = false) => {
     try {
       const repsRes = await api.getActiveRepsTracking();
 
-      if (repsRes.success) {
+      if (repsRes && repsRes.success) {
         const fetchedReps = repsRes.reps || [];
         setReps(fetchedReps);
 
@@ -70,6 +111,7 @@ export default function LiveTrackingPage() {
 
     // Socket real-time location stream
     function onLocationUpdate(data) {
+      if (!data) return;
       setReps((prevReps) =>
         prevReps.map((r) => {
           if (r.id === data.rep_id) {
@@ -105,37 +147,6 @@ export default function LiveTrackingPage() {
     };
   }, []);
 
-  const handleSelectRep = async (rep, isInitial = false) => {
-    setSelectedRep(rep);
-    selectedRepRef.current = rep;
-
-    if (rep.current_lat && rep.current_lng) {
-      setFocusCoords({ lat: rep.current_lat, lng: rep.current_lng, timestamp: Date.now() });
-    }
-
-    if (!rep.active_trip_id) {
-      setTrail([]);
-      setSalesPoints([]);
-      setTripCustomers([]);
-      return;
-    }
-
-    try {
-      const res = await api.getTripTrail(rep.active_trip_id);
-      if (res.success) {
-        setTrail(res.trail || []);
-        setSalesPoints(res.salesPoints || []);
-        setTripCustomers(res.assignedStops || []);
-
-        if (isInitial) {
-          setTimeout(() => setFitAllTrigger(Date.now()), 500);
-        }
-      }
-    } catch (err) {
-      console.error(err);
-    }
-  };
-
   const handleCenterOnRep = () => {
     if (selectedRep && selectedRep.current_lat && selectedRep.current_lng) {
       setFocusCoords({
@@ -163,18 +174,27 @@ export default function LiveTrackingPage() {
     }
   };
 
-  // Calculate approximate distance traveled
+  // Calculate approximate distance traveled safely
   const calculateDistanceKm = () => {
-    if (!trail || trail.length < 2) return 0;
+    if (!trail || !Array.isArray(trail) || trail.length < 2) return '0.00';
     let totalMeters = 0;
-    for (let i = 1; i < trail.length; i++) {
-      const p1 = trail[i - 1];
-      const p2 = trail[i];
-      // Haversine approximation
-      const dLat = (p2.latitude - p1.latitude) * 111000;
-      const dLng = (p2.longitude - p1.longitude) * 111000 * Math.cos(p1.latitude * Math.PI / 180);
-      totalMeters += Math.sqrt(dLat * dLat + dLng * dLng);
-    }
+    try {
+      for (let i = 1; i < trail.length; i++) {
+        const p1 = trail[i - 1];
+        const p2 = trail[i];
+        if (p1?.latitude != null && p1?.longitude != null && p2?.latitude != null && p2?.longitude != null) {
+          const lat1 = Number(p1.latitude);
+          const lng1 = Number(p1.longitude);
+          const lat2 = Number(p2.latitude);
+          const lng2 = Number(p2.longitude);
+          if (!isNaN(lat1) && !isNaN(lng1) && !isNaN(lat2) && !isNaN(lng2)) {
+            const dLat = (lat2 - lat1) * 111000;
+            const dLng = (lng2 - lng1) * 111000 * Math.cos(lat1 * Math.PI / 180);
+            totalMeters += Math.sqrt(dLat * dLat + dLng * dLng);
+          }
+        }
+      }
+    } catch (e) {}
     return (totalMeters / 1000).toFixed(2);
   };
 
@@ -194,7 +214,7 @@ export default function LiveTrackingPage() {
                 <span>البث اللحظي متصل</span>
               </span>
               <span>•</span>
-              <span>آخر إشارة: {lastUpdate.toLocaleTimeString('ar-EG')}</span>
+              <span>آخر إشارة: {formatTimeSafe(lastUpdate)}</span>
             </div>
           </div>
         </div>
@@ -317,7 +337,7 @@ export default function LiveTrackingPage() {
                   {hasCoords && (
                     <div className="text-[10px] text-slate-500 font-mono mt-1 pt-1 border-t border-slate-200/60 flex items-center justify-between">
                       <span>السرعة: {Math.round(rep.speed || 0)} كم/س</span>
-                      <span>آخر اتصال: {rep.last_active ? new Date(rep.last_active).toLocaleTimeString('ar-EG') : 'الآن'}</span>
+                      <span>آخر اتصال: {formatTimeSafe(rep.last_active)}</span>
                     </div>
                   )}
                 </div>
