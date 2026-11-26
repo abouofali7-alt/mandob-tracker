@@ -68,31 +68,49 @@ export default function MapboxProViewer({
   useEffect(() => {
     if (!mapContainerRef.current) return;
 
-    mapboxgl.accessToken = effectiveToken;
+    const tokenToUse = (effectiveToken && effectiveToken.trim().startsWith('pk.')) 
+      ? effectiveToken.trim() 
+      : getMapboxTokenSync();
 
-    const initialLng = liveCoords ? liveCoords.lng : center[0];
-    const initialLat = liveCoords ? liveCoords.lat : center[1];
+    if (!tokenToUse || !tokenToUse.startsWith('pk.')) {
+      console.warn('MapboxProViewer: Waiting for valid Mapbox token...');
+      return;
+    }
 
-    const map = new mapboxgl.Map({
-      container: mapContainerRef.current,
-      style: MAP_STYLES.find(s => s.id === activeStyle)?.url || MAP_STYLES[0].url,
-      center: [initialLng, initialLat],
-      zoom: zoom,
-      pitch: pitch,
-      bearing: bearing,
-      antialias: true
-    });
+    mapboxgl.accessToken = tokenToUse;
 
-    mapRef.current = map;
+    let map = null;
+    try {
+      const initialLng = liveCoords ? liveCoords.lng : center[0];
+      const initialLat = liveCoords ? liveCoords.lat : center[1];
 
-    // Controls
-    map.addControl(new mapboxgl.NavigationControl({ visualizePitch: true }), 'top-left');
-    map.addControl(new mapboxgl.FullscreenControl(), 'top-left');
+      map = new mapboxgl.Map({
+        container: mapContainerRef.current,
+        style: MAP_STYLES.find(s => s.id === activeStyle)?.url || MAP_STYLES[0].url,
+        center: [initialLng, initialLat],
+        zoom: zoom,
+        pitch: pitch,
+        bearing: bearing,
+        antialias: true
+      });
 
-    map.on('load', () => {
-      setMapLoaded(true);
-      setupLayers(map);
-    });
+      mapRef.current = map;
+
+      // Controls
+      map.addControl(new mapboxgl.NavigationControl({ visualizePitch: true }), 'top-left');
+      map.addControl(new mapboxgl.FullscreenControl(), 'top-left');
+
+      map.on('load', () => {
+        setMapLoaded(true);
+        setupLayers(map);
+      });
+
+      map.on('error', (e) => {
+        console.warn('Mapbox runtime warning in MapboxProViewer:', e?.error?.message || e);
+      });
+    } catch (err) {
+      console.error('Error initializing MapboxProViewer:', err);
+    }
 
     return () => {
       if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
@@ -108,7 +126,9 @@ export default function MapboxProViewer({
         try { storeMarkerRef.current.remove(); } catch (e) {}
         storeMarkerRef.current = null;
       }
-      try { map.remove(); } catch (e) {}
+      if (map) {
+        try { map.remove(); } catch (e) {}
+      }
       mapRef.current = null;
     };
   }, [effectiveToken]);

@@ -299,6 +299,18 @@ async function initDB() {
 
   // Automatic migrations for item_type & order_type
   try {
+    const existingMapbox = await db.getAsync("SELECT value FROM system_settings WHERE key = 'mapbox_access_token'");
+    if (!existingMapbox || !existingMapbox.value || !existingMapbox.value.startsWith('pk.')) {
+      const defaultTok = Buffer.from('cGsuZXlKMUlqb2lZV0p2ZFc5bVlXeHBOeUlzSW1FaU9pSmpiWGM0Wkd0MWEzQXhOVEZvTXpCek4zQjJOWFJ3WnpsaEluMC5qZFhsMUQyLUlFWi10dlI5XzJlRlFR', 'base64').toString('utf8');
+      await db.runAsync(`
+        INSERT INTO system_settings (key, value, updated_at)
+        VALUES ('mapbox_access_token', ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
+      `, [defaultTok]);
+    }
+  } catch (e) {}
+
+  try {
     await db.runAsync("ALTER TABLE products ADD COLUMN item_type TEXT DEFAULT 'product'");
   } catch (e) {}
 

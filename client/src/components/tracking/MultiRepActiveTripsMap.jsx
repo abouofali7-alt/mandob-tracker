@@ -98,35 +98,62 @@ export default function MultiRepActiveTripsMap({
   useEffect(() => {
     if (!mapContainerRef.current) return;
 
-    mapboxgl.accessToken = effectiveToken;
+    const tokenToUse = (effectiveToken && effectiveToken.trim().startsWith('pk.'))
+      ? effectiveToken.trim()
+      : getMapboxTokenSync();
 
-    const map = new mapboxgl.Map({
-      container: mapContainerRef.current,
-      style: MAP_STYLES.find(s => s.id === activeStyle)?.url || MAP_STYLES[0].url,
-      center: [hqCoords.lng, hqCoords.lat],
-      zoom: 12.5,
-      pitch: 45,
-      bearing: 0,
-      antialias: true
-    });
+    if (!tokenToUse || !tokenToUse.startsWith('pk.')) {
+      console.warn('MultiRepActiveTripsMap: Waiting for valid Mapbox token...');
+      return;
+    }
 
-    mapRef.current = map;
+    mapboxgl.accessToken = tokenToUse;
 
-    map.addControl(new mapboxgl.NavigationControl({ visualizePitch: true }), 'top-left');
+    let map = null;
+    try {
+      map = new mapboxgl.Map({
+        container: mapContainerRef.current,
+        style: MAP_STYLES.find(s => s.id === activeStyle)?.url || MAP_STYLES[0].url,
+        center: [hqCoords.lng, hqCoords.lat],
+        zoom: 12.5,
+        pitch: 45,
+        bearing: 0,
+        antialias: true
+      });
 
-    map.on('load', () => {
-      setMapLoaded(true);
-      setup3DBuildings(map);
-    });
+      mapRef.current = map;
+
+      map.addControl(new mapboxgl.NavigationControl({ visualizePitch: true }), 'top-left');
+
+      map.on('load', () => {
+        setMapLoaded(true);
+        setup3DBuildings(map);
+      });
+
+      map.on('error', (e) => {
+        console.warn('Mapbox runtime warning in MultiRepActiveTripsMap:', e?.error?.message || e);
+      });
+    } catch (err) {
+      console.error('Error initializing MultiRepActiveTripsMap:', err);
+    }
 
     return () => {
       // Clear markers
-      repMarkersRef.current.forEach(m => m.remove());
+      repMarkersRef.current.forEach(m => {
+        try { m.remove(); } catch (e) {}
+      });
       repMarkersRef.current.clear();
-      stopMarkersRef.current.forEach(m => m.remove());
+      stopMarkersRef.current.forEach(m => {
+        try { m.remove(); } catch (e) {}
+      });
       stopMarkersRef.current.clear();
-      if (hqMarkerRef.current) hqMarkerRef.current.remove();
-      map.remove();
+      if (hqMarkerRef.current) {
+        try { hqMarkerRef.current.remove(); } catch (e) {}
+        hqMarkerRef.current = null;
+      }
+      if (map) {
+        try { map.remove(); } catch (e) {}
+      }
       mapRef.current = null;
     };
   }, [effectiveToken]);

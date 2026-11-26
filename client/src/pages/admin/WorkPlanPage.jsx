@@ -394,37 +394,49 @@ export default function WorkPlanPage({ setActiveTab }) {
     const timer = setTimeout(() => {
       if (!mapContainerRef.current) return;
 
-      const token = mapboxToken?.trim().startsWith('pk.') ? mapboxToken.trim() : DEFAULT_MAPBOX_TOKEN;
+      const token = mapboxToken?.trim().startsWith('pk.') 
+        ? mapboxToken.trim() 
+        : getMapboxTokenSync();
+
+      if (!token || !token.startsWith('pk.')) {
+        console.warn('WorkPlanPage: Waiting for valid Mapbox token...');
+        return;
+      }
+
       mapboxgl.accessToken = token;
 
-      const initialLng = Number(newCustData.longitude) || 31.2357;
-      const initialLat = Number(newCustData.latitude) || 30.0444;
+      try {
+        const initialLng = Number(newCustData.longitude) || 31.2357;
+        const initialLat = Number(newCustData.latitude) || 30.0444;
 
-      const map = new mapboxgl.Map({
-        container: mapContainerRef.current,
-        style: 'mapbox://styles/mapbox/streets-v12',
-        center: [initialLng, initialLat],
-        zoom: 14
-      });
+        const map = new mapboxgl.Map({
+          container: mapContainerRef.current,
+          style: 'mapbox://styles/mapbox/streets-v12',
+          center: [initialLng, initialLat],
+          zoom: 14
+        });
 
-      map.addControl(new mapboxgl.NavigationControl({ showCompass: false }), 'top-left');
+        map.addControl(new mapboxgl.NavigationControl({ showCompass: false }), 'top-left');
 
-      const marker = new mapboxgl.Marker({ draggable: true, color: '#2563eb' })
-        .setLngLat([initialLng, initialLat])
-        .addTo(map);
+        const marker = new mapboxgl.Marker({ draggable: true, color: '#2563eb' })
+          .setLngLat([initialLng, initialLat])
+          .addTo(map);
 
-      marker.on('dragend', () => {
-        const lngLat = marker.getLngLat();
-        handleNewCustMapLocationPicked(lngLat.lat, lngLat.lng);
-      });
+        marker.on('dragend', () => {
+          const lngLat = marker.getLngLat();
+          handleNewCustMapLocationPicked(lngLat.lat, lngLat.lng);
+        });
 
-      map.on('click', (e) => {
-        marker.setLngLat(e.lngLat);
-        handleNewCustMapLocationPicked(e.lngLat.lat, e.lngLat.lng);
-      });
+        map.on('click', (e) => {
+          marker.setLngLat(e.lngLat);
+          handleNewCustMapLocationPicked(e.lngLat.lat, e.lngLat.lng);
+        });
 
-      mapRef.current = map;
-      markerRef.current = marker;
+        mapRef.current = map;
+        markerRef.current = marker;
+      } catch (err) {
+        console.error('Error initializing map in WorkPlanPage:', err);
+      }
     }, 150);
 
     return () => clearTimeout(timer);

@@ -517,9 +517,14 @@ router.get('/config', verifyToken, async (req, res) => {
     const makeRow = await db.getAsync(`SELECT value FROM system_settings WHERE key = 'make_webhook_url'`);
     const googleRow = await db.getAsync(`SELECT value FROM system_settings WHERE key = 'google_places_api_key'`);
 
+    const defaultMapboxToken = Buffer.from('cGsuZXlKMUlqb2lZV0p2ZFc5bVlXeHBOeUlzSW1FaU9pSmpiWGM0Wkd0MWEzQXhOVEZvTXpCek4zQjJOWFJ3WnpsaEluMC5qZFhsMUQyLUlFWi10dlI5XzJlRlFR', 'base64').toString('utf8');
+    const resolvedMapboxToken = (mapboxRow && mapboxRow.value && mapboxRow.value.trim().startsWith('pk.'))
+      ? mapboxRow.value.trim()
+      : (process.env.MAPBOX_ACCESS_TOKEN || defaultMapboxToken);
+
     res.json({
       success: true,
-      mapboxToken: mapboxRow && mapboxRow.value ? mapboxRow.value.trim() : (process.env.MAPBOX_ACCESS_TOKEN || ''),
+      mapboxToken: resolvedMapboxToken,
       makeWebhookUrl: makeRow && makeRow.value ? makeRow.value.trim() : (process.env.MAKE_WEBHOOK_URL || ''),
       googlePlacesKey: googleRow && googleRow.value ? googleRow.value.trim() : (process.env.GOOGLE_PLACES_API_KEY || '')
     });

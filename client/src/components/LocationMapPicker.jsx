@@ -5,7 +5,7 @@ import {
   Search, MapPin, Navigation, Crosshair, X, Loader2, 
   Check, Sparkles, LocateFixed, Store, Building2, Map as MapIcon 
 } from 'lucide-react';
-import { useMapboxToken, getGeocodingUrl } from '../services/mapboxConfig';
+import { useMapboxToken, getGeocodingUrl, getMapboxTokenSync } from '../services/mapboxConfig';
 import { geocodeEgyptianAddress, reverseGeocodeCoordinates } from '../services/egyptianLocations';
 
 /**
@@ -98,43 +98,54 @@ export default function LocationMapPicker({
 
     const timer = setTimeout(() => {
       if (!mapContainerRef.current) return;
-      // Use the current token at init time (token effect already set it globally)
-      if (!mapboxgl.accessToken) {
-        mapboxgl.accessToken = mapboxToken;
+
+      const tokenToUse = (mapboxToken && mapboxToken.trim().startsWith('pk.'))
+        ? mapboxToken.trim()
+        : getMapboxTokenSync();
+
+      if (!tokenToUse || !tokenToUse.startsWith('pk.')) {
+        console.warn('LocationMapPicker: Waiting for valid Mapbox token...');
+        return;
       }
 
-      const map = new mapboxgl.Map({
-        container: mapContainerRef.current,
-        style: 'mapbox://styles/mapbox/streets-v12',
-        center: [currentLng, currentLat],
-        zoom: latitude && longitude ? 15 : 12
-      });
+      mapboxgl.accessToken = tokenToUse;
 
-      map.addControl(new mapboxgl.NavigationControl({ showCompass: false }), 'top-left');
+      try {
+        const map = new mapboxgl.Map({
+          container: mapContainerRef.current,
+          style: 'mapbox://styles/mapbox/streets-v12',
+          center: [currentLng, currentLat],
+          zoom: latitude && longitude ? 15 : 12
+        });
 
-      const marker = new mapboxgl.Marker({
-        draggable: true,
-        color: '#2563eb'
-      })
-        .setLngLat([currentLng, currentLat])
-        .addTo(map);
+        map.addControl(new mapboxgl.NavigationControl({ showCompass: false }), 'top-left');
 
-      marker.on('dragend', () => {
-        const pos = marker.getLngLat();
-        const lat = Number(pos.lat.toFixed(6));
-        const lng = Number(pos.lng.toFixed(6));
-        handlePinMoved(lat, lng);
-      });
+        const marker = new mapboxgl.Marker({
+          draggable: true,
+          color: '#2563eb'
+        })
+          .setLngLat([currentLng, currentLat])
+          .addTo(map);
 
-      map.on('click', (e) => {
-        const lat = Number(e.lngLat.lat.toFixed(6));
-        const lng = Number(e.lngLat.lng.toFixed(6));
-        marker.setLngLat([lng, lat]);
-        handlePinMoved(lat, lng);
-      });
+        marker.on('dragend', () => {
+          const pos = marker.getLngLat();
+          const lat = Number(pos.lat.toFixed(6));
+          const lng = Number(pos.lng.toFixed(6));
+          handlePinMoved(lat, lng);
+        });
 
-      mapRef.current = map;
-      markerRef.current = marker;
+        map.on('click', (e) => {
+          const lat = Number(e.lngLat.lat.toFixed(6));
+          const lng = Number(e.lngLat.lng.toFixed(6));
+          marker.setLngLat([lng, lat]);
+          handlePinMoved(lat, lng);
+        });
+
+        mapRef.current = map;
+        markerRef.current = marker;
+      } catch (err) {
+        console.error('Error initializing Mapbox map in LocationMapPicker:', err);
+      }
     }, 50);
 
     return () => {

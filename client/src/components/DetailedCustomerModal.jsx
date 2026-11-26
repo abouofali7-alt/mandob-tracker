@@ -148,41 +148,50 @@ export default function DetailedCustomerModal({ isOpen, onClose, onCustomerCreat
 
       const token = mapboxToken?.trim().startsWith('pk.')
         ? mapboxToken.trim()
-        : DEFAULT_MAPBOX_TOKEN;
+        : getMapboxTokenSync();
+
+      if (!token || !token.startsWith('pk.')) {
+        console.warn('DetailedCustomerModal: Waiting for valid Mapbox token...');
+        return;
+      }
 
       mapboxgl.accessToken = token;
 
-      const initialLng = Number(formData.longitude) || 31.2357;
-      const initialLat = Number(formData.latitude) || 30.0444;
+      try {
+        const initialLng = Number(formData.longitude) || 31.2357;
+        const initialLat = Number(formData.latitude) || 30.0444;
 
-      const map = new mapboxgl.Map({
-        container: mapContainerRef.current,
-        style: 'mapbox://styles/mapbox/streets-v12',
-        center: [initialLng, initialLat],
-        zoom: 14
-      });
+        const map = new mapboxgl.Map({
+          container: mapContainerRef.current,
+          style: 'mapbox://styles/mapbox/streets-v12',
+          center: [initialLng, initialLat],
+          zoom: 14
+        });
 
-      map.addControl(new mapboxgl.NavigationControl({ showCompass: false }), 'top-left');
+        map.addControl(new mapboxgl.NavigationControl({ showCompass: false }), 'top-left');
 
-      const marker = new mapboxgl.Marker({
-        draggable: true,
-        color: '#2563eb'
-      })
-        .setLngLat([initialLng, initialLat])
-        .addTo(map);
+        const marker = new mapboxgl.Marker({
+          draggable: true,
+          color: '#2563eb'
+        })
+          .setLngLat([initialLng, initialLat])
+          .addTo(map);
 
-      marker.on('dragend', () => {
-        const lngLat = marker.getLngLat();
-        handleMapLocationPicked(lngLat.lat, lngLat.lng);
-      });
+        marker.on('dragend', () => {
+          const lngLat = marker.getLngLat();
+          handleMapLocationPicked(lngLat.lat, lngLat.lng);
+        });
 
-      map.on('click', (e) => {
-        marker.setLngLat(e.lngLat);
-        handleMapLocationPicked(e.lngLat.lat, e.lngLat.lng);
-      });
+        map.on('click', (e) => {
+          marker.setLngLat(e.lngLat);
+          handleMapLocationPicked(e.lngLat.lat, e.lngLat.lng);
+        });
 
-      mapRef.current = map;
-      markerRef.current = marker;
+        mapRef.current = map;
+        markerRef.current = marker;
+      } catch (err) {
+        console.error('Error initializing map in DetailedCustomerModal:', err);
+      }
     }, 150);
 
     return () => clearTimeout(timer);
