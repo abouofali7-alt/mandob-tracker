@@ -1,0 +1,12 @@
+node_modules
+client/node_modules
+server/node_modules
+client/dist
+.git
+deployment/cloudflared.exe
+*.log
+scratch
+server/backups
+*.backup*
+server/data.db-shm
+server/data.db-wal
