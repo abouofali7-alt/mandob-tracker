@@ -263,7 +263,9 @@ export default function RepsPage() {
                         <div className="flex items-center justify-between text-amber-900 font-bold">
                           <span>العمولة لكل أمر:</span>
                           <span className="font-mono text-amber-700">
-                            {rep.default_commission_value || 0} {rep.default_commission_type === 'percent' ? '%' : 'ج.م'}
+                            {rep.default_commission_type === 'item_commissions'
+                              ? 'حسب عمولة كل صنف 🛍️'
+                              : `${rep.default_commission_value || 0} ${rep.default_commission_type === 'percent' ? '%' : 'ج.م'}`}
                           </span>
                         </div>
                         {Number(rep.piece_rate_balance || 0) > 0 && (
@@ -391,21 +393,30 @@ export default function RepsPage() {
                     >
                       <option value="fixed">مبلغ ثابت لكل أمر (ج.م)</option>
                       <option value="percent">نسبة مئوية من إجمالي الأمر (%)</option>
+                      <option value="item_commissions">عمولة محددة لكل صنف من جدول المنتجات 🛍️</option>
                     </select>
                   </div>
                   <div>
                     <label className="block text-xs font-semibold text-slate-600 mb-1">
-                      قيمة العمولة الافتراضية {formData.default_commission_type === 'percent' ? '(%)' : '(ج.م)'}
+                      {formData.default_commission_type === 'item_commissions'
+                        ? 'نظام عمولة الأصناف'
+                        : `قيمة العمولة الافتراضية ${formData.default_commission_type === 'percent' ? '(%)' : '(ج.م)'}`}
                     </label>
-                    <input
-                      type="number"
-                      min="0"
-                      step="any"
-                      value={formData.default_commission_value}
-                      onChange={(e) => setFormData({ ...formData, default_commission_value: e.target.value })}
-                      placeholder={formData.default_commission_type === 'percent' ? 'مثال: 10' : 'مثال: 150'}
-                      className="w-full p-2.5 bg-white border border-slate-200 rounded-xl text-xs font-bold font-mono"
-                    />
+                    {formData.default_commission_type === 'item_commissions' ? (
+                      <div className="p-2.5 bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-bold rounded-xl text-center">
+                        ✓ تُحسب من عمولة كل صنف مباع
+                      </div>
+                    ) : (
+                      <input
+                        type="number"
+                        min="0"
+                        step="any"
+                        value={formData.default_commission_value}
+                        onChange={(e) => setFormData({ ...formData, default_commission_value: e.target.value })}
+                        placeholder={formData.default_commission_type === 'percent' ? 'مثال: 10' : 'مثال: 150'}
+                        className="w-full p-2.5 bg-white border border-slate-200 rounded-xl text-xs font-bold font-mono"
+                      />
+                    )}
                   </div>
                 </div>
               </div>

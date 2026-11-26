@@ -117,7 +117,7 @@ router.post('/reps', verifyToken, requireAdmin, async (req, res) => {
         repFace, 
         repFingerprint,
         employment_type === 'piece_rate' ? 'piece_rate' : 'salary',
-        default_commission_type === 'percent' ? 'percent' : 'fixed',
+        ['percent', 'fixed', 'item_commissions'].includes(default_commission_type) ? default_commission_type : 'fixed',
         Number(default_commission_value) || 0
       ]
     );
@@ -155,7 +155,7 @@ router.put('/reps/:id', verifyToken, requireAdmin, async (req, res) => {
 
     const finalEmpId = employee_id !== undefined ? (employee_id ? Number(employee_id) : null) : existingRep.employee_id;
     const finalEmploymentType = employment_type !== undefined ? (employment_type === 'piece_rate' ? 'piece_rate' : 'salary') : (existingRep.employment_type || 'salary');
-    const finalCommType = default_commission_type !== undefined ? (default_commission_type === 'percent' ? 'percent' : 'fixed') : (existingRep.default_commission_type || 'fixed');
+    const finalCommType = default_commission_type !== undefined ? (['percent', 'fixed', 'item_commissions'].includes(default_commission_type) ? default_commission_type : 'fixed') : (existingRep.default_commission_type || 'fixed');
     const finalCommValue = default_commission_value !== undefined ? Number(default_commission_value) : (existingRep.default_commission_value || 0);
 
     if (password && password.trim().length > 0) {

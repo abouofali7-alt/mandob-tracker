@@ -26,11 +26,52 @@ async function calculateAndRecordEmployeeCommission({
     const salaryType = employee.salary_type; // 'fixed', 'commission', 'fixed_and_commission'
     if (salaryType === 'fixed') return;
 
-    const commTarget = employee.commission_target || 'all_sales'; // 'all_sales', 'department_sales', 'work_orders', 'both', 'department_sales_and_work_orders'
+    const commTarget = employee.commission_target || 'all_sales'; // 'all_sales', 'department_sales', 'item_commissions', 'work_orders', 'both', 'department_sales_and_work_orders', 'item_commissions_and_work_orders'
     const calcBase = employee.commission_calculation_base || 'sales'; // 'sales' | 'profit'
 
-    // 1. Sales Commission
-    if (commTarget === 'all_sales' || commTarget === 'both') {
+    // 1. Sales & Item-based Commission
+    if (commTarget === 'item_commissions' || commTarget === 'item_commissions_and_work_orders') {
+      // Calculate per-item commission from products table
+      if (items && items.length > 0) {
+        let totalItemComm = 0;
+        const detailsList = [];
+        for (const it of items) {
+          const p = await db.getAsync('SELECT id, name, unit_price, commission_type, commission_value FROM products WHERE id = ?', [it.product_id]);
+          if (p && p.commission_value > 0 && p.commission_type !== 'none') {
+            const qty = Number(it.quantity) || 1;
+            const sellPrice = Number(it.unit_price !== undefined ? it.unit_price : (p.unit_price || 0));
+            let lineComm = 0;
+            if (p.commission_type === 'percent') {
+              lineComm = Math.round(((sellPrice * Number(p.commission_value)) / 100) * qty * 100) / 100;
+              detailsList.push(`${p.name} (${qty} × ${p.commission_value}% = ${lineComm} ج.م)`);
+            } else {
+              lineComm = Math.round((Number(p.commission_value) * qty) * 100) / 100;
+              detailsList.push(`${p.name} (${qty} × ${p.commission_value} ج.م = ${lineComm} ج.م)`);
+            }
+            totalItemComm += lineComm;
+          }
+        }
+
+        if (totalItemComm > 0) {
+          await db.runAsync(`
+            INSERT INTO employee_commissions (
+              employee_id, user_id, transaction_type, reference_id, reference_number,
+              customer_name, transaction_amount, commission_rate, commission_amount, notes
+            ) VALUES (?, ?, 'sale', ?, ?, ?, ?, ?, ?, ?)
+          `, [
+            employee.id,
+            user.id,
+            invoiceId,
+            invoiceNumber,
+            customerName || '',
+            totalAmount || 0,
+            0,
+            totalItemComm,
+            `عمولة أصناف محددة على فاتورة ${invoiceNumber}: [${detailsList.join('، ')}]`
+          ]);
+        }
+      }
+    } else if (commTarget === 'all_sales' || commTarget === 'both') {
       const salesPct = Number(employee.sales_commission_percentage) || 0;
       if (salesPct > 0) {
         if (calcBase === 'profit') {
@@ -140,7 +181,7 @@ async function calculateAndRecordEmployeeCommission({
     }
 
     // 2. Work Order / Service Commission
-    if (commTarget === 'work_orders' || commTarget === 'both' || commTarget === 'department_sales_and_work_orders') {
+    if (commTarget === 'work_orders' || commTarget === 'both' || commTarget === 'department_sales_and_work_orders' || commTarget === 'item_commissions_and_work_orders') {
       const fee = Number(serviceFee) || 0;
       if (isServiceOrder || fee > 0) {
         const commType = employee.work_order_commission_type || 'percentage';
@@ -151,9 +192,27 @@ async function calculateAndRecordEmployeeCommission({
         if (commType === 'percentage') {
           commEarned = (fee * commVal) / 100;
           rateLabel = `${commVal}%`;
-        } else {
+        } else if (commType === 'fixed_amount') {
           commEarned = commVal;
           rateLabel = `${commVal} ج.م ثابت`;
+        } else if (commType === 'item_commissions') {
+          if (items && items.length > 0) {
+            for (const it of items) {
+              const p = await db.getAsync('SELECT id, name, unit_price, item_type, commission_type, commission_value FROM products WHERE id = ?', [it.product_id]);
+              if (p && p.item_type === 'service' && p.commission_value > 0 && p.commission_type !== 'none') {
+                const qty = Number(it.quantity) || 1;
+                const sellPrice = Number(it.unit_price !== undefined ? it.unit_price : (p.unit_price || 0));
+                let lineComm = p.commission_type === 'percent'
+                  ? Math.round(((sellPrice * Number(p.commission_value)) / 100) * qty * 100) / 100
+                  : Math.round((Number(p.commission_value) * qty) * 100) / 100;
+                commEarned += lineComm;
+              }
+            }
+          }
+          rateLabel = 'حسب عمولة خدمات الصيانة';
+        } else {
+          commEarned = commVal;
+          rateLabel = `${commVal} ج.م`;
         }
 
         if (commEarned > 0) {

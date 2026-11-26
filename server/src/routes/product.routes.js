@@ -73,7 +73,8 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
     discount_type = null, discount_value = 0, discount_end_date = null,
     min_stock = 5, purchase_price = 0,
     status = 'active', status_note = '',
-    bundle_items = []
+    bundle_items = [],
+    commission_type = 'percent', commission_value = 0
   } = req.body;
 
   if (!code || !name || unit_price === undefined) {
@@ -94,11 +95,13 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
       : Number(unit_price);
     const cleanStatus = ['active', 'inactive'].includes(status) ? status : 'active';
     const cleanStatusNote = (status_note || '').trim();
+    const cleanCommType = ['percent', 'fixed', 'none'].includes(commission_type) ? commission_type : 'percent';
+    const cleanCommValue = cleanCommType === 'none' ? 0 : (Number(commission_value) || 0);
 
     const result = await db.runAsync(
       `INSERT INTO products 
-       (code, name, category, department, subcategory, unit, unit_price, wholesale_price, purchase_price, stock_quantity, item_type, barcode, has_serial, discount_type, discount_value, discount_end_date, min_stock, status, status_note, status_updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
+       (code, name, category, department, subcategory, unit, unit_price, wholesale_price, purchase_price, stock_quantity, item_type, barcode, has_serial, discount_type, discount_value, discount_end_date, min_stock, status, status_note, status_updated_at, commission_type, commission_value)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?)`,
       [
         code.trim(), 
         name.trim(), 
@@ -118,7 +121,9 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
         discount_end_date || null,
         Number(min_stock) || 5,
         cleanStatus,
-        cleanStatusNote
+        cleanStatusNote,
+        cleanCommType,
+        cleanCommValue
       ]
     );
 
@@ -163,7 +168,8 @@ router.put('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
     discount_type = null, discount_value = 0, discount_end_date = null,
     min_stock = 5, price_change_reason = '',
     status, status_note,
-    bundle_items = []
+    bundle_items = [],
+    commission_type, commission_value
   } = req.body;
   const productId = req.params.id;
 
@@ -188,11 +194,19 @@ router.put('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
     const oldRetail = Number(existing.unit_price) || 0;
     const oldWholesale = Number(existing.wholesale_price && existing.wholesale_price > 0 ? existing.wholesale_price : existing.unit_price);
 
+    const cleanCommType = commission_type !== undefined
+      ? (['percent', 'fixed', 'none'].includes(commission_type) ? commission_type : 'percent')
+      : (existing.commission_type || 'percent');
+    const cleanCommValue = cleanCommType === 'none'
+      ? 0
+      : (commission_value !== undefined ? (Number(commission_value) || 0) : (Number(existing.commission_value) || 0));
+
     await db.runAsync(
       `UPDATE products 
        SET code = ?, name = ?, category = ?, department = ?, subcategory = ?, unit = ?, 
            unit_price = ?, wholesale_price = ?, purchase_price = ?, stock_quantity = ?, 
-           item_type = ?, barcode = ?, has_serial = ?, discount_type = ?, discount_value = ?, discount_end_date = ?, min_stock = ?
+           item_type = ?, barcode = ?, has_serial = ?, discount_type = ?, discount_value = ?, discount_end_date = ?, min_stock = ?,
+           commission_type = ?, commission_value = ?
        WHERE id = ?`,
       [
         code.trim(), 
@@ -212,6 +226,8 @@ router.put('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
         Number(discount_value) || 0,
         discount_end_date || null,
         Number(min_stock) || 5,
+        cleanCommType,
+        cleanCommValue,
         productId
       ]
     );

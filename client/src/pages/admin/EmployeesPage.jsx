@@ -1054,7 +1054,13 @@ export default function EmployeesPage() {
                         </span>
                         {emp.salary_type !== 'fixed' && (
                           <div className="text-[9px] text-slate-500 font-bold mt-0.5">
-                            {emp.commission_calculation_base === 'profit' ? '★ من الأرباح' : 'من المبيعات'}
+                            {emp.commission_target === 'item_commissions'
+                              ? '🛍️ عمولة أصناف محددة'
+                              : emp.commission_target === 'item_commissions_and_work_orders'
+                              ? '🛍️ أصناف + أوامر شغل'
+                              : emp.commission_target === 'department_sales'
+                              ? `قسم: ${emp.target_department || 'محدد'}`
+                              : (emp.commission_calculation_base === 'profit' ? '★ من الأرباح' : 'من المبيعات')}
                           </div>
                         )}
                       </td>
@@ -1380,19 +1386,34 @@ export default function EmployeesPage() {
                   <label className="text-xs font-bold text-slate-700 block mb-1">مصدر ونطاق استحقاق العمولة:</label>
                   <SearchableSelect
                     options={[
-                      { value: 'all_sales', label: '1. كافة المبيعات (نسبة مئوية على أي فاتورة بيع)' },
-                      { value: 'department_sales', label: '2. قسم معين من المبيعات (نسبة على أصناف قسم محدد حصراً)' },
-                      { value: 'work_orders', label: '3. أوامر الشغل وخدمات الصيانة فقط' },
-                      { value: 'both', label: '4. كافة المبيعات وأوامر الشغل معاً' },
-                      { value: 'department_sales_and_work_orders', label: '5. قسم معين من المبيعات + أوامر الشغل معاً ⭐' }
+                      { value: 'item_commissions', label: '1. عمولة محددة لكل صنف / خدمة / سلة مباعة (حسب جدول المنتجات) ⭐' },
+                      { value: 'all_sales', label: '2. كافة المبيعات (نسبة مئوية عامة على أي فاتورة بيع)' },
+                      { value: 'department_sales', label: '3. قسم معين من المبيعات (نسبة على أصناف قسم محدد حصراً)' },
+                      { value: 'work_orders', label: '4. أوامر الشغل وخدمات الصيانة فقط' },
+                      { value: 'item_commissions_and_work_orders', label: '5. عمولة الأصناف المحددة + أوامر الشغل معاً ⭐' },
+                      { value: 'both', label: '6. كافة المبيعات وأوامر الشغل معاً' },
+                      { value: 'department_sales_and_work_orders', label: '7. قسم معين من المبيعات + أوامر الشغل معاً' }
                     ]}
                     value={formData.commission_target}
-                    onChange={(val) => setFormData({ ...formData, commission_target: val || 'all_sales' })}
+                    onChange={(val) => setFormData({ ...formData, commission_target: val || 'item_commissions' })}
                     placeholder="-- اختر نطاق العمولة --"
                     searchPlaceholder="ابحث في نطاقات العمولة..."
                     clearable={false}
                   />
                 </div>
+
+                {/* Info Callout for Item Commissions */}
+                {(formData.commission_target === 'item_commissions' || formData.commission_target === 'item_commissions_and_work_orders') && (
+                  <div className="p-3 bg-emerald-50 rounded-2xl border border-emerald-200 text-emerald-950 text-xs space-y-1">
+                    <div className="font-bold flex items-center gap-1.5 text-emerald-800">
+                      <Sparkles className="w-4 h-4 text-emerald-600" />
+                      <span>نظام العمولة المباشرة لكل صنف / خدمة / سلة:</span>
+                    </div>
+                    <p className="text-[11px] text-emerald-700 leading-relaxed">
+                      يتم احتساب أرباح وعمولة هذا الموظف آلياً وفقاً للنسبة المئوية (%) أو المبلغ الثابت (ج.م) المحدد في بطاقة كل صنف أو خدمة صيانة أو سلة في شاشة جدول المنتجات عند كل عملية بيع أو إنجاز أمر شغل.
+                    </p>
+                  </div>
+                )}
 
                 {/* Target Department Selection */}
                 {(formData.commission_target === 'department_sales' || formData.commission_target === 'department_sales_and_work_orders') && (
@@ -1414,7 +1435,7 @@ export default function EmployeesPage() {
                 )}
 
                 {/* Commission Calculation Base: Total Sales vs Total Profit */}
-                {formData.commission_target !== 'work_orders' && (
+                {formData.commission_target !== 'work_orders' && formData.commission_target !== 'item_commissions' && formData.commission_target !== 'item_commissions_and_work_orders' && (
                   <div>
                     <label className="text-xs font-bold text-slate-700 block mb-1">
                       أساس احتساب عمولة المبيعات:
@@ -1461,7 +1482,7 @@ export default function EmployeesPage() {
                 )}
 
                 {/* Sales Commission Percentage */}
-                {formData.commission_target !== 'work_orders' && (
+                {formData.commission_target !== 'work_orders' && formData.commission_target !== 'item_commissions' && formData.commission_target !== 'item_commissions_and_work_orders' && (
                   <div>
                     <label className="text-xs font-bold text-slate-700 block mb-1">
                       نسبة العمولة من المبيعات (%)
@@ -1483,7 +1504,7 @@ export default function EmployeesPage() {
                 )}
 
                 {/* Work Order Commission Settings */}
-                {(formData.commission_target === 'work_orders' || formData.commission_target === 'both' || formData.commission_target === 'department_sales_and_work_orders') && (
+                {(formData.commission_target === 'work_orders' || formData.commission_target === 'both' || formData.commission_target === 'department_sales_and_work_orders' || formData.commission_target === 'item_commissions_and_work_orders') && (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3 bg-indigo-50/50 rounded-xl border border-indigo-100">
                     <div>
                       <label className="text-xs font-bold text-indigo-900 block mb-1">طريقة عمولة أمر الشغل</label>
@@ -1494,23 +1515,30 @@ export default function EmployeesPage() {
                       >
                         <option value="percentage">نسبة مئوية (%) من قيمة خدمة الصيانة</option>
                         <option value="fixed_amount">مبلغ مقطوع ثابت (ج.م) لكل أمر شغل</option>
+                        <option value="item_commissions">بحسب عمولة الأصناف وخدمات الصيانة المحددة في جدول المنتجات</option>
                       </select>
                     </div>
 
-                    <div>
-                      <label className="text-xs font-bold text-indigo-900 block mb-1">
-                        قيمة عمولة أمر الشغل ({formData.work_order_commission_type === 'percentage' ? '%' : 'ج.م'})
-                      </label>
-                      <input
-                        type="number"
-                        min="0"
-                        step="any"
-                        value={formData.work_order_commission_value}
-                        onChange={(e) => setFormData({ ...formData, work_order_commission_value: e.target.value })}
-                        placeholder={formData.work_order_commission_type === 'percentage' ? 'مثال: 10%' : 'مثال: 50 ج.م'}
-                        className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold font-mono text-slate-800 outline-none"
-                      />
-                    </div>
+                    {formData.work_order_commission_type !== 'item_commissions' ? (
+                      <div>
+                        <label className="text-xs font-bold text-indigo-900 block mb-1">
+                          قيمة عمولة أمر الشغل ({formData.work_order_commission_type === 'percentage' ? '%' : 'ج.م'})
+                        </label>
+                        <input
+                          type="number"
+                          min="0"
+                          step="any"
+                          value={formData.work_order_commission_value}
+                          onChange={(e) => setFormData({ ...formData, work_order_commission_value: e.target.value })}
+                          placeholder={formData.work_order_commission_type === 'percentage' ? 'مثال: 10%' : 'مثال: 50 ج.م'}
+                          className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold font-mono text-slate-800 outline-none"
+                        />
+                      </div>
+                    ) : (
+                      <div className="flex items-center text-[11px] text-indigo-700 font-bold bg-white/70 p-2 rounded-xl border border-indigo-200">
+                        <span>✓ يتم تطبيق العمولة المحددة لكل خدمة في جدول المنتجات</span>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -2137,7 +2165,9 @@ export default function EmployeesPage() {
                               <td className="p-2 font-mono text-indigo-600">@{c.user_username || 'حساب'}</td>
                               <td className="p-2">{c.customer_name || 'نقدي'}</td>
                               <td className="p-2 text-center font-mono">{c.transaction_amount} ج.م</td>
-                              <td className="p-2 text-center font-mono">{c.commission_rate}%</td>
+                              <td className="p-2 text-center font-mono text-[11px] font-bold">
+                                {c.commission_rate > 0 ? `${c.commission_rate}%` : 'أصناف محددة'}
+                              </td>
                               <td className="p-2 text-center font-mono font-bold text-emerald-600">+{c.commission_amount} ج.م</td>
                             </tr>
                           ))}

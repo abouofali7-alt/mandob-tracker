@@ -1241,9 +1241,33 @@ router.post('/:id/confirm', verifyToken, requireAdmin, async (req, res) => {
 
     const settledReps = [];
     for (const r of repsRows) {
-      const commAmount = (r.commission_type === 'percent')
-        ? ((finalTotal * Number(r.commission_value || 0)) / 100)
-        : Number(r.commission_value || 0);
+      let commAmount = 0;
+      if (r.commission_type === 'item_commissions') {
+        try {
+          const soldItems = await db.allAsync(`
+            SELECT ti.quantity_sold, p.unit_price, p.commission_type as p_comm_type, p.commission_value as p_comm_val
+            FROM trip_items ti
+            JOIN products p ON p.id = ti.product_id
+            WHERE ti.trip_id = ? AND ti.quantity_sold > 0
+          `, [tripId]);
+          for (const it of soldItems) {
+            if (it.p_comm_val > 0) {
+              if (it.p_comm_type === 'percent') {
+                commAmount += ((Number(it.unit_price) * Number(it.p_comm_val)) / 100) * Number(it.quantity_sold);
+              } else {
+                commAmount += Number(it.p_comm_val) * Number(it.quantity_sold);
+              }
+            }
+          }
+          commAmount = Math.round(commAmount * 100) / 100;
+        } catch (commErr) {
+          console.error('Error calculating trip item commissions:', commErr);
+        }
+      } else if (r.commission_type === 'percent') {
+        commAmount = ((finalTotal * Number(r.commission_value || 0)) / 100);
+      } else {
+        commAmount = Number(r.commission_value || 0);
+      }
 
       if (r.employment_type === 'piece_rate') {
         // Immediate settlement for piece-rate rep

@@ -497,9 +497,15 @@ async function initDB() {
     );
   `);
 
-  // Product New Columns (has_serial & temporary discount)
+  // Product New Columns (has_serial, temporary discount & employee commissions)
   try {
     await db.runAsync("ALTER TABLE products ADD COLUMN has_serial INTEGER DEFAULT 0");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN commission_type TEXT DEFAULT 'percent'");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN commission_value REAL DEFAULT 0");
   } catch (e) {}
   try {
     await db.runAsync("ALTER TABLE products ADD COLUMN discount_type TEXT DEFAULT NULL");
