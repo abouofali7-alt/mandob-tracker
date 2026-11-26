@@ -1,4 +1,4 @@
-﻿import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect } from 'react';
 import { api } from '../services/api';
 
 const AuthContext = createContext(null);
@@ -7,6 +7,9 @@ export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [token, setToken] = useState(localStorage.getItem('token') || null);
   const [loading, setLoading] = useState(true);
+  const [isLocked, setIsLocked] = useState(false);
+  const [lockReason, setLockReason] = useState(null);
+  const [activeLeave, setActiveLeave] = useState(null);
 
   useEffect(() => {
     async function loadUser() {
@@ -18,6 +21,9 @@ export function AuthProvider({ children }) {
         const res = await api.getMe();
         if (res.success && res.user) {
           setUser(res.user);
+          setIsLocked(!!res.is_locked);
+          setLockReason(res.lock_reason || null);
+          setActiveLeave(res.active_leave || null);
         } else {
           logout();
         }
@@ -37,6 +43,9 @@ export function AuthProvider({ children }) {
       localStorage.setItem('token', res.token);
       setToken(res.token);
       setUser(res.user);
+      setIsLocked(false);
+      setLockReason(null);
+      setActiveLeave(null);
       return res.user;
     }
     throw new Error(res.message || 'فشل تسجيل الدخول');
@@ -46,6 +55,15 @@ export function AuthProvider({ children }) {
     localStorage.removeItem('token');
     setToken(null);
     setUser(null);
+    setIsLocked(false);
+    setLockReason(null);
+    setActiveLeave(null);
+  };
+
+  const setLockStatus = ({ locked, reason, leave }) => {
+    setIsLocked(locked);
+    if (reason !== undefined) setLockReason(reason);
+    if (leave !== undefined) setActiveLeave(leave);
   };
 
   const refreshUser = async () => {
@@ -53,6 +71,9 @@ export function AuthProvider({ children }) {
       const res = await api.getMe();
       if (res.success && res.user) {
         setUser(res.user);
+        setIsLocked(!!res.is_locked);
+        setLockReason(res.lock_reason || null);
+        setActiveLeave(res.active_leave || null);
       }
     } catch (err) {
       console.error(err);
@@ -60,7 +81,18 @@ export function AuthProvider({ children }) {
   };
 
   return (
-    <AuthContext.Provider value={{ user, token, loading, login, logout, refreshUser }}>
+    <AuthContext.Provider value={{ 
+      user, 
+      token, 
+      loading, 
+      login, 
+      logout, 
+      refreshUser,
+      isLocked,
+      lockReason,
+      activeLeave,
+      setLockStatus
+    }}>
       {children}
     </AuthContext.Provider>
   );

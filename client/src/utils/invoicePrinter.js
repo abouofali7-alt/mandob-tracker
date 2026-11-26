@@ -1,0 +1,322 @@
+import JsBarcode from 'jsbarcode';
+
+/**
+ * Generates an inline SVG string for the invoice barcode (Code128).
+ */
+export function generateInvoiceBarcodeSvg(invoiceNumber) {
+  if (!invoiceNumber) return '';
+  try {
+    const svgNode = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    JsBarcode(svgNode, String(invoiceNumber).trim(), {
+      format: 'CODE128',
+      width: 1.6,
+      height: 38,
+      displayValue: true,
+      fontSize: 12,
+      font: 'monospace',
+      margin: 4,
+      background: 'transparent',
+      lineColor: '#000000'
+    });
+    return svgNode.outerHTML;
+  } catch (e) {
+    console.error('Failed to generate invoice barcode:', e);
+    return `<div style="font-family:monospace; font-size:12px; font-weight:bold; padding:4px;">*${invoiceNumber}*</div>`;
+  }
+}
+
+/**
+ * Main Unified Invoice Printing Function
+ * Supports 'thermal_80', 'thermal_57', and 'a4' print profiles.
+ */
+export function printInvoiceDocument({
+  invoice,
+  storeSettings = null,
+  printerType = null,
+  showBarcode = true,
+  autoPrint = true
+}) {
+  if (!invoice) return;
+
+  // Retrieve cached store settings if not passed
+  let settings = storeSettings;
+  if (!settings && typeof window !== 'undefined') {
+    try {
+      const cached = localStorage.getItem('store_settings');
+      if (cached) settings = JSON.parse(cached);
+    } catch (e) {}
+  }
+  settings = settings || {};
+
+  const profile = printerType || settings.default_invoice_printer || 'thermal_80';
+  const shouldShowBarcode = showBarcode && (settings.print_show_barcode !== '0' && settings.print_show_barcode !== false);
+  const footerText = settings.print_receipt_footer || 'شكراً لتعاملكم معنا ونسعد بخدمتكم دائماً';
+
+  const barcodeSvg = shouldShowBarcode ? generateInvoiceBarcodeSvg(invoice.invoice_number) : '';
+
+  const items = invoice.items || [];
+  const customerName = invoice.customer_name || invoice.business_name || 'عميل نقدي';
+  const customerPhone = invoice.customer_phone || '';
+  const dateStr = invoice.created_at
+    ? new Date(invoice.created_at).toLocaleString('ar-EG', { dateStyle: 'short', timeStyle: 'short' })
+    : new Date().toLocaleString('ar-EG', { dateStyle: 'short', timeStyle: 'short' });
+
+  const printWindow = window.open('', '_blank', 'width=800,height=900');
+  if (!printWindow) {
+    alert('يرجى السماح بالنوافذ المنبثقة (Popups) لإتمام طباعة الفاتورة');
+    return;
+  }
+
+  // Define layout styles based on printer profile
+  let pageCss = '';
+  let containerClass = '';
+
+  if (profile === 'thermal_57') {
+    pageCss = `
+      @page { size: 58mm auto; margin: 0; }
+      body { width: 48mm; max-width: 48mm; font-size: 8.5px; margin: 0 auto; padding: 2mm 0.5mm; line-height: 1.25; }
+      .barcode-box svg { max-width: 42mm; height: 26px; }
+      .store-title { font-size: 11px; font-weight: 800; }
+      .store-phone { font-size: 8px; }
+      .inv-meta { font-size: 8px; margin: 4px 0; }
+      .meta-row { margin-bottom: 2px; }
+      th { font-size: 8px; padding: 2px 1px; }
+      td { font-size: 8px; padding: 2px 1px; word-break: break-word; }
+      .serials-text { font-size: 7px; }
+      .total-row { font-size: 8px; margin-bottom: 2px; }
+      .grand-total { font-size: 10.5px; font-weight: 800; }
+      .footer-box { font-size: 7.5px; margin-top: 8px; }
+    `;
+    containerClass = 'thermal-57';
+  } else if (profile === 'a4') {
+    pageCss = `
+      @page { size: A4 portrait; margin: 10mm; }
+      body { width: 100%; font-size: 12px; margin: 0; padding: 0; color: #1e293b; line-height: 1.4; }
+      .invoice-wrapper { max-width: 190mm; margin: 0 auto; border: 1px solid #cbd5e1; border-radius: 8px; padding: 14px; }
+      .barcode-box svg { max-width: 65mm; height: 36px; }
+      .store-title { font-size: 20px; font-weight: 800; color: #0f172a; }
+      .store-phone { font-size: 11px; }
+      .inv-meta { font-size: 11px; margin: 6px 0; }
+      table th { background: #f1f5f9; color: #334155; font-size: 11px; padding: 6px 4px; }
+      td { font-size: 11px; padding: 6px 4px; word-break: break-word; }
+      .serials-text { font-size: 9.5px; color: #475569; }
+      .total-row { font-size: 11px; margin-bottom: 3px; }
+      .grand-total { font-size: 14px; font-weight: 800; }
+      .footer-box { font-size: 10px; margin-top: 14px; }
+    `;
+    containerClass = 'a4-doc';
+  } else {
+    // Default: thermal_80 (Reduced font size slightly so all invoice components fit cleanly)
+    pageCss = `
+      @page { size: 80mm auto; margin: 0; }
+      body { width: 72mm; max-width: 72mm; font-size: 10px; margin: 0 auto; padding: 2.5mm 1.5mm; line-height: 1.3; }
+      .barcode-box svg { max-width: 58mm; height: 30px; }
+      .store-title { font-size: 13.5px; font-weight: 800; }
+      .store-phone { font-size: 9.5px; }
+      .inv-meta { font-size: 9.5px; margin: 5px 0; }
+      .meta-row { margin-bottom: 2px; }
+      th { font-size: 9.5px; padding: 3px 1.5px; }
+      td { font-size: 9.5px; padding: 3px 1.5px; word-break: break-word; }
+      .serials-text { font-size: 8px; }
+      .total-row { font-size: 9.5px; margin-bottom: 2px; }
+      .grand-total { font-size: 12px; font-weight: 800; }
+      .footer-box { font-size: 8.5px; margin-top: 10px; }
+    `;
+    containerClass = 'thermal-80';
+  }
+
+  const itemsHtml = items.map((it, idx) => {
+    const pName = it.product_name || it.name || `صنف #${it.product_id || idx + 1}`;
+    const qty = it.quantity || 1;
+    const price = Number(it.unit_price || it.price || 0).toLocaleString('ar-EG');
+    const total = Number(it.total_price || (qty * (it.unit_price || 0))).toLocaleString('ar-EG');
+
+    let serialsLine = '';
+    const serialList = Array.isArray(it.serial_numbers) 
+      ? it.serial_numbers 
+      : (typeof it.serial_numbers === 'string' ? JSON.parse(it.serial_numbers || '[]') : []);
+    if (serialList && serialList.length > 0) {
+      serialsLine = `<div class="serials-text">سيريال: ${serialList.join(' | ')}</div>`;
+    }
+
+    let bundleLine = '';
+    if (it.is_bundle) {
+      let comps = [];
+      try {
+        if (typeof it.bundle_data === 'string') comps = JSON.parse(it.bundle_data);
+        else if (Array.isArray(it.bundle_data)) comps = it.bundle_data;
+      } catch (e) {}
+
+      if (comps.length > 0) {
+        bundleLine = `<div style="font-size: 8px; color: #6b21a8; margin-top: 1px;">
+          <strong>[سلة]:</strong> ${comps.map(c => `${c.name || 'صنف'} × ${c.quantity || 1}`).join(' • ')}
+        </div>`;
+      } else {
+        bundleLine = `<div style="font-size: 8px; color: #6b21a8; margin-top: 1px;">[سلة منتجات]</div>`;
+      }
+    }
+
+    let discountLine = '';
+    if (Number(it.discount_amount || 0) > 0) {
+      discountLine = `<div style="font-size: 8px; color: #b91c1c;">(خصم صنف: -${Number(it.discount_amount).toLocaleString('ar-EG')} ج.م)</div>`;
+    }
+
+    return `
+      <tr>
+        <td style="text-align: right; padding: 3px 1.5px; word-break: break-word;">
+          <div>${pName}</div>
+          ${bundleLine}
+          ${discountLine}
+          ${serialsLine}
+        </td>
+        <td style="text-align: center; padding: 3px 1.5px;">${qty}</td>
+        <td style="text-align: center; padding: 3px 1.5px;">${price}</td>
+        <td style="text-align: left; padding: 3px 1.5px; font-weight: bold;">${total}</td>
+      </tr>
+    `;
+  }).join('');
+
+  const html = `
+    <!DOCTYPE html>
+    <html lang="ar" dir="rtl">
+    <head>
+      <meta charset="UTF-8">
+      <title>فاتورة - ${invoice.invoice_number}</title>
+      <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+          font-family: 'Cairo', 'Segoe UI', Tahoma, Arial, sans-serif;
+          direction: rtl;
+          text-align: right;
+          color: #000;
+          background: #fff;
+          -webkit-print-color-adjust: exact;
+          print-color-adjust: exact;
+        }
+        ${pageCss}
+        .header-box { text-align: center; margin-bottom: 6px; border-bottom: 1px dashed #666; padding-bottom: 6px; }
+        .store-phone { margin-top: 2px; color: #333; }
+        .meta-row { display: flex; justify-content: space-between; }
+        .barcode-box { text-align: center; margin: 4px 0; }
+        table { width: 100%; border-collapse: collapse; margin: 6px 0; }
+        th { border-bottom: 1.5px solid #000; font-weight: bold; }
+        td { border-bottom: 0.5px solid #ddd; vertical-align: top; }
+        .serials-text { color: #475569; font-family: monospace; }
+        .totals-box { margin-top: 6px; border-top: 1.5px solid #000; padding-top: 4px; }
+        .total-row { display: flex; justify-content: space-between; }
+        .grand-total { border-top: 1px dashed #000; padding-top: 4px; margin-top: 4px; }
+        .footer-box { text-align: center; padding-top: 6px; border-top: 1px dashed #666; color: #444; }
+      </style>
+    </head>
+    <body class="${containerClass}">
+      <div class="invoice-wrapper">
+        <div class="header-box">
+          <div class="store-title">${settings.name || 'المقر الرئيسي / المخزن العام'}</div>
+          ${settings.phone ? `<div class="store-phone">هاتف: ${settings.phone}</div>` : ''}
+          ${settings.address ? `<div class="store-phone">${settings.address}</div>` : ''}
+        </div>
+
+        ${shouldShowBarcode && barcodeSvg ? `
+          <div class="barcode-box">
+            ${barcodeSvg}
+          </div>
+        ` : ''}
+
+        <div class="inv-meta">
+          <div class="meta-row">
+            <span><strong>رقم الفاتورة:</strong> ${invoice.invoice_number}</span>
+            <span><strong>التاريخ:</strong> ${dateStr}</span>
+          </div>
+          <div class="meta-row">
+            <span><strong>العميل:</strong> ${customerName}</span>
+            ${customerPhone ? `<span><strong>الهاتف:</strong> ${customerPhone}</span>` : ''}
+          </div>
+          ${invoice.rep_name ? `
+            <div class="meta-row">
+              <span><strong>المسؤول / المندوب:</strong> ${invoice.rep_name}</span>
+              <span><strong>نوع البيع:</strong> ${invoice.sale_type === 'wholesale' ? 'جملة' : 'قطاعي'}</span>
+            </div>
+          ` : ''}
+        </div>
+
+        <table>
+          <thead>
+            <tr>
+              <th style="text-align: right;">الصنف</th>
+              <th style="text-align: center; width: 14%;">الكمية</th>
+              <th style="text-align: center; width: 22%;">السعر</th>
+              <th style="text-align: left; width: 24%;">الإجمالي</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${itemsHtml}
+          </tbody>
+        </table>
+
+        <div class="totals-box">
+          <div class="total-row">
+            <span>المجموع الفرعي:</span>
+            <span>${Number(invoice.subtotal || invoice.total_amount || 0).toLocaleString('ar-EG')} ج.م</span>
+          </div>
+
+          ${Number(invoice.discount_amount || 0) > 0 ? `
+            <div class="total-row" style="color: #b91c1c;">
+              <span>الخصم المطبق:</span>
+              <span>-${Number(invoice.discount_amount).toLocaleString('ar-EG')} ج.م</span>
+            </div>
+          ` : ''}
+
+          ${Number(invoice.service_fee || 0) > 0 ? `
+            <div class="total-row">
+              <span>رسوم الصيانة / الخدمة:</span>
+              <span>+${Number(invoice.service_fee).toLocaleString('ar-EG')} ج.م</span>
+            </div>
+          ` : ''}
+
+          <div class="total-row grand-total">
+            <span>الصافي المطلوب:</span>
+            <span>${Number(invoice.total_amount || 0).toLocaleString('ar-EG')} ج.م</span>
+          </div>
+
+          <div class="total-row" style="margin-top: 4px;">
+            <span>المدفوع (${invoice.payment_method === 'bank' ? 'تحويل بنكي' : (invoice.payment_method === 'wallet' ? 'محفظة إلكترونية' : 'نقداً')}):</span>
+            <span>${Number(invoice.paid_amount || invoice.total_amount || 0).toLocaleString('ar-EG')} ج.م</span>
+          </div>
+
+          ${Number(invoice.remaining_amount || 0) > 0 ? `
+            <div class="total-row" style="font-weight: bold; color: #c2410c;">
+              <span>المتبقي (آجل):</span>
+              <span>${Number(invoice.remaining_amount).toLocaleString('ar-EG')} ج.م</span>
+            </div>
+          ` : ''}
+        </div>
+
+        ${invoice.notes ? `
+          <div style="font-size: 10px; margin-top: 6px; padding: 4px; background: #f8fafc; border-radius: 4px;">
+            <strong>ملاحظات:</strong> ${invoice.notes}
+          </div>
+        ` : ''}
+
+        <div class="footer-box">
+          <div>${footerText}</div>
+          <div style="font-size: 8.5px; color: #888; margin-top: 3px;">نظام إدارة المبيعات والمخزون والمناديب الذكي</div>
+        </div>
+      </div>
+
+      ${autoPrint ? `
+        <script>
+          window.onload = function() {
+            window.print();
+          };
+        </script>
+      ` : ''}
+    </body>
+    </html>
+  `;
+
+  printWindow.document.open();
+  printWindow.document.write(html);
+  printWindow.document.close();
+}
+
+export default printInvoiceDocument;

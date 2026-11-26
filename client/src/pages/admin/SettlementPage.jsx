@@ -1,8 +1,8 @@
-﻿import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect } from 'react';
 import { api, socket } from '../../services/api';
 import { 
   FileCheck, CheckCircle2, AlertTriangle, Clock, DollarSign, 
-  Package, ArrowRight, ShieldCheck, History, ChevronLeft 
+  Package, ArrowRight, ShieldCheck, History, ChevronLeft, RefreshCw, X 
 } from 'lucide-react';
 
 export default function SettlementPage() {
@@ -18,15 +18,16 @@ export default function SettlementPage() {
   const [successMsg, setSuccessMsg] = useState('');
   const [error, setError] = useState('');
 
-  const loadData = async () => {
+  const loadData = async (isSilent = false) => {
+    if (!isSilent) setLoading(true);
     try {
       const [tripsRes, historyRes] = await Promise.all([
         api.getActiveTrips(),
         api.getTripHistory()
       ]);
 
-      if (tripsRes.success) setActiveTrips(tripsRes.trips);
-      if (historyRes.success) setSettledHistory(historyRes.trips);
+      if (tripsRes.success) setActiveTrips(tripsRes.trips || []);
+      if (historyRes.success) setSettledHistory(historyRes.trips || []);
     } catch (err) {
       console.error(err);
     } finally {
@@ -37,7 +38,7 @@ export default function SettlementPage() {
   useEffect(() => {
     loadData();
 
-    function onTripEvent() { loadData(); }
+    function onTripEvent() { loadData(true); }
     socket.on('trip-dispatched', onTripEvent);
     socket.on('trip-settled', onTripEvent);
     socket.on('rep-returned-to-base', onTripEvent);
@@ -54,14 +55,13 @@ export default function SettlementPage() {
   // Open a trip for settlement
   const handleSelectTrip = (trip) => {
     setSelectedTrip(trip);
-    // Pre-populate returned inputs with expected remaining
     const initialReturns = {};
     (trip.items || []).forEach(item => {
-      const expected = item.quantity_given - item.quantity_sold;
+      const expected = Math.max(0, item.quantity_given - item.quantity_sold);
       initialReturns[item.product_id] = expected;
     });
     setReturnsInput(initialReturns);
-    setCashCollected(trip.total_sales_amount || 0);
+    setCashCollected(trip.total_sales_amount?.toString() || '0');
     setSettlementNotes('');
     setError('');
   };
@@ -69,7 +69,7 @@ export default function SettlementPage() {
   const handleReturnChange = (productId, val) => {
     setReturnsInput(prev => ({
       ...prev,
-      [productId]: Number(val)
+      [productId]: parseInt(val, 10) || 0
     }));
   };
 
@@ -96,8 +96,10 @@ export default function SettlementPage() {
       if (res.success) {
         setSuccessMsg('✅ تم اعتماد تسوية العهدة وإرجاع البضاعة للمخزن وتصفية الحساب بنجاح!');
         setSelectedTrip(null);
-        loadData();
+        await loadData(true);
         setTimeout(() => setSuccessMsg(''), 4000);
+      } else {
+        setError(res.message || 'فشل في اعتماد التسوية');
       }
     } catch (err) {
       setError(err.message || 'حدث خطأ أثناء تسوية العهدة');
@@ -106,214 +108,231 @@ export default function SettlementPage() {
     }
   };
 
+  const formatTime = (timeStr) => {
+    if (!timeStr) return '';
+    return new Date(timeStr).toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' });
+  };
+
   return (
-    <div className="space-y-6">
-      {/* Header bar */}
-      <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 bg-white p-5 rounded-2xl border border-slate-200/80 shadow-xs">
+    <div className="space-y-4 sm:space-y-6">
+      {/* Header bar - Responsive on phone and desktop */}
+      <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 bg-white p-4 sm:p-5 rounded-2xl sm:rounded-3xl border border-slate-200/80 shadow-xs">
         <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center">
-            <FileCheck className="w-6 h-6" />
+          <div className="w-10 h-10 rounded-2xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
+            <FileCheck className="w-5 h-5 sm:w-6 sm:h-6" />
           </div>
           <div>
-            <h2 className="text-lg font-bold text-slate-800">تسوية وجرد عهدة نهاية اليوم</h2>
-            <div className="text-xs text-slate-500">
-              مطابقة العهدة المسلمة مع فواتير المبيعات واستلام المرتجع الفعلي لكشف أي عجز أو زيادة
+            <h2 className="text-base sm:text-lg font-black text-slate-800">تسوية وجرد عهدة نهاية اليوم</h2>
+            <div className="text-[11px] sm:text-xs text-slate-500">
+              مطابقة العهدة المسلمة مع فواتير المبيعات واستلام المرتجع الفعلي للمخزن
             </div>
           </div>
         </div>
 
-        {/* Tab switch */}
-        <div className="flex bg-slate-100 p-1 rounded-xl text-xs font-semibold">
+        {/* Tab switch buttons */}
+        <div className="w-full sm:w-auto flex bg-slate-100 p-1 rounded-xl text-xs font-bold">
           <button
             onClick={() => { setViewTab('pending'); setSelectedTrip(null); }}
-            className={`px-3 py-1.5 rounded-lg transition-all cursor-pointer ${
+            className={`flex-1 sm:flex-initial px-3.5 py-1.5 rounded-lg transition-all cursor-pointer text-center ${
               viewTab === 'pending' ? 'bg-white text-blue-600 shadow-xs' : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            الرحلات بانتظار التسوية ({activeTrips.length})
+            بانتظار التسوية ({activeTrips.length})
           </button>
           <button
             onClick={() => { setViewTab('history'); setSelectedTrip(null); }}
-            className={`px-3 py-1.5 rounded-lg transition-all cursor-pointer ${
+            className={`flex-1 sm:flex-initial px-3.5 py-1.5 rounded-lg transition-all cursor-pointer text-center ${
               viewTab === 'history' ? 'bg-white text-blue-600 shadow-xs' : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            سجل التسويات السابقة ({settledHistory.length})
+            سجل التسويات السابقة
           </button>
         </div>
       </div>
 
       {successMsg && (
-        <div className="p-4 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-2xl text-sm font-semibold flex items-center gap-2">
-          <CheckCircle2 className="w-5 h-5" />
-          <span>{successMsg}</span>
+        <div className="p-3 sm:p-4 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs sm:text-sm font-bold rounded-2xl shadow-xs">
+          {successMsg}
         </div>
       )}
 
-      {error && (
-        <div className="p-4 bg-rose-50 border border-rose-200 text-rose-800 rounded-2xl text-sm font-semibold flex items-center gap-2">
-          <AlertTriangle className="w-5 h-5" />
-          <span>{error}</span>
-        </div>
-      )}
-
-      {/* Main View */}
+      {/* PENDING SETTLEMENTS */}
       {viewTab === 'pending' && (
         <>
           {!selectedTrip ? (
-            /* Pending Trips Grid */
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-              {activeTrips.length === 0 ? (
-                <div className="col-span-full py-16 text-center text-slate-400 bg-white rounded-2xl border border-slate-200">
-                  <CheckCircle2 className="w-12 h-12 text-emerald-400 mx-auto mb-3" />
-                  <div className="font-bold text-slate-700 text-base">لا توجد عهد معلقة تحتاج تسوية</div>
-                  <div className="text-xs text-slate-400 mt-1">جميع المناديب تم تسوية عهدهم أو لم ينطلقوا بعد.</div>
+            /* Trips Waiting for Settlement */
+            <div className="space-y-3">
+              {loading ? (
+                <div className="bg-white rounded-2xl p-10 text-center text-slate-400 text-xs">
+                  <div className="animate-spin w-8 h-8 border-3 border-blue-600 border-t-transparent rounded-full mx-auto mb-2"></div>
+                  <span>جاري تحميل الرحلات...</span>
+                </div>
+              ) : activeTrips.length === 0 ? (
+                <div className="bg-white rounded-2xl sm:rounded-3xl p-10 text-center text-slate-400 space-y-2 border border-slate-200 shadow-xs">
+                  <FileCheck className="w-12 h-12 text-slate-300 mx-auto" />
+                  <div className="font-bold text-slate-700 text-sm">لا توجد رحلات بانتظار التسوية حالياً</div>
+                  <div className="text-xs">جميع المناديب قاموا بتسوية عهدتهم أو لم ينطلقوا بعد في رحلات جديدة.</div>
                 </div>
               ) : (
-                activeTrips.map((trip) => (
-                  <div
-                    key={trip.id}
-                    className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-xs hover:border-blue-400 transition-all flex flex-col justify-between"
-                  >
-                    <div>
-                      <div className="flex items-start justify-between">
-                        <div>
-                          <h3 className="font-bold text-base text-slate-900">🚗 {trip.rep_name}</h3>
-                          <div className="text-xs text-slate-400">@{trip.rep_username} • {trip.rep_phone || 'بدون هاتف'}</div>
-                        </div>
-                        <span className={`text-[10px] px-2.5 py-0.5 rounded-full font-bold ${
-                          trip.status === 'returned'
-                            ? 'bg-amber-100 text-amber-800 font-bold border border-amber-200'
-                            : 'bg-emerald-100 text-emerald-800'
-                        }`}>
-                          {trip.status === 'returned' ? '🚩 عاد للمقر' : 'في الميدان'}
-                        </span>
-                      </div>
+                <div className="grid grid-cols-1 gap-3">
+                  {activeTrips.map((trip) => {
+                    const isReturned = trip.status === 'returned';
+                    return (
+                      <div 
+                        key={trip.id}
+                        className={`bg-white rounded-2xl sm:rounded-3xl border p-4 sm:p-5 transition-all shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4 ${
+                          isReturned ? 'border-amber-300 bg-amber-50/20 ring-1 ring-amber-300/40' : 'border-slate-200'
+                        }`}
+                      >
+                        <div className="flex items-start gap-3 min-w-0">
+                          <div className={`w-11 h-11 rounded-2xl flex items-center justify-center font-bold text-lg shrink-0 ${
+                            isReturned ? 'bg-amber-500 text-white' : 'bg-blue-600 text-white'
+                          }`}>
+                            🚗
+                          </div>
 
-                      <div className="mt-4 bg-slate-50 p-3 rounded-xl space-y-1.5 text-xs text-slate-600">
-                        <div className="flex justify-between">
-                          <span>وقت الانطلاق:</span>
-                          <b>{new Date(trip.start_time).toLocaleTimeString('ar-EG')}</b>
-                        </div>
-                        <div className="flex justify-between">
-                          <span>عدد أصناف العهدة:</span>
-                          <b>{trip.items?.length || 0} صنف</b>
-                        </div>
-                        <div className="flex justify-between">
-                          <span>الفواتير المسجلة:</span>
-                          <b>{trip.invoices?.length || 0} فاتورة</b>
-                        </div>
-                        <div className="flex justify-between pt-1 border-t border-slate-200 text-slate-900 font-bold">
-                          <span>إجمالي المبيعات:</span>
-                          <span className="text-emerald-600 font-bold text-sm">{trip.total_sales_amount || 0} ج.م</span>
-                        </div>
-                      </div>
-                    </div>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="font-black text-slate-900 text-sm sm:text-base">{trip.rep_name}</span>
+                              <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold whitespace-nowrap ${
+                                isReturned ? 'bg-amber-100 text-amber-800 border border-amber-300' : 'bg-blue-100 text-blue-800'
+                              }`}>
+                                {isReturned ? '🚩 عاد للمقر (جاهز للتسوية)' : 'في الميدان'}
+                              </span>
+                              <span className="text-[10px] text-slate-400 font-mono">#رحلة-{trip.id}</span>
+                            </div>
 
-                    <button
-                      onClick={() => handleSelectTrip(trip)}
-                      className="mt-4 w-full py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold transition-all shadow-xs flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <FileCheck className="w-4 h-4" />
-                      <span>بدء تسوية العهدة والجرد</span>
-                    </button>
-                  </div>
-                ))
+                            <div className="flex items-center gap-2 sm:gap-3 text-xs text-slate-500 mt-1 flex-wrap">
+                              <span>خروج: {formatTime(trip.start_time)}</span>
+                              <span>•</span>
+                              <span>فواتير: {trip.invoices?.length || 0}</span>
+                              <span>•</span>
+                              <span className="font-bold text-emerald-600 font-mono">المبيعات: {trip.total_sales_amount || 0} ج.م</span>
+                            </div>
+                          </div>
+                        </div>
+
+                        <button
+                          onClick={() => handleSelectTrip(trip)}
+                          className={`w-full sm:w-auto px-5 py-2.5 rounded-xl text-xs sm:text-sm font-bold text-white shadow-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer shrink-0 ${
+                            isReturned
+                              ? 'bg-amber-500 hover:bg-amber-600 ring-2 ring-amber-300'
+                              : 'bg-blue-600 hover:bg-blue-700'
+                          }`}
+                        >
+                          <span>بدء جرد وتسوية العهدة</span>
+                          <ArrowRight className="w-4 h-4 rotate-180" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
               )}
             </div>
           ) : (
-            /* Selected Trip Settlement Workspace */
-            <div className="bg-white rounded-3xl border border-slate-200/80 p-6 shadow-xs space-y-6">
-              <div className="flex items-center justify-between border-b border-slate-100 pb-4">
-                <div>
+            /* Settlement Action Panel for Selected Trip */
+            <div className="bg-white rounded-2xl sm:rounded-3xl border border-slate-200 shadow-lg p-4 sm:p-7 space-y-5 animate-fade-in">
+              {/* Header with back button */}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-4 border-b border-slate-100 gap-3">
+                <div className="flex items-center gap-2">
                   <button
                     onClick={() => setSelectedTrip(null)}
-                    className="text-xs text-blue-600 hover:underline flex items-center gap-1 mb-1 font-semibold cursor-pointer"
+                    className="p-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 transition-colors cursor-pointer"
+                    title="الرجوع للقائمة"
                   >
-                    <ChevronLeft className="w-4 h-4" />
-                    <span>رجوع لقائمة الرحلات</span>
+                    <ChevronLeft className="w-5 h-5 rotate-180" />
                   </button>
-                  <h3 className="text-xl font-bold text-slate-900">
-                    تسوية عهدة المندوب: {selectedTrip.rep_name}
-                  </h3>
-                  <div className="text-xs text-slate-500">
-                    رحلة رقم #{selectedTrip.id} • انطلقت في {new Date(selectedTrip.start_time).toLocaleTimeString('ar-EG')}
+                  <div>
+                    <h3 className="font-black text-slate-900 text-base sm:text-lg flex items-center gap-2">
+                      <span>جرد وتسوية عهدة: {selectedTrip.rep_name}</span>
+                      <span className="text-xs font-mono text-slate-400">#رحلة-{selectedTrip.id}</span>
+                    </h3>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      انطلق: {formatTime(selectedTrip.start_time)} • هاتف المندوب: {selectedTrip.rep_phone || 'غير مسجل'}
+                    </p>
                   </div>
                 </div>
 
-                <div className="text-left">
-                  <div className="text-xs text-slate-400">إجمالي الفواتير الصادرة</div>
-                  <div className="text-2xl font-bold text-emerald-600">
-                    {selectedTrip.total_sales_amount || 0} ج.م
-                  </div>
+                <div className="flex items-center gap-2 bg-slate-50 px-3 py-1.5 rounded-xl border border-slate-200 text-xs">
+                  <span className="text-slate-500">فواتير البيع:</span>
+                  <span className="font-mono font-bold text-slate-900">{selectedTrip.invoices?.length || 0}</span>
+                  <span>•</span>
+                  <span className="text-slate-500">إجمالي المبيعات:</span>
+                  <span className="font-mono font-black text-emerald-600">{selectedTrip.total_sales_amount || 0} ج.م</span>
                 </div>
               </div>
 
-              <form onSubmit={handleSubmitSettlement} className="space-y-6">
-                {/* Custody Reconciliation Table */}
+              {error && (
+                <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 text-xs rounded-xl font-bold">
+                  {error}
+                </div>
+              )}
+
+              <form onSubmit={handleSubmitSettlement} className="space-y-5">
+                {/* 1. Inventory Returns Table */}
                 <div>
-                  <div className="font-bold text-slate-800 text-sm mb-2 flex items-center gap-2">
-                    <Package className="w-4 h-4 text-blue-600" />
-                    <span>1. مطابقة أصناف البضاعة المسلمة والمرتجعة:</span>
+                  <div className="flex items-center justify-between mb-2">
+                    <label className="text-xs sm:text-sm font-bold text-slate-800 flex items-center gap-1.5">
+                      <Package className="w-4 h-4 text-blue-600" />
+                      <span>1. مطابقة البضاعة المرتجعة للمخزن الفعلي</span>
+                    </label>
+                    <span className="text-[10px] text-slate-400 sm:hidden">
+                      (اسحب الجدول أفقياً للمعاينة ↔)
+                    </span>
                   </div>
 
-                  <div className="border border-slate-200 rounded-2xl overflow-hidden">
-                    <table className="w-full text-right text-xs">
-                      <thead className="bg-slate-50 text-slate-700 font-bold border-b border-slate-200">
+                  <div className="border border-slate-200 rounded-2xl overflow-x-auto">
+                    <table className="w-full text-right text-xs min-w-[560px]">
+                      <thead className="bg-slate-100 text-slate-600 text-[11px] font-bold">
                         <tr>
-                          <th className="py-3 px-4">الصنف</th>
-                          <th className="py-3 px-4 text-center">العهدة المسلمة</th>
-                          <th className="py-3 px-4 text-center">المباع بفواتير</th>
-                          <th className="py-3 px-4 text-center">المتبقي المحسوب</th>
-                          <th className="py-3 px-4 text-center w-36">المرتجع الفعلي (المستلم)</th>
-                          <th className="py-3 px-4 text-center">حالة الصنف</th>
+                          <th className="py-2.5 px-3">المنتج</th>
+                          <th className="py-2.5 px-3 text-center">المسلّم بالسيارة</th>
+                          <th className="py-2.5 px-3 text-center">المباع بالفواتير</th>
+                          <th className="py-2.5 px-3 text-center">المتوقع إرجاعه</th>
+                          <th className="py-2.5 px-3 text-center">المرتجع الفعلي *</th>
+                          <th className="py-2.5 px-3 text-center">الفارق</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-slate-100">
+                      <tbody className="divide-y divide-slate-100 font-mono">
                         {(selectedTrip.items || []).map((item) => {
-                          const expected = item.quantity_given - item.quantity_sold;
-                          const actual = Number(returnsInput[item.product_id] !== undefined ? returnsInput[item.product_id] : expected);
-                          const diff = actual - expected; // 0 = match, <0 = deficit, >0 = surplus
+                          const expected = Math.max(0, item.quantity_given - item.quantity_sold);
+                          const actual = returnsInput[item.product_id] ?? expected;
+                          const diff = actual - expected;
 
                           return (
-                            <tr key={item.product_id} className="hover:bg-slate-50">
-                              <td className="py-3 px-4 font-semibold text-slate-900">
-                                {item.product_name}
-                                <span className="text-[10px] text-slate-400 block font-mono">{item.product_code}</span>
+                            <tr key={item.product_id} className="hover:bg-slate-50/70">
+                              <td className="py-3 px-3 font-sans font-bold text-slate-900">
+                                <div>{item.product_name}</div>
+                                <div className="text-[10px] text-slate-400 font-mono">{item.unit_price} ج.م / {item.unit}</div>
                               </td>
-                              <td className="py-3 px-4 text-center font-bold text-slate-700">
-                                {item.quantity_given} {item.unit}
-                              </td>
-                              <td className="py-3 px-4 text-center font-bold text-blue-600">
-                                {item.quantity_sold} {item.unit}
-                              </td>
-                              <td className="py-3 px-4 text-center font-bold text-slate-800 bg-slate-50/60">
-                                {expected} {item.unit}
-                              </td>
-                              <td className="py-3 px-4 text-center">
+                              <td className="py-3 px-3 text-center text-slate-600">{item.quantity_given}</td>
+                              <td className="py-3 px-3 text-center text-emerald-600 font-bold">{item.quantity_sold}</td>
+                              <td className="py-3 px-3 text-center text-blue-600 font-bold">{expected}</td>
+                              <td className="py-3 px-3 text-center">
                                 <input
                                   type="number"
                                   min="0"
+                                  max={item.quantity_given}
                                   value={actual}
                                   onChange={(e) => handleReturnChange(item.product_id, e.target.value)}
                                   required
-                                  className="w-24 p-1.5 text-center font-bold text-slate-900 border border-slate-300 rounded-lg bg-white focus:ring-2 focus:ring-blue-500"
+                                  className="w-20 p-1.5 text-center font-bold text-slate-900 border border-slate-300 rounded-xl bg-white focus:ring-2 focus:ring-blue-500 text-xs sm:text-sm"
                                 />
                               </td>
-                              <td className="py-3 px-4 text-center">
+                              <td className="py-3 px-3 text-center font-sans">
                                 {diff === 0 ? (
-                                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800">
-                                    <CheckCircle2 className="w-3.5 h-3.5" />
-                                    <span>مطابق تماماً</span>
+                                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
+                                    <CheckCircle2 className="w-3 h-3" />
+                                    <span>مطابق ✅</span>
                                   </span>
                                 ) : diff < 0 ? (
-                                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-rose-100 text-rose-800">
-                                    <AlertTriangle className="w-3.5 h-3.5" />
-                                    <span>عجز ({Math.abs(diff)} {item.unit})</span>
+                                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-800">
+                                    <AlertTriangle className="w-3 h-3" />
+                                    <span>عجز ({Math.abs(diff)}) ❌</span>
                                   </span>
                                 ) : (
-                                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800">
-                                    <span>فائض (+{diff} {item.unit})</span>
+                                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">
+                                    <span>فائض (+{diff}) ⚠️</span>
                                   </span>
                                 )}
                               </td>
@@ -325,57 +344,63 @@ export default function SettlementPage() {
                   </div>
                 </div>
 
-                {/* Financial Reconciliation */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 bg-slate-50 p-5 rounded-2xl border border-slate-200">
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                {/* 2. Financial Reconciliation */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 sm:gap-4 bg-slate-50 p-4 sm:p-5 rounded-2xl border border-slate-200">
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-bold text-slate-700">
                       2. المبلغ المالي المحصل والمورد للخزينة (ج.م) *
                     </label>
                     <input
                       type="number"
-                      step="0.01"
+                      step="any"
                       value={cashCollected}
                       onChange={(e) => setCashCollected(e.target.value)}
                       required
-                      className="w-full p-3 bg-white border border-slate-200 rounded-xl text-base font-bold text-emerald-600 focus:ring-2 focus:ring-blue-500"
+                      placeholder="0.00"
+                      className="w-full p-2.5 sm:p-3 bg-white border border-slate-300 rounded-xl text-base font-black text-emerald-600 font-mono focus:ring-2 focus:ring-emerald-500"
                     />
-                    <div className="text-[11px] text-slate-500 mt-1">
-                      إجمالي الفواتير المسجلة: <b>{selectedTrip.total_sales_amount || 0} ج.م</b>
+                    <div className="text-[11px] text-slate-500">
+                      إجمالي مبيعات الفواتير: <b className="font-mono text-slate-900">{selectedTrip.total_sales_amount || 0} ج.م</b>
                       {Number(cashCollected) !== Number(selectedTrip.total_sales_amount) && (
-                        <span className="text-amber-600 font-bold block mt-0.5">
-                          ⚠️ فارق التحصيل المالي: {(Number(cashCollected) - Number(selectedTrip.total_sales_amount)).toFixed(2)} ج.م
+                        <span className={`block mt-1 font-bold text-xs ${
+                          Number(cashCollected) < Number(selectedTrip.total_sales_amount) ? 'text-rose-600' : 'text-blue-600'
+                        }`}>
+                          {Number(cashCollected) < Number(selectedTrip.total_sales_amount)
+                            ? `⚠️ يوجد عجز نقدي بمقدار ${(Number(selectedTrip.total_sales_amount) - Number(cashCollected)).toFixed(2)} ج.م عن الفواتير!`
+                            : `ℹ️ تم استلام مبلغ فائض قدره +${(Number(cashCollected) - Number(selectedTrip.total_sales_amount)).toFixed(2)} ج.م عن الفواتير.`
+                          }
                         </span>
                       )}
                     </div>
                   </div>
 
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-bold text-slate-700">
                       3. ملاحظات التسوية وأسباب العجز أو المرتجع إن وجدت
                     </label>
                     <textarea
                       rows="3"
                       value={settlementNotes}
                       onChange={(e) => setSettlementNotes(e.target.value)}
-                      placeholder="أية ملاحظات خاصة بهذه الجولة..."
-                      className="w-full p-2.5 bg-white border border-slate-200 rounded-xl text-xs"
+                      placeholder="أية ملاحظات خاصة بهذه الجولة أو سبب أي فروق..."
+                      className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-xs focus:ring-2 focus:ring-blue-500"
                     />
                   </div>
                 </div>
 
-                {/* Action Buttons */}
-                <div className="flex items-center justify-end gap-3 pt-4 border-t border-slate-100">
+                {/* Action Buttons: Stack on phone, inline on desktop */}
+                <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-end gap-2.5 sm:gap-3 pt-3 border-t border-slate-100">
                   <button
                     type="button"
                     onClick={() => setSelectedTrip(null)}
-                    className="px-5 py-2.5 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-100 cursor-pointer"
+                    className="w-full sm:w-auto px-5 py-2.5 rounded-xl text-xs font-bold text-slate-600 bg-slate-100 hover:bg-slate-200 text-center cursor-pointer"
                   >
                     إلغاء والعودة
                   </button>
                   <button
                     type="submit"
                     disabled={submitting}
-                    className="px-7 py-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-sm font-bold shadow-lg shadow-emerald-500/20 transition-all flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                    className="w-full sm:w-auto px-7 py-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs sm:text-sm font-bold shadow-md shadow-emerald-500/20 transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
                   >
                     <ShieldCheck className="w-5 h-5" />
                     <span>{submitting ? 'جاري الاعتماد...' : 'اعتماد تسوية العهدة وإرجاع البضاعة للمخزن'}</span>
@@ -387,43 +412,46 @@ export default function SettlementPage() {
         </>
       )}
 
-      {/* History Tab */}
+      {/* HISTORY TAB */}
       {viewTab === 'history' && (
-        <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs overflow-hidden">
+        <div className="bg-white rounded-2xl sm:rounded-3xl border border-slate-200/80 shadow-xs overflow-hidden">
+          <div className="p-3 bg-slate-50 text-[11px] text-slate-500 border-b border-slate-200 sm:hidden">
+            (اسحب الجدول أفقياً للاطلاع على كافة التفاصيل ↔)
+          </div>
           <div className="overflow-x-auto">
-            <table className="w-full text-right text-xs">
-              <thead className="bg-slate-50 text-slate-700 font-bold border-b border-slate-200">
+            <table className="w-full text-right text-xs min-w-[620px]">
+              <thead className="bg-slate-50 text-slate-700 font-bold border-b border-slate-200 text-[11px]">
                 <tr>
-                  <th className="py-3 px-4">رقم الرحلة</th>
-                  <th className="py-3 px-4">المندوب</th>
-                  <th className="py-3 px-4">تاريخ ووقت التسوية</th>
-                  <th className="py-3 px-4">إجمالي المبيعات</th>
-                  <th className="py-3 px-4">المبلغ المورد</th>
-                  <th className="py-3 px-4">ملاحظات</th>
-                  <th className="py-3 px-4 text-center">الحالة</th>
+                  <th className="py-3 px-3.5">الرحلة</th>
+                  <th className="py-3 px-3.5">المندوب</th>
+                  <th className="py-3 px-3.5">تاريخ ووقت التقفيل</th>
+                  <th className="py-3 px-3.5">إجمالي المبيعات</th>
+                  <th className="py-3 px-3.5">المبلغ المورد</th>
+                  <th className="py-3 px-3.5">ملاحظات</th>
+                  <th className="py-3 px-3.5 text-center">الحالة</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
+              <tbody className="divide-y divide-slate-100 font-mono">
                 {settledHistory.length === 0 ? (
                   <tr>
-                    <td colSpan="7" className="py-10 text-center text-slate-400 text-sm">
+                    <td colSpan="7" className="py-10 text-center text-slate-400 text-xs font-sans">
                       لا يوجد سجل رحلات مسواة حتى الآن.
                     </td>
                   </tr>
                 ) : (
                   settledHistory.map((h) => (
                     <tr key={h.id} className="hover:bg-slate-50">
-                      <td className="py-3 px-4 font-mono font-bold text-slate-500">#{h.id}</td>
-                      <td className="py-3 px-4 font-semibold text-slate-900">🚗 {h.rep_name}</td>
-                      <td className="py-3 px-4 text-slate-500">
-                        {h.end_time ? new Date(h.end_time).toLocaleString('ar-EG') : '-'}
+                      <td className="py-3 px-3.5 font-bold text-slate-500">#{h.id}</td>
+                      <td className="py-3 px-3.5 font-sans font-bold text-slate-900">🚗 {h.rep_name}</td>
+                      <td className="py-3 px-3.5 text-slate-500 text-[11px]">
+                        {h.end_time ? new Date(h.end_time).toLocaleString('ar-EG', { dateStyle: 'short', timeStyle: 'short' }) : '-'}
                       </td>
-                      <td className="py-3 px-4 font-bold text-emerald-600">{h.total_sales_amount} ج.م</td>
-                      <td className="py-3 px-4 font-bold text-slate-800">{h.cash_collected || h.total_sales_amount} ج.م</td>
-                      <td className="py-3 px-4 text-slate-500">{h.notes || '-'}</td>
-                      <td className="py-3 px-4 text-center">
-                        <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-700">
-                          تمت التسوية
+                      <td className="py-3 px-3.5 font-bold text-emerald-600">{h.total_sales_amount} ج.م</td>
+                      <td className="py-3 px-3.5 font-bold text-slate-800">{h.cash_collected || h.total_sales_amount} ج.م</td>
+                      <td className="py-3 px-3.5 text-slate-500 font-sans text-[11px] max-w-[150px] truncate">{h.notes || '-'}</td>
+                      <td className="py-3 px-3.5 text-center font-sans">
+                        <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
+                          تم التقفيل والتسوية
                         </span>
                       </td>
                     </tr>

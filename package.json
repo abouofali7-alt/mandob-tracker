@@ -2,9 +2,9 @@
   "name": "mandob-tracker",
   "version": "1.0.0",
   "description": "نظام متابعة المناديب والعهدة والمخازن",
+  "main": "server/src/server.js",
   "scripts": {
-    "install:all": "cd client && npm install && cd ../server && npm install",
-    "build": "cd client && npm run build",
+    "build": "npm install --prefix server && npm install --prefix client && npm run build --prefix client",
     "start": "node server/src/server.js"
   }
 }

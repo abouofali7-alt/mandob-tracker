@@ -1,4 +1,4 @@
-﻿const express = require('express');
+const express = require('express');
 const router = express.Router();
 const bcrypt = require('bcryptjs');
 const { db } = require('../config/db');
@@ -10,21 +10,71 @@ router.get('/reps', verifyToken, requireAdmin, async (req, res) => {
     const reps = await db.allAsync(`
       SELECT u.id, u.name, u.username, u.phone, u.status, u.is_on_trip, 
              u.current_lat, u.current_lng, u.last_active, u.created_at,
-             t.id as active_trip_id, t.start_time as trip_start_time
+             u.employee_id, emp.name as employee_name, emp.code as employee_code,
+             u.employment_type, u.default_commission_type, u.default_commission_value, u.piece_rate_balance,
+             t.id as active_trip_id, t.start_time as trip_start_time,
+             att.clock_in as today_clock_in,
+             att.clock_out as today_clock_out,
+             att.status as today_attendance_status,
+             CASE WHEN att.clock_out IS NOT NULL THEN 1 ELSE 0 END as is_clocked_out,
+             CASE WHEN el.id IS NOT NULL THEN 1 ELSE 0 END as is_on_leave,
+             el.reason as leave_reason,
+             CASE 
+               WHEN u.employment_type = 'piece_rate' AND (u.is_on_trip = 1 OR t.id IS NOT NULL) THEN 'busy_trip'
+               WHEN u.employment_type = 'piece_rate' AND u.status != 'active' THEN 'inactive'
+               WHEN u.employment_type = 'piece_rate' THEN 'available'
+               WHEN (u.is_on_trip = 1 OR t.id IS NOT NULL) THEN 'busy_trip'
+               WHEN att.clock_out IS NOT NULL THEN 'clocked_out'
+               WHEN el.id IS NOT NULL THEN 'on_leave'
+               WHEN u.status != 'active' THEN 'inactive'
+               ELSE 'available'
+             END as availability_status
       FROM users u
-      LEFT JOIN trips t ON t.rep_id = u.id AND t.status = 'in_progress'
+      LEFT JOIN employees emp ON u.employee_id = emp.id
+      LEFT JOIN trips t ON (t.rep_id = u.id OR EXISTS (SELECT 1 FROM trip_reps tr WHERE tr.trip_id = t.id AND tr.rep_id = u.id))
+                         AND t.status IN ('pending_start', 'in_progress', 'returned', 'prepared')
+      LEFT JOIN (
+        SELECT ea.user_id, ea.employee_id, ea.clock_in, ea.clock_out, ea.status
+        FROM employee_attendance ea
+        JOIN (
+          SELECT MAX(id) as max_id
+          FROM employee_attendance
+          WHERE attendance_date = date('now', 'localtime')
+          GROUP BY COALESCE(user_id, employee_id)
+        ) latest ON ea.id = latest.max_id
+      ) att ON (att.user_id = u.id OR (u.employee_id IS NOT NULL AND att.employee_id = u.employee_id))
+      LEFT JOIN (
+        SELECT el_in.id, el_in.user_id, el_in.employee_id, el_in.reason
+        FROM employee_leaves el_in
+        JOIN (
+          SELECT MAX(id) as max_id
+          FROM employee_leaves
+          WHERE status = 'approved' AND date('now', 'localtime') BETWEEN date(start_date) AND date(end_date)
+          GROUP BY COALESCE(user_id, employee_id)
+        ) latest_el ON el_in.id = latest_el.max_id
+      ) el ON (el.user_id = u.id OR (u.employee_id IS NOT NULL AND el.employee_id = u.employee_id))
       WHERE u.role = 'rep'
       ORDER BY u.name ASC
     `);
     res.json({ success: true, reps });
   } catch (err) {
-    res.status(500).json({ success: false, message: 'خطأ في جلب بيانات المناديب' });
+    console.error('Error in /api/users/reps:', err);
+    res.status(500).json({ success: false, message: 'خطأ في جلب بيانات المناديب: ' + err.message });
   }
 });
 
 // POST /api/users/reps (Admin only)
 router.post('/reps', verifyToken, requireAdmin, async (req, res) => {
-  const { name, username, password, phone } = req.body;
+  const { 
+    name, 
+    username, 
+    password, 
+    phone, 
+    employee_id = null,
+    employment_type = 'salary',
+    default_commission_type = 'fixed',
+    default_commission_value = 0
+  } = req.body;
 
   if (!name || !username || !password) {
     return res.status(400).json({ success: false, message: 'الاسم واسم المستخدم وكلمة المرور مطلوبة' });
@@ -37,14 +87,43 @@ router.post('/reps', verifyToken, requireAdmin, async (req, res) => {
     }
 
     const passwordHash = await bcrypt.hash(password, 10);
+    const resolvedEmpId = employee_id ? Number(employee_id) : null;
+
+    let repFace = null;
+    let repFingerprint = null;
+    if (resolvedEmpId) {
+      const existingBio = await db.getAsync(`
+        SELECT face_photo, fingerprint_credential FROM users 
+        WHERE employee_id = ? AND (face_photo IS NOT NULL OR fingerprint_credential IS NOT NULL)
+        ORDER BY id ASC LIMIT 1
+      `, [resolvedEmpId]);
+      if (existingBio) {
+        repFace = existingBio.face_photo || null;
+        repFingerprint = existingBio.fingerprint_credential || null;
+      }
+    }
+
     const result = await db.runAsync(
-      `INSERT INTO users (name, username, password_hash, role, phone)
-       VALUES (?, ?, ?, 'rep', ?)`,
-      [name.trim(), username.trim(), passwordHash, phone ? phone.trim() : '']
+      `INSERT INTO users (
+        name, username, password_hash, role, phone, employee_id, face_photo, fingerprint_credential,
+        employment_type, default_commission_type, default_commission_value, piece_rate_balance
+      ) VALUES (?, ?, ?, 'rep', ?, ?, ?, ?, ?, ?, ?, 0)`,
+      [
+        name.trim(), 
+        username.trim(), 
+        passwordHash, 
+        phone ? phone.trim() : '', 
+        resolvedEmpId, 
+        repFace, 
+        repFingerprint,
+        employment_type === 'piece_rate' ? 'piece_rate' : 'salary',
+        default_commission_type === 'percent' ? 'percent' : 'fixed',
+        Number(default_commission_value) || 0
+      ]
     );
 
     const newRep = await db.getAsync(
-      'SELECT id, name, username, phone, status, is_on_trip, created_at FROM users WHERE id = ?',
+      'SELECT id, name, username, phone, status, is_on_trip, employee_id, employment_type, default_commission_type, default_commission_value, piece_rate_balance, created_at FROM users WHERE id = ?',
       [result.lastID]
     );
 
@@ -56,24 +135,52 @@ router.post('/reps', verifyToken, requireAdmin, async (req, res) => {
 
 // PUT /api/users/reps/:id (Admin only)
 router.put('/reps/:id', verifyToken, requireAdmin, async (req, res) => {
-  const { name, phone, password, status } = req.body;
+  const { 
+    name, 
+    phone, 
+    password, 
+    status, 
+    employee_id,
+    employment_type,
+    default_commission_type,
+    default_commission_value
+  } = req.body;
   const repId = req.params.id;
 
   try {
+    const existingRep = await db.getAsync('SELECT * FROM users WHERE id = ?', [repId]);
+    if (!existingRep) {
+      return res.status(404).json({ success: false, message: 'المندوب غير موجود' });
+    }
+
+    const finalEmpId = employee_id !== undefined ? (employee_id ? Number(employee_id) : null) : existingRep.employee_id;
+    const finalEmploymentType = employment_type !== undefined ? (employment_type === 'piece_rate' ? 'piece_rate' : 'salary') : (existingRep.employment_type || 'salary');
+    const finalCommType = default_commission_type !== undefined ? (default_commission_type === 'percent' ? 'percent' : 'fixed') : (existingRep.default_commission_type || 'fixed');
+    const finalCommValue = default_commission_value !== undefined ? Number(default_commission_value) : (existingRep.default_commission_value || 0);
+
     if (password && password.trim().length > 0) {
       const passwordHash = await bcrypt.hash(password, 10);
       await db.runAsync(
-        `UPDATE users SET name = ?, phone = ?, password_hash = ?, status = ? WHERE id = ? AND role = 'rep'`,
-        [name.trim(), phone ? phone.trim() : '', passwordHash, status || 'active', repId]
+        `UPDATE users 
+         SET name = ?, phone = ?, password_hash = ?, status = ?, employee_id = ?,
+             employment_type = ?, default_commission_type = ?, default_commission_value = ?
+         WHERE id = ? AND role = 'rep'`,
+        [name.trim(), phone ? phone.trim() : '', passwordHash, status || 'active', finalEmpId, finalEmploymentType, finalCommType, finalCommValue, repId]
       );
     } else {
       await db.runAsync(
-        `UPDATE users SET name = ?, phone = ?, status = ? WHERE id = ? AND role = 'rep'`,
-        [name.trim(), phone ? phone.trim() : '', status || 'active', repId]
+        `UPDATE users 
+         SET name = ?, phone = ?, status = ?, employee_id = ?,
+             employment_type = ?, default_commission_type = ?, default_commission_value = ?
+         WHERE id = ? AND role = 'rep'`,
+        [name.trim(), phone ? phone.trim() : '', status || 'active', finalEmpId, finalEmploymentType, finalCommType, finalCommValue, repId]
       );
     }
 
-    const updated = await db.getAsync('SELECT id, name, username, phone, status FROM users WHERE id = ?', [repId]);
+    const updated = await db.getAsync(
+      'SELECT id, name, username, phone, status, employee_id, employment_type, default_commission_type, default_commission_value, piece_rate_balance FROM users WHERE id = ?',
+      [repId]
+    );
     res.json({ success: true, message: 'تم تحديث بيانات المندوب بنجاح', rep: updated });
   } catch (err) {
     res.status(500).json({ success: false, message: 'خطأ في تحديث حساب المندوب' });
@@ -93,6 +200,286 @@ router.delete('/reps/:id', verifyToken, requireAdmin, async (req, res) => {
     res.json({ success: true, message: 'تم تعطيل حساب المندوب بنجاح' });
   } catch (err) {
     res.status(500).json({ success: false, message: 'خطأ في حذف المندوب' });
+  }
+});
+
+
+// ==========================================
+// COMPREHENSIVE USERS & PERMISSIONS ROUTES
+// ==========================================
+
+// GET /api/users - List all users (Admin or users_manage permission)
+router.get('/', verifyToken, async (req, res) => {
+  if (req.user.role !== 'admin' && !(req.user.permissions && req.user.permissions.includes('users'))) {
+    return res.status(403).json({ success: false, message: 'غير مصرح لك بإدارة الحسابات' });
+  }
+
+  try {
+    const users = await db.allAsync(`
+      SELECT u.id, u.name, u.username, u.role, u.phone, u.job_title, u.permissions, u.status, 
+             u.sales_department, u.is_on_trip, u.current_lat, u.current_lng, u.last_active, u.created_at,
+             u.employee_id, emp.name as employee_name, emp.code as employee_code,
+             u.face_photo, u.fingerprint_credential, u.work_start_time, u.work_end_time
+      FROM users u
+      LEFT JOIN employees emp ON u.employee_id = emp.id
+      ORDER BY u.id ASC
+    `);
+
+    const formatted = users.map(u => {
+      let perms = [];
+      try {
+        perms = u.permissions ? (typeof u.permissions === 'string' ? JSON.parse(u.permissions) : u.permissions) : [];
+      } catch (e) {
+        perms = [];
+      }
+      return { ...u, permissions: perms };
+    });
+
+    res.json({ success: true, users: formatted });
+  } catch (err) {
+    console.error('Error fetching users:', err);
+    res.status(500).json({ success: false, message: 'خطأ في جلب بيانات المستخدمين' });
+  }
+});
+
+// POST /api/users - Create a new user with role & permissions (Admin only)
+router.post('/', verifyToken, requireAdmin, async (req, res) => {
+  const { 
+    name, username, password, phone = '', role = 'custom', 
+    job_title = '', permissions = [], employee_id = null, 
+    sales_department = null,
+    face_photo = null, fingerprint_credential = null,
+    work_start_time = '09:00', work_end_time = '17:00'
+  } = req.body;
+
+  if (!name || !username || !password) {
+    return res.status(400).json({ success: false, message: 'الاسم واسم المستخدم وكلمة المرور مطلوبة' });
+  }
+
+  try {
+    const existing = await db.getAsync('SELECT id FROM users WHERE username = ?', [username.trim()]);
+    if (existing) {
+      return res.status(400).json({ success: false, message: 'اسم المستخدم مسجل مسبقاً، اختر اسماً آخر' });
+    }
+
+    const passwordHash = await bcrypt.hash(password, 10);
+    const permsJson = JSON.stringify(Array.isArray(permissions) ? permissions : []);
+    const resolvedEmpId = employee_id ? Number(employee_id) : null;
+    const resolvedSalesDept = sales_department ? sales_department.trim() : null;
+
+    let finalFace = face_photo || null;
+    let finalFingerprint = fingerprint_credential || null;
+
+    if (resolvedEmpId && (!finalFace || !finalFingerprint)) {
+      const existingBio = await db.getAsync(`
+        SELECT face_photo, fingerprint_credential FROM users 
+        WHERE employee_id = ? AND (face_photo IS NOT NULL OR fingerprint_credential IS NOT NULL)
+        ORDER BY id ASC LIMIT 1
+      `, [resolvedEmpId]);
+      if (existingBio) {
+        if (!finalFace && existingBio.face_photo) finalFace = existingBio.face_photo;
+        if (!finalFingerprint && existingBio.fingerprint_credential) finalFingerprint = existingBio.fingerprint_credential;
+      }
+    }
+
+    const result = await db.runAsync(`
+      INSERT INTO users (
+        name, username, password_hash, role, phone, job_title, permissions, 
+        employee_id, sales_department, face_photo, fingerprint_credential, 
+        work_start_time, work_end_time, status
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')
+    `, [
+      name.trim(),
+      username.trim(),
+      passwordHash,
+      role || 'custom',
+      phone ? phone.trim() : '',
+      job_title ? job_title.trim() : '',
+      permsJson,
+      resolvedEmpId,
+      resolvedSalesDept,
+      finalFace,
+      finalFingerprint,
+      work_start_time || '09:00',
+      work_end_time || '17:00'
+    ]);
+
+    const created = await db.getAsync(
+      'SELECT id, name, username, role, phone, job_title, permissions, sales_department, face_photo, fingerprint_credential, work_start_time, work_end_time, status, created_at FROM users WHERE id = ?',
+      [result.lastID]
+    );
+
+    let perms = [];
+    try {
+      perms = JSON.parse(created.permissions || '[]');
+    } catch (e) {}
+
+    res.status(201).json({
+      success: true,
+      message: 'تم إنشاء الحساب بنجاح مع حفظ البصمة البيومترية ومواعيد العمل',
+      user: { ...created, permissions: perms }
+    });
+  } catch (err) {
+    console.error('Error creating user:', err);
+    res.status(500).json({ success: false, message: 'خطأ في إنشاء الحساب: ' + err.message });
+  }
+});
+
+// PUT /api/users/sidebar-order - Save current user's customized sidebar tab order & baskets
+router.put('/sidebar-order', verifyToken, async (req, res) => {
+  const { sidebar_order, sidebar_baskets } = req.body;
+
+  if (sidebar_order !== undefined && sidebar_order !== null && !Array.isArray(sidebar_order)) {
+    return res.status(400).json({ success: false, message: 'قائمة الترتيب غير صحيحة' });
+  }
+  if (sidebar_baskets !== undefined && sidebar_baskets !== null && !Array.isArray(sidebar_baskets)) {
+    return res.status(400).json({ success: false, message: 'بيانات السلات غير صحيحة' });
+  }
+
+  try {
+    const hasOrder = sidebar_order !== undefined;
+    const hasBaskets = sidebar_baskets !== undefined;
+    const orderVal = Array.isArray(sidebar_order) ? JSON.stringify(sidebar_order) : (sidebar_order === null ? null : undefined);
+    const basketsVal = Array.isArray(sidebar_baskets) ? JSON.stringify(sidebar_baskets) : (sidebar_baskets === null ? null : undefined);
+
+    if (hasOrder && hasBaskets) {
+      await db.runAsync('UPDATE users SET sidebar_order = ?, sidebar_baskets = ? WHERE id = ?', [orderVal, basketsVal, req.user.id]);
+    } else if (hasOrder) {
+      await db.runAsync('UPDATE users SET sidebar_order = ? WHERE id = ?', [orderVal, req.user.id]);
+    } else if (hasBaskets) {
+      await db.runAsync('UPDATE users SET sidebar_baskets = ? WHERE id = ?', [basketsVal, req.user.id]);
+    }
+
+    res.json({
+      success: true,
+      message: 'تم حفظ ترتيب وسلات القائمة الجانبية بنجاح',
+      sidebar_order: Array.isArray(sidebar_order) ? sidebar_order : null,
+      sidebar_baskets: Array.isArray(sidebar_baskets) ? sidebar_baskets : null
+    });
+  } catch (err) {
+    console.error('Error saving sidebar order/baskets:', err);
+    res.status(500).json({ success: false, message: 'خطأ في حفظ ترتيب القائمة: ' + err.message });
+  }
+});
+
+// PUT /api/users/:id - Update user details, role, permissions, status, or reset password (Admin only)
+router.put('/:id', verifyToken, requireAdmin, async (req, res) => {
+  const userId = req.params.id;
+  const { 
+    name, phone, job_title, role, permissions, status, password, 
+    employee_id, sales_department, face_photo, fingerprint_credential,
+    work_start_time, work_end_time
+  } = req.body;
+
+  try {
+    const existing = await db.getAsync('SELECT * FROM users WHERE id = ?', [userId]);
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'المستخدم غير موجود' });
+    }
+
+    const newName = name !== undefined ? name.trim() : existing.name;
+    const newPhone = phone !== undefined ? phone.trim() : existing.phone;
+    const newJob = job_title !== undefined ? job_title.trim() : existing.job_title;
+    const newRole = role !== undefined ? role : existing.role;
+    const newStatus = status !== undefined ? status : existing.status;
+    const newPerms = permissions !== undefined ? JSON.stringify(permissions) : existing.permissions;
+    const finalEmpId = employee_id !== undefined ? (employee_id ? Number(employee_id) : null) : existing.employee_id;
+    const finalSalesDept = sales_department !== undefined ? (sales_department ? sales_department.trim() : null) : existing.sales_department;
+    let finalFacePhoto = face_photo !== undefined ? face_photo : existing.face_photo;
+    let finalFingerprint = fingerprint_credential !== undefined ? fingerprint_credential : existing.fingerprint_credential;
+
+    if (finalEmpId && (!finalFacePhoto || !finalFingerprint)) {
+      const existingBio = await db.getAsync(`
+        SELECT face_photo, fingerprint_credential FROM users 
+        WHERE employee_id = ? AND id != ? AND (face_photo IS NOT NULL OR fingerprint_credential IS NOT NULL)
+        ORDER BY id ASC LIMIT 1
+      `, [finalEmpId, userId]);
+      if (existingBio) {
+        if (!finalFacePhoto && existingBio.face_photo) finalFacePhoto = existingBio.face_photo;
+        if (!finalFingerprint && existingBio.fingerprint_credential) finalFingerprint = existingBio.fingerprint_credential;
+      }
+    }
+
+    const finalStartTime = work_start_time !== undefined ? work_start_time : (existing.work_start_time || '09:00');
+    const finalEndTime = work_end_time !== undefined ? work_end_time : (existing.work_end_time || '17:00');
+
+    if (password && password.trim().length > 0) {
+      const passwordHash = await bcrypt.hash(password.trim(), 10);
+      await db.runAsync(`
+        UPDATE users 
+        SET name = ?, phone = ?, job_title = ?, role = ?, permissions = ?, status = ?, 
+            employee_id = ?, sales_department = ?, face_photo = ?, fingerprint_credential = ?,
+            work_start_time = ?, work_end_time = ?, password_hash = ?
+        WHERE id = ?
+      `, [
+        newName, newPhone, newJob, newRole, newPerms, newStatus, 
+        finalEmpId, finalSalesDept, finalFacePhoto, finalFingerprint,
+        finalStartTime, finalEndTime, passwordHash, userId
+      ]);
+    } else {
+      await db.runAsync(`
+        UPDATE users 
+        SET name = ?, phone = ?, job_title = ?, role = ?, permissions = ?, status = ?, 
+            employee_id = ?, sales_department = ?, face_photo = ?, fingerprint_credential = ?,
+            work_start_time = ?, work_end_time = ?
+        WHERE id = ?
+      `, [
+        newName, newPhone, newJob, newRole, newPerms, newStatus, 
+        finalEmpId, finalSalesDept, finalFacePhoto, finalFingerprint,
+        finalStartTime, finalEndTime, userId
+      ]);
+    }
+
+    const updated = await db.getAsync(
+      'SELECT id, name, username, role, phone, job_title, permissions, sales_department, face_photo, fingerprint_credential, work_start_time, work_end_time, status, created_at FROM users WHERE id = ?',
+      [userId]
+    );
+
+    let perms = [];
+    try {
+      perms = JSON.parse(updated.permissions || '[]');
+    } catch (e) {}
+
+    res.json({
+      success: true,
+      message: 'تم تحديث بيانات الحساب والبصمات ومواعيد العمل بنجاح',
+      user: { ...updated, permissions: perms }
+    });
+  } catch (err) {
+    console.error('Error updating user:', err);
+    res.status(500).json({ success: false, message: 'خطأ في تحديث الحساب: ' + err.message });
+  }
+});
+
+// DELETE /api/users/:id - Deactivate or Delete user (Admin only)
+router.delete('/:id', verifyToken, requireAdmin, async (req, res) => {
+  const userId = req.params.id;
+
+  if (Number(userId) === Number(req.user.id)) {
+    return res.status(400).json({ success: false, message: 'لا يمكن حذف الحساب الحالي المسجل به الدخول' });
+  }
+
+  try {
+    const activeTrip = await db.getAsync("SELECT id FROM trips WHERE rep_id = ? AND status = 'in_progress'", [userId]);
+    if (activeTrip) {
+      return res.status(400).json({ success: false, message: 'لا يمكن حذف الحساب أثناء وجود رحلة أو عهدة جارية' });
+    }
+
+    // Toggle status to inactive or delete if no linked invoices/trips
+    const linkedInvoices = await db.getAsync('SELECT COUNT(*) as count FROM invoices WHERE rep_id = ?', [userId]);
+    const linkedTrips = await db.getAsync('SELECT COUNT(*) as count FROM trips WHERE rep_id = ?', [userId]);
+
+    if ((linkedInvoices?.count || 0) > 0 || (linkedTrips?.count || 0) > 0) {
+      await db.runAsync("UPDATE users SET status = 'inactive' WHERE id = ?", [userId]);
+      return res.json({ success: true, message: 'تم تعطيل الحساب بنجاح نظراً لوجود معاملات سابقة مرتبطة به' });
+    } else {
+      await db.runAsync('DELETE FROM users WHERE id = ?', [userId]);
+      return res.json({ success: true, message: 'تم حذف الحساب نهائياً بنجاح' });
+    }
+  } catch (err) {
+    console.error('Error deleting user:', err);
+    res.status(500).json({ success: false, message: 'خطأ في حذف أو تعطيل الحساب' });
   }
 });
 

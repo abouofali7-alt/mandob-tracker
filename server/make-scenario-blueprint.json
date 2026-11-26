@@ -1,0 +1,68 @@
+{
+  "name": "Smart-Rep-Tracking-Mapbox-Make",
+  "description": "سيناريو Make (Integromat) الاحترافي لاستقبال إحداثيات مناديب التوزيع وتخزينها في Google Sheets وبثها فورياً لخريطة Mapbox",
+  "flow": [
+    {
+      "id": 1,
+      "module": "gateway:CustomWebHook",
+      "version": 1,
+      "parameters": {
+        "hook": null,
+        "maxResults": 1
+      },
+      "metadata": {
+        "designer": { "x": 0, "y": 0 },
+        "restore": {},
+        "parameters": [
+          {
+            "name": "hook",
+            "type": "hook:gateway-webhook",
+            "label": "Webhook",
+            "required": true
+          }
+        ]
+      }
+    },
+    {
+      "id": 2,
+      "module": "google-sheets:addRow",
+      "version": 1,
+      "parameters": {
+        "spreadsheetId": "",
+        "sheet": "Sheet1",
+        "values": [
+          "{{formatDate(now; 'YYYY-MM-DD HH:mm:ss')}}",
+          "{{1.rep_id}}",
+          "{{1.trip_id}}",
+          "{{1.latitude}}",
+          "{{1.longitude}}",
+          "{{1.speed}}",
+          "{{1.battery}}"
+        ]
+      },
+      "metadata": {
+        "designer": { "x": 300, "y": -80 }
+      }
+    },
+    {
+      "id": 3,
+      "module": "http:ActionMakeRequest",
+      "version": 3,
+      "parameters": {
+        "url": "https://photograph-contain-plains-daily.trycloudflare.com/api/tracking/make-webhook",
+        "method": "POST",
+        "headers": [
+          {
+            "name": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "bodyType": "raw",
+        "data": "{\n  \"rep_id\": {{1.rep_id}},\n  \"trip_id\": {{1.trip_id}},\n  \"latitude\": {{1.latitude}},\n  \"longitude\": {{1.longitude}},\n  \"speed\": {{1.speed}},\n  \"heading\": {{1.heading}},\n  \"battery\": {{1.battery}},\n  \"timestamp\": \"{{now}}\"\n}"
+      },
+      "metadata": {
+        "designer": { "x": 300, "y": 80 }
+      }
+    }
+  ]
+}

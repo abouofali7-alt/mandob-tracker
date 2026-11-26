@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { api } from '../../services/api';
+import { api, socket } from '../../services/api';
 import { 
   Truck, Package, Plus, Trash2, CheckCircle2, AlertTriangle, 
   MapPin, Clock, ShieldCheck, ChevronRight, Building2, User, X 
@@ -9,6 +9,7 @@ export default function TripDispatchPage({ setActiveTab }) {
   const [reps, setReps] = useState([]);
   const [products, setProducts] = useState([]);
   const [customers, setCustomers] = useState([]);
+  const [category, setCategory] = useState('maintenance');
   const [selectedRepId, setSelectedRepId] = useState('');
   const [selectedCustomers, setSelectedCustomers] = useState([]);
   const [dispatchItems, setDispatchItems] = useState([]);
@@ -38,6 +39,18 @@ export default function TripDispatchPage({ setActiveTab }) {
 
   useEffect(() => {
     loadData();
+
+    function onAttendanceUpdate() {
+      loadData();
+    }
+
+    socket.on('attendance_updated', onAttendanceUpdate);
+    socket.on('rep_clocked_out', onAttendanceUpdate);
+
+    return () => {
+      socket.off('attendance_updated', onAttendanceUpdate);
+      socket.off('rep_clocked_out', onAttendanceUpdate);
+    };
   }, []);
 
   // Add customer to trip stops
@@ -134,7 +147,13 @@ export default function TripDispatchPage({ setActiveTab }) {
 
       const customerIdsPayload = selectedCustomers.map(c => c.id);
 
-      const res = await api.dispatchTrip(selectedRepId, itemsPayload, customerIdsPayload, notes);
+      const res = await api.dispatchTrip({
+        rep_id: Number(selectedRepId),
+        items: itemsPayload,
+        customer_ids: customerIdsPayload,
+        notes,
+        category
+      });
       if (res.success) {
         setSuccessMsg('✅ تم تسليم العهدة وتثبيت العملاء بنجاح! الرحلة الآن بانتظار خروج المندوب وبدء الرحلة.');
         setDispatchItems([]);
@@ -154,8 +173,9 @@ export default function TripDispatchPage({ setActiveTab }) {
     }
   };
 
-  const availableReps = reps.filter(r => !r.is_on_trip && r.status === 'active');
+  const availableReps = reps.filter(r => !r.is_on_trip && r.status === 'active' && (r.employment_type === 'piece_rate' || (!r.is_clocked_out && !r.is_on_leave)));
   const busyReps = reps.filter(r => r.is_on_trip);
+  const clockedOutReps = reps.filter(r => r.is_clocked_out === 1);
 
   return (
     <div className="space-y-6">
@@ -201,6 +221,36 @@ export default function TripDispatchPage({ setActiveTab }) {
         <div className="lg:col-span-2 bg-white rounded-2xl border border-slate-200/80 p-6 shadow-xs space-y-6">
           <form onSubmit={handleSubmit} className="space-y-6">
             
+            {/* STEP 0: Choose Category */}
+            <div className="bg-slate-50/70 p-4 rounded-2xl border border-slate-200 space-y-2">
+              <label className="block text-xs font-bold text-slate-800 flex items-center gap-2">
+                <span className="w-5 h-5 rounded-full bg-blue-600 text-white flex items-center justify-center text-[11px]">0</span>
+                <span>تصنيف وقسم أمر الشغل / الرحلة *</span>
+              </label>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                {[
+                  { id: 'maintenance', label: 'صيانة', icon: '🔧' },
+                  { id: 'installation', label: 'تركيب', icon: '🛠️' },
+                  { id: 'setup', label: 'تجهيزات', icon: '📦' },
+                  { id: 'inspection', label: 'معاينات', icon: '🔍' }
+                ].map(cat => (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    onClick={() => setCategory(cat.id)}
+                    className={`p-2.5 rounded-xl border text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                      category === cat.id
+                        ? 'bg-blue-600 text-white border-blue-600 shadow-xs ring-2 ring-blue-300'
+                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <span>{cat.icon}</span>
+                    <span>{cat.label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
             {/* STEP 1: Choose Rep */}
             <div className="bg-slate-50/70 p-4 rounded-2xl border border-slate-200">
               <label className="block text-xs font-bold text-slate-800 mb-1.5 flex items-center gap-2">
@@ -209,16 +259,54 @@ export default function TripDispatchPage({ setActiveTab }) {
               </label>
               <select
                 value={selectedRepId}
-                onChange={(e) => setSelectedRepId(e.target.value)}
+                onChange={(e) => {
+                  const selId = e.target.value;
+                  const rObj = reps.find(r => r.id.toString() === selId);
+                  if (rObj && rObj.employment_type !== 'piece_rate') {
+                    if (rObj.is_clocked_out === 1) {
+                      setError(`⚠️ المندوب (${rObj.name}) غير متاح حالياً لأنه سجل انصرافه عن العمل لهذا اليوم!`);
+                    } else if (rObj.is_on_leave === 1) {
+                      setError(`⚠️ المندوب (${rObj.name}) في إجازة رسمية معتمدة اليوم!`);
+                    } else {
+                      setError('');
+                    }
+                  } else {
+                    setError('');
+                  }
+                  setSelectedRepId(selId);
+                }}
                 required
                 className="w-full p-3 bg-white border border-slate-200 rounded-xl text-sm font-semibold text-slate-800 focus:ring-2 focus:ring-blue-500"
               >
                 <option value="">-- اضغط لاختيار المندوب --</option>
-                {availableReps.map((rep) => (
-                  <option key={rep.id} value={rep.id}>
-                    🚗 {rep.name} (@{rep.username}) - {rep.phone || 'بدون هاتف'}
-                  </option>
-                ))}
+                {reps.map((rep) => {
+                  const isBusy = rep.is_on_trip;
+                  const isPiece = rep.employment_type === 'piece_rate';
+                  const isClockedOut = !isPiece && rep.is_clocked_out === 1;
+                  const isOnLeave = !isPiece && rep.is_on_leave === 1;
+                  const isDisabled = isBusy || isClockedOut || isOnLeave;
+
+                  let tag = isPiece ? '⚡ متاح (بالقطعة)' : '✅ متاح للعمل';
+                  if (isClockedOut) {
+                    const outTime = rep.today_clock_out ? (rep.today_clock_out.includes(' ') ? rep.today_clock_out.split(' ')[1] : rep.today_clock_out) : '';
+                    tag = `🚫 غير متاح (تم تسجيل الانصراف ${outTime ? `الساعة ${outTime}` : ''})`;
+                  } else if (isOnLeave) {
+                    tag = '🏖️ غير متاح (إجازة رسمية)';
+                  } else if (isBusy) {
+                    tag = '🚗 مشغول برحلة جارية';
+                  }
+
+                  return (
+                    <option 
+                      key={rep.id} 
+                      value={rep.id} 
+                      disabled={isDisabled}
+                      className={isClockedOut ? 'text-rose-600 font-bold bg-rose-50' : ''}
+                    >
+                      🚗 {rep.name} (@{rep.username}) {isPiece ? '⚡[بالقطعة]' : ''} - [{tag}]
+                    </option>
+                  );
+                })}
               </select>
               {availableReps.length === 0 && (
                 <div className="text-xs text-amber-600 mt-2">

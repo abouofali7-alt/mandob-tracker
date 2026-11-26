@@ -1,25 +1,119 @@
-﻿import React, { useState, useEffect } from 'react';
-import { api } from '../../services/api';
+import QRCode from 'qrcode';
+import { printDeviceSticker } from '../../utils/stickerPrinter';
+import { printInvoiceDocument } from '../../utils/invoicePrinter';
+import React, { useState, useEffect } from 'react';
+import { api, socket } from '../../services/api';
 import { 
   ReceiptText, Users, Plus, Minus, CheckCircle2, AlertCircle, 
-  MapPin, ShoppingCart, DollarSign, ArrowLeft, Building2, Printer, Share2, Send 
+  MapPin, ShoppingCart, DollarSign, ArrowLeft, Building2, Printer, 
+  Share2, Send, Percent, Sparkles, Clock, Check, X, ShieldAlert, Wrench, Edit3,
+  Navigation, ExternalLink
 } from 'lucide-react';
 
 export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
+  const [trip, setTrip] = useState(null);
   const [assignedCustomers, setAssignedCustomers] = useState([]);
   const [custody, setCustody] = useState([]);
   const [selectedCustomerId, setSelectedCustomerId] = useState(preSelectedCustomer?.customer_id || '');
+  const [customerLocations, setCustomerLocations] = useState([]);
+  const [selectedLocationId, setSelectedLocationId] = useState('');
   const [quantities, setQuantities] = useState({});
+  const [selectedSerials, setSelectedSerials] = useState({}); // { [productId]: string[] }
+  const [storeSettings, setStoreSettings] = useState(null);
   const [notes, setNotes] = useState('');
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [completedInvoice, setCompletedInvoice] = useState(null);
+  const [saleType, setSaleType] = useState('retail'); // 'retail' | 'wholesale'
+
+  const getItemEffectivePrice = (item) => {
+    if (!item) return 0;
+    if (saleType === 'wholesale') {
+      const wp = item.wholesale_price !== null && item.wholesale_price !== undefined ? Number(item.wholesale_price) : 0;
+      return wp > 0 ? wp : Number(item.unit_price || 0);
+    }
+    return Number(item.unit_price || 0);
+  };
+
+  // Maintenance & Device Specs for Service Orders
+  const [deviceModel, setDeviceModel] = useState('');
+  const [serialNumber, setSerialNumber] = useState('');
+  const [technicianNotes, setTechnicianNotes] = useState('');
+  const [serviceFee, setServiceFee] = useState(0);
+
+  // Service Fee Change Request States
+  const [feeRequestId, setFeeRequestId] = useState(null);
+  const [feeStatus, setFeeStatus] = useState('none'); // 'none' | 'pending' | 'approved' | 'modified' | 'rejected'
+  const [requestedFeeAmount, setRequestedFeeAmount] = useState('');
+  const [feeReason, setFeeReason] = useState('');
+  const [requestingFee, setRequestingFee] = useState(false);
+  const [isFeeModalOpen, setIsFeeModalOpen] = useState(false);
+  const [adminFeeNotes, setAdminFeeNotes] = useState('');
+
+  // --------------------------------------------------------------------------
+  // Discount Approval States & Real-time Sync
+  // --------------------------------------------------------------------------
+  const [requestedDiscount, setRequestedDiscount] = useState('');
+  const [discountReason, setDiscountReason] = useState('');
+  const [discountRequestId, setDiscountRequestId] = useState(null);
+  const [discountStatus, setDiscountStatus] = useState('none'); // 'none' | 'pending' | 'approved' | 'modified' | 'rejected'
+  const [approvedDiscountAmount, setApprovedDiscountAmount] = useState(0);
+  const [adminDiscountNotes, setAdminDiscountNotes] = useState('');
+  const [requestingDiscount, setRequestingDiscount] = useState(false);
+
+  const [completedQrUrl, setCompletedQrUrl] = useState('');
+
+  // Generate QR code automatically when invoice is completed
+  useEffect(() => {
+    if (completedInvoice) {
+      const serial = completedInvoice.serial_number ? completedInvoice.serial_number.trim() : '';
+      const scanTarget = serial || completedInvoice.invoice_number || ('INV-' + completedInvoice.id);
+      const scanUrl = `${window.location.origin}/?scan=${encodeURIComponent(scanTarget)}`;
+      QRCode.toDataURL(scanUrl, {
+        width: 220,
+        margin: 1,
+        color: { dark: '#0f172a', light: '#ffffff' }
+      })
+        .then(url => setCompletedQrUrl(url))
+        .catch(err => console.error('Error generating completed invoice QR:', err));
+    } else {
+      setCompletedQrUrl('');
+    }
+  }, [completedInvoice]);
+
+  const handlePrintCompletedSticker = () => {
+    if (!completedInvoice) return;
+    printDeviceSticker({
+      serialNumber: completedInvoice.serial_number,
+      deviceModel: completedInvoice.device_model,
+      customerName: completedInvoice.business_name || completedInvoice.customer_name,
+      customerPhone: completedInvoice.customer_phone || activeCustomer?.phone,
+      orderNumber: completedInvoice.trip_id,
+      invoiceNumber: completedInvoice.invoice_number,
+      date: new Date(completedInvoice.created_at || Date.now()).toLocaleDateString('ar-EG'),
+      qrDataUrl: completedQrUrl
+    });
+  };
+
 
   const loadData = async () => {
     try {
-      const tripRes = await api.getMyActiveTrip();
-      if (tripRes.success) {
+      const [tripRes, storeRes] = await Promise.all([
+        api.getMyActiveTrip(),
+        api.getStoreSettings().catch(() => null)
+      ]);
+
+      if (storeRes && storeRes.success) {
+        setStoreSettings(storeRes.store || storeRes.settings);
+      }
+
+      if (tripRes.success && tripRes.trip) {
+        setTrip(tripRes.trip);
+        setServiceFee(Number(tripRes.trip.service_fee || 0));
+        setDeviceModel(tripRes.trip.device_model || '');
+        setSerialNumber(tripRes.trip.serial_number || '');
+        setTechnicianNotes(tripRes.trip.technician_notes || '');
         if (tripRes.custody) setCustody(tripRes.custody);
         if (tripRes.assigned_customers) {
           setAssignedCustomers(tripRes.assigned_customers);
@@ -42,6 +136,87 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
     loadData();
   }, []);
 
+  // Fetch customer locations when selectedCustomerId changes
+  useEffect(() => {
+    if (!selectedCustomerId) {
+      setCustomerLocations([]);
+      setSelectedLocationId('');
+      return;
+    }
+
+    api.getCustomerLocations(selectedCustomerId)
+      .then(res => {
+        if (res.success && Array.isArray(res.locations) && res.locations.length > 0) {
+          setCustomerLocations(res.locations);
+          const def = res.locations.find(l => l.is_default) || res.locations[0];
+          setSelectedLocationId(def && def.id !== null && def.id !== undefined ? String(def.id) : '');
+        } else {
+          setCustomerLocations([]);
+          setSelectedLocationId('');
+        }
+      })
+      .catch(() => {
+        setCustomerLocations([]);
+        setSelectedLocationId('');
+      });
+  }, [selectedCustomerId]);
+
+  // Listen to Admin Discount Decision & Fee Change Decision via WebSocket & Fallback Polling
+  useEffect(() => {
+    function onDiscountResponse(data) {
+      if (discountRequestId && Number(data.id) === Number(discountRequestId)) {
+        setDiscountStatus(data.status);
+        setApprovedDiscountAmount(Number(data.approved_discount) || 0);
+        setAdminDiscountNotes(data.admin_notes || '');
+      }
+    }
+
+    function onFeeResponse(data) {
+      if (feeRequestId && Number(data.id) === Number(feeRequestId)) {
+        setFeeStatus(data.status);
+        if (data.status === 'approved' || data.status === 'modified') {
+          setServiceFee(Number(data.approved_fee) || 0);
+        }
+        setAdminFeeNotes(data.admin_notes || '');
+      }
+    }
+
+    socket.on('discount-response', onDiscountResponse);
+    socket.on('fee-change-response', onFeeResponse);
+
+    let pollInterval = null;
+    if ((discountRequestId && discountStatus === 'pending') || (feeRequestId && feeStatus === 'pending')) {
+      pollInterval = setInterval(async () => {
+        try {
+          if (discountRequestId && discountStatus === 'pending') {
+            const res = await api.getDiscountStatus(discountRequestId);
+            if (res.success && res.request && res.request.status !== 'pending') {
+              setDiscountStatus(res.request.status);
+              setApprovedDiscountAmount(Number(res.request.approved_discount) || 0);
+              setAdminDiscountNotes(res.request.admin_notes || '');
+            }
+          }
+          if (feeRequestId && feeStatus === 'pending') {
+            const res = await api.getDiscountStatus(feeRequestId);
+            if (res.success && res.request && res.request.status !== 'pending') {
+              setFeeStatus(res.request.status);
+              if (res.request.status === 'approved' || res.request.status === 'modified') {
+                setServiceFee(Number(res.request.approved_value) || 0);
+              }
+              setAdminFeeNotes(res.request.admin_notes || '');
+            }
+          }
+        } catch (e) {}
+      }, 3000);
+    }
+
+    return () => {
+      socket.off('discount-response', onDiscountResponse);
+      socket.off('fee-change-response', onFeeResponse);
+      if (pollInterval) clearInterval(pollInterval);
+    };
+  }, [discountRequestId, discountStatus, feeRequestId, feeStatus]);
+
   const handleIncrement = (productId, maxAvailable) => {
     const current = quantities[productId] || 0;
     if (current < maxAvailable) {
@@ -52,19 +227,158 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
   const handleDecrement = (productId) => {
     const current = quantities[productId] || 0;
     if (current > 0) {
-      setQuantities({ ...quantities, [productId]: current - 1 });
+      const nextQty = current - 1;
+      setQuantities({ ...quantities, [productId]: nextQty });
+      setSelectedSerials(prev => {
+        const curList = prev[productId] || [];
+        if (curList.length > nextQty) {
+          return { ...prev, [productId]: curList.slice(0, nextQty) };
+        }
+        return prev;
+      });
     }
   };
 
-  // Calculate total invoice value
-  const totalAmount = custody.reduce((sum, item) => {
+  const handleToggleRepSerial = (productId, sn) => {
+    const requiredQty = quantities[productId] || 0;
+    setSelectedSerials(prev => {
+      const cur = prev[productId] || [];
+      const exists = cur.includes(sn);
+      if (exists) {
+        return { ...prev, [productId]: cur.filter(s => s !== sn) };
+      } else {
+        if (cur.length >= requiredQty) {
+          alert(`تم تحديد الحد الأقصى من السيريالات (${requiredQty}) لهذا الصنف. قم بزيادة الكمية إذا أردت اختيار المزيد.`);
+          return prev;
+        }
+        return { ...prev, [productId]: [...cur, sn] };
+      }
+    });
+  };
+
+  const handleAutoSelectRepSerials = (item) => {
+    const requiredQty = quantities[item.product_id] || 0;
+    const available = item.available_serials || [];
+    const chosen = available.slice(0, requiredQty);
+    setSelectedSerials(prev => ({
+      ...prev,
+      [item.product_id]: chosen
+    }));
+  };
+
+  const handleManualScanRepSerial = (item, inputVal) => {
+    const clean = (inputVal || '').trim();
+    if (!clean) return;
+    const available = item.available_serials || [];
+    if (!available.includes(clean)) {
+      alert(`السيريال (${clean}) غير موجود في عهدتك الحالية لهذا الصنف`);
+      return;
+    }
+    handleToggleRepSerial(item.product_id, clean);
+  };
+
+  const hasService = trip?.order_type === 'service' || trip?.order_type === 'both';
+  const isServiceOnly = trip?.order_type === 'service';
+
+  // Calculate gross total: spare parts items + service fee
+  const itemsSubtotal = custody.reduce((sum, item) => {
     const qty = quantities[item.product_id] || 0;
-    return sum + (qty * item.unit_price);
+    return sum + (qty * getItemEffectivePrice(item));
   }, 0);
+
+  const currentServiceFee = hasService ? Number(serviceFee || 0) : 0;
+  const subtotal = itemsSubtotal + currentServiceFee;
 
   const totalItemsCount = Object.values(quantities).reduce((sum, q) => sum + q, 0);
 
+  // Effective discount based on admin decision
+  const effectiveDiscount = (discountStatus === 'approved' || discountStatus === 'modified') 
+    ? approvedDiscountAmount 
+    : 0;
+
+  const finalTotalAmount = Math.max(0, subtotal - effectiveDiscount);
+
   const activeCustomer = assignedCustomers.find(c => c.customer_id === Number(selectedCustomerId));
+
+  // Request Service Fee change approval from Admin
+  const handleRequestFeeChange = async (e) => {
+    e.preventDefault();
+    const val = Number(requestedFeeAmount);
+    if (isNaN(val) || val < 0) {
+      setError('يرجى إدخال سعر صيانة صالح');
+      return;
+    }
+    if (!trip?.id) return;
+
+    setError('');
+    setRequestingFee(true);
+    try {
+      const res = await api.requestFeeChange(trip.id, {
+        requested_fee: val,
+        reason: feeReason
+      });
+      if (res.success) {
+        setFeeRequestId(res.request_id);
+        setFeeStatus('pending');
+        setIsFeeModalOpen(false);
+      }
+    } catch (err) {
+      setError(err.message || 'فشل في إرسال طلب تعديل سعر الصيانة');
+    } finally {
+      setRequestingFee(false);
+    }
+  };
+
+  // Request discount approval from Admin
+  const handleRequestDiscount = async () => {
+    const discVal = Number(requestedDiscount);
+    if (!discVal || discVal <= 0) {
+      setError('يرجى إدخال قيمة خصم صالحة أكبر من الصفر');
+      return;
+    }
+    if (discVal > subtotal) {
+      setError('لا يمكن أن تتجاوز قيمة الخصم إجمالي الفاتورة');
+      return;
+    }
+    if (!selectedCustomerId) {
+      setError('يرجى اختيار العميل أولاً');
+      return;
+    }
+
+    setError('');
+    setRequestingDiscount(true);
+    try {
+      const res = await api.requestDiscount({
+        customer_id: Number(selectedCustomerId),
+        subtotal,
+        requested_discount: discVal,
+        reason: discountReason
+      });
+      if (res.success) {
+        setDiscountRequestId(res.request_id);
+        setDiscountStatus('pending');
+      }
+    } catch (err) {
+      setError(err.message || 'فشل في إرسال طلب الخصم');
+    } finally {
+      setRequestingDiscount(false);
+    }
+  };
+
+  // Cancel discount request
+  const handleCancelDiscount = async () => {
+    if (discountRequestId && discountStatus === 'pending') {
+      try {
+        await api.cancelDiscountRequest(discountRequestId);
+      } catch (e) {}
+    }
+    setDiscountRequestId(null);
+    setDiscountStatus('none');
+    setRequestedDiscount('');
+    setDiscountReason('');
+    setApprovedDiscountAmount(0);
+    setAdminDiscountNotes('');
+  };
 
   const handleSubmitInvoice = async (e) => {
     e.preventDefault();
@@ -75,13 +389,51 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
 
     const itemsToSubmit = Object.keys(quantities)
       .filter(pId => quantities[pId] > 0)
-      .map(pId => ({
-        product_id: Number(pId),
-        quantity: quantities[pId]
-      }));
+      .map(pId => {
+        const itemInCustody = custody.find(c => c.product_id === Number(pId));
+        const isSerialized = itemInCustody?.has_serial === 1;
+        return {
+          product_id: Number(pId),
+          quantity: quantities[pId],
+          serial_numbers: isSerialized ? (selectedSerials[pId] || []) : null
+        };
+      });
 
-    if (itemsToSubmit.length === 0) {
+    // Check that serialized items have exact number of serials selected
+    for (const it of itemsToSubmit) {
+      const itemInCustody = custody.find(c => c.product_id === it.product_id);
+      if (itemInCustody?.has_serial === 1) {
+        const count = (it.serial_numbers || []).length;
+        if (count !== it.quantity) {
+          setError(`يرجى تحديد كافة السيريالات المطلوبة (${it.quantity}) المسلمة للعميل للصنف (${itemInCustody.product_name}) - تم تحديد ${count} فقط`);
+          return;
+        }
+      }
+    }
+
+    if (!hasService && itemsToSubmit.length === 0) {
       setError('يرجى تحديد كمية لمنتج واحد على الأقل تم تسليمه للعميل');
+      return;
+    }
+
+    if (hasService && itemsToSubmit.length === 0 && currentServiceFee <= 0) {
+      setError('يرجى تحديد قطع غيار مستهلكة أو إثبات مصنعية خدمة الصيانة');
+      return;
+    }
+
+    // Check if rep entered discount but forgot to request approval
+    if (Number(requestedDiscount) > 0 && discountStatus === 'none') {
+      setError('لقد أدخلت قيمة خصم! يجب أولاً النقر على زر (طلب موافقة المدير على الخصم) واعتمادها قبل حفظ الفاتورة.');
+      return;
+    }
+
+    if (discountStatus === 'pending') {
+      setError('طلب الخصم قيد انتظار موافقة المدير حالياً، يرجى الانتظار لحين اتخاذ القرار أو إلغاء الخصم.');
+      return;
+    }
+
+    if (feeStatus === 'pending') {
+      setError('طلب تعديل سعر الصيانة قيد انتظار موافقة المدير حالياً، يرجى الانتظار لحين اتخاذ القرار.');
       return;
     }
 
@@ -102,18 +454,46 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
     }
 
     try {
+      // If service is involved, ensure updated maintenance report and specs are saved
+      if (hasService && trip?.id) {
+        try {
+          await api.updateTripMaintenance(trip.id, {
+            device_model: deviceModel,
+            serial_number: serialNumber,
+            maintenance_status: 'delivered',
+            technician_notes: technicianNotes
+          });
+        } catch (e) {}
+      }
+
+      const chosenLoc = customerLocations.find(l => String(l.id) === String(selectedLocationId));
+
       const res = await api.createInvoice({
         customer_id: Number(selectedCustomerId),
+        sale_type: saleType,
         items: itemsToSubmit,
         notes,
         lat,
-        lng
+        lng,
+        discount_amount: effectiveDiscount,
+        discount_request_id: discountRequestId,
+        customer_location_id: chosenLoc?.id ? Number(chosenLoc.id) : null,
+        customer_location_name: chosenLoc?.name || 'المقر الرئيسي',
+        customer_location_address: chosenLoc?.address || activeCustomer?.address || ''
       });
 
       if (res.success) {
         setCompletedInvoice(res.invoice);
         setQuantities({});
+        setSelectedSerials({});
         setNotes('');
+        setRequestedDiscount('');
+        setDiscountReason('');
+        setDiscountRequestId(null);
+        setDiscountStatus('none');
+        setApprovedDiscountAmount(0);
+        setFeeRequestId(null);
+        setFeeStatus('none');
       }
     } catch (err) {
       setError(err.message || 'حدث خطأ أثناء حفظ الفاتورة');
@@ -124,11 +504,40 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
 
   // Function to print / export invoice as PDF
   const handlePrintPDF = (inv) => {
-    const printWindow = window.open('', '_blank');
-    if (!printWindow) {
-      alert('يرجى السماح بالنوافذ المنبثقة (Popups) لتحميل الفاتورة PDF');
-      return;
-    }
+    if (!inv) return;
+    printInvoiceDocument({
+      invoice: {
+        invoice_number: inv.invoice_number,
+        created_at: inv.created_at,
+        customer_name: inv.business_name || inv.customer_name || 'عميل نقدي',
+        customer_phone: inv.customer_phone || '',
+        rep_name: inv.rep_name,
+        items: inv.items || [],
+        service_fee: Number(inv.service_fee || 0),
+        discount_amount: Number(inv.discount_amount || 0),
+        subtotal: Number(inv.subtotal || inv.total_amount || 0),
+        total_amount: Number(inv.total_amount || 0),
+        paid_amount: Number(inv.paid_amount || inv.total_amount || 0),
+        remaining_amount: Number(inv.remaining_amount || 0),
+        payment_method: inv.payment_status === 'credit' ? 'آجل' : 'نقدي',
+        notes: inv.notes || inv.maintenance_notes
+      }
+    });
+    return;
+
+    const serviceFeeRow = (inv.service_fee > 0) ? `
+      <tr style="background-color: #f8fafc;">
+        <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; text-align: center; font-size: 14px;">⚙️</td>
+        <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold; color: #4338ca;">
+          خدمة ومصنعية صيانة (${inv.device_model || 'جهاز العميل'})
+          ${inv.serial_number ? `<br><small style="color: #64748b; font-family: monospace;">سيريال: ${inv.serial_number}</small>` : ''}
+          ${inv.maintenance_notes ? `<br><small style="color: #475569;">تقرير الفني: ${inv.maintenance_notes}</small>` : ''}
+        </td>
+        <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; text-align: center;">1</td>
+        <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; text-align: center;">${Number(inv.service_fee).toFixed(2)} ج.م</td>
+        <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; text-align: left; font-weight: bold; color: #4338ca;">${Number(inv.service_fee).toFixed(2)} ج.م</td>
+      </tr>
+    ` : '';
 
     const itemsRows = (inv.items || []).map((item, idx) => `
       <tr>
@@ -140,12 +549,26 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
       </tr>
     `).join('');
 
+    const discountRow = (inv.discount_amount > 0) ? `
+      <tr>
+        <td colspan="4" style="padding: 8px; text-align: right; font-weight: bold; color: #dc2626;">خصم معتمد من الإدارة:</td>
+        <td style="padding: 8px; text-align: left; font-weight: bold; color: #dc2626;">- ${Number(inv.discount_amount).toFixed(2)} ج.م</td>
+      </tr>
+    ` : '';
+
+    const subtotalRow = (inv.discount_amount > 0) ? `
+      <tr>
+        <td colspan="4" style="padding: 8px; text-align: right; font-weight: bold; color: #64748b;">الإجمالي قبل الخصم:</td>
+        <td style="padding: 8px; text-align: left; font-weight: bold; color: #64748b;">${Number(inv.subtotal || inv.total_amount + inv.discount_amount).toFixed(2)} ج.م</td>
+      </tr>
+    ` : '';
+
     const html = `
       <!DOCTYPE html>
       <html lang="ar" dir="rtl">
       <head>
         <meta charset="UTF-8">
-        <title>فاتورة بيع - ${inv.invoice_number}</title>
+        <title>فاتورة بيع وصيانة - ${inv.invoice_number}</title>
         <style>
           body {
             font-family: 'Segoe UI', Tahoma, Arial, sans-serif;
@@ -221,8 +644,8 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
         <div class="invoice-box">
           <div class="header">
             <div>
-              <div class="title">فاتورة تسليم واستلام مبيعات</div>
-              <div style="font-size: 12px; color: #64748b; margin-top: 4px;">نظام إدارة وتوزيع المناديب</div>
+              <div class="title">فاتورة تسليم واستلام مبيعات وصيانة</div>
+              <div style="font-size: 12px; color: #64748b; margin-top: 4px;">نظام إدارة وتوزيع المناديب والصيانة</div>
             </div>
             <div style="text-align: left;">
               <div style="font-weight: bold; font-family: monospace; font-size: 14px;">${inv.invoice_number}</div>
@@ -233,35 +656,45 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
           <table class="meta-table">
             <tr>
               <td style="width: 50%;"><b>اسم المحل / العميل:</b> ${inv.business_name || inv.customer_name}</td>
-              <td><b>المندوب المسلم:</b> ${inv.rep_name}</td>
+              <td><b>المندوب / الفني:</b> ${inv.rep_name}</td>
             </tr>
             <tr>
               <td><b>المسؤول:</b> ${inv.customer_name}</td>
-              <td><b>حالة الدفع:</b> مدفوع نقداً بالكامل</td>
+              <td><b>حالة الدفع:</b> ${inv.payment_status === 'credit' ? 'آجل على الحساب' : 'مدفوع نقداً'}</td>
             </tr>
             <tr>
               <td><b>العنوان:</b> ${inv.customer_address || 'مسجل بالخريطة'}</td>
               <td><b>الوقت:</b> ${new Date(inv.created_at || Date.now()).toLocaleTimeString('ar-EG')}</td>
             </tr>
+            ${inv.device_model ? `
+              <tr>
+                <td colspan="2" style="padding-top: 6px; color: #4338ca;">
+                  <b>جهاز الصيانة:</b> ${inv.device_model} ${inv.serial_number ? `(سيريال: ${inv.serial_number})` : ''}
+                </td>
+              </tr>
+            ` : ''}
           </table>
 
           <table class="items-table">
             <thead>
               <tr>
                 <th style="width: 40px; text-align: center;">#</th>
-                <th>الصنف والبيان</th>
+                <th>الصنف والبيان / خدمة الصيانة</th>
                 <th style="text-align: center;">الكمية</th>
                 <th style="text-align: center;">سعر الوحدة</th>
                 <th style="text-align: left;">الإجمالي</th>
               </tr>
             </thead>
             <tbody>
+              ${serviceFeeRow}
               ${itemsRows}
+              ${subtotalRow}
+              ${discountRow}
             </tbody>
           </table>
 
           <div class="total-box">
-            إجمالي الفاتورة الصافي: <span style="color: #15803d; font-size: 20px;">${Number(inv.total_amount).toFixed(2)} ج.م</span>
+            إجمالي الفاتورة الصافي المطلوب: <span style="color: #15803d; font-size: 20px;">${Number(inv.total_amount).toFixed(2)} ج.م</span>
           </div>
 
           <div class="footer">
@@ -282,91 +715,169 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
     printWindow.document.close();
   };
 
-  // Function to send invoice directly to customer via WhatsApp
-  const handleSendWhatsApp = (inv) => {
-    let customerPhone = activeCustomer?.phone || '';
-    // Format Egyptian numbers to international format
-    let cleanPhone = customerPhone.replace(/[^0-9]/g, '');
-    if (cleanPhone.startsWith('01')) {
-      cleanPhone = '2' + cleanPhone;
-    }
-
-    const itemsSummary = (inv.items || [])
-      .map(item => `• ${item.product_name} × ${item.quantity} = ${Number(item.total_price).toFixed(2)} ج.م`)
-      .join('\n');
-
-    const msg = `مرحباً بك عميلنا العزيز (${inv.business_name || inv.customer_name}) 🌸\n` +
-      `فاتورة مبيعات جديدة رقم: *${inv.invoice_number}*\n` +
-      `تاريخ: ${new Date(inv.created_at || Date.now()).toLocaleDateString('ar-EG')}\n` +
-      `المندوب: ${inv.rep_name}\n\n` +
-      `*تفاصيل الأصناف المستلمة:*\n${itemsSummary}\n\n` +
-      `💰 *إجمالي الفاتورة:* *${Number(inv.total_amount).toFixed(2)} ج.م*\n` +
-      `تم الدفع والاستلام بنجاح. شكراً لتعاملكم معنا!`;
-
-    const waUrl = cleanPhone 
-      ? `https://wa.me/${cleanPhone}?text=${encodeURIComponent(msg)}`
-      : `https://wa.me/?text=${encodeURIComponent(msg)}`;
-
-    window.open(waUrl, '_blank');
-  };
-
   if (loading) {
     return (
-      <div className="py-20 text-center text-slate-400">
-        <div className="animate-spin w-8 h-8 border-4 border-blue-600 border-t-transparent rounded-full mx-auto mb-3"></div>
-        <span>جاري تحميل بيانات الفاتورة...</span>
+      <div className="flex flex-col items-center justify-center p-12 text-slate-400">
+        <div className="animate-spin w-8 h-8 border-4 border-blue-600 border-t-transparent rounded-full mb-3"></div>
+        <div className="text-xs">جاري تحميل بيانات الفاتورة والعملاء المسندين...</div>
       </div>
     );
   }
 
-  // Invoice Success Screen with PDF and WhatsApp buttons
+  // View Invoice Receipt after creation
   if (completedInvoice) {
     return (
-      <div className="max-w-md mx-auto bg-white rounded-3xl border border-slate-200 p-6 shadow-xl space-y-5 text-center">
-        <div className="w-16 h-16 bg-emerald-100 text-emerald-600 rounded-full flex items-center justify-center mx-auto shadow-inner">
-          <CheckCircle2 className="w-9 h-9" />
-        </div>
-        <div>
-          <h2 className="text-xl font-bold text-slate-900">تم تسجيل العملية وإرسالها للإدارة!</h2>
-          <p className="text-xs text-slate-500 mt-1">
-            تم إشعار الآدمن فوراً وخصم الكميات من عهدتك وتحديث حالة الأوردر
-          </p>
-        </div>
+      <div className="max-w-md mx-auto space-y-4 pb-20 animate-fade-in">
+        <div className="bg-white p-6 rounded-3xl border border-slate-200 shadow-xl text-center space-y-4">
+          <div className="w-16 h-16 bg-emerald-100 text-emerald-600 rounded-full flex items-center justify-center mx-auto shadow-inner">
+            <CheckCircle2 className="w-10 h-10" />
+          </div>
 
-        {/* Invoice Summary Box */}
-        <div className="bg-slate-50 p-4 rounded-2xl text-right text-xs space-y-2 border border-slate-100 font-mono">
-          <div className="flex justify-between">
-            <span className="text-slate-400">رقم الفاتورة:</span>
-            <b className="text-slate-900">{completedInvoice.invoice_number}</b>
+          <div>
+            <h2 className="text-lg font-black text-slate-900">تم تسجيل الفاتورة بنجاح!</h2>
+            <p className="text-xs text-slate-500 mt-1">
+              تم تحديث عهدة المندوب وإشعار إدارة النظام لحظياً
+            </p>
           </div>
-          <div className="flex justify-between">
-            <span className="text-slate-400">العميل:</span>
-            <b className="text-slate-900">{completedInvoice.business_name || completedInvoice.customer_name}</b>
-          </div>
-          <div className="flex justify-between pt-2 border-t border-slate-200 text-sm">
-            <span className="text-slate-700 font-bold">إجمالي المبلغ:</span>
-            <b className="text-emerald-600 text-base">{completedInvoice.total_amount.toFixed(2)} ج.م</b>
-          </div>
-        </div>
 
-        {/* PDF & WhatsApp Action Buttons */}
-        <div className="space-y-2.5 pt-2">
+          <div className="bg-slate-50 p-4 rounded-2xl border border-slate-100 space-y-2 text-xs text-right">
+            <div className="flex justify-between text-slate-500">
+              <span>رقم الفاتورة:</span>
+              <span className="font-mono font-bold text-slate-800">{completedInvoice.invoice_number}</span>
+            </div>
+            <div className="flex justify-between text-slate-500">
+              <span>العميل:</span>
+              <span className="font-bold text-slate-800">{completedInvoice.business_name} ({completedInvoice.customer_name})</span>
+            </div>
+
+            {completedInvoice.device_model && (
+              <div className="flex justify-between text-indigo-900 bg-indigo-50/70 p-2 rounded-xl">
+                <span>جهاز الصيانة:</span>
+                <span className="font-bold">{completedInvoice.device_model} {completedInvoice.serial_number ? `(${completedInvoice.serial_number})` : ''}</span>
+              </div>
+            )}
+
+            {completedInvoice.service_fee > 0 && (
+              <div className="flex justify-between text-indigo-700 bg-indigo-50/70 p-2 rounded-xl">
+                <span>مصنعية وخدمة الصيانة:</span>
+                <span className="font-bold font-mono">{Number(completedInvoice.service_fee).toFixed(2)} ج.م</span>
+              </div>
+            )}
+
+            {completedInvoice.discount_amount > 0 && (
+              <>
+                <div className="flex justify-between text-slate-500">
+                  <span>الإجمالي قبل الخصم:</span>
+                  <span className="font-bold font-mono text-slate-700">{Number(completedInvoice.subtotal).toFixed(2)} ج.م</span>
+                </div>
+                <div className="flex justify-between text-rose-600">
+                  <span>الخصم المعتمد من الإدارة:</span>
+                  <span className="font-bold font-mono">- {Number(completedInvoice.discount_amount).toFixed(2)} ج.م</span>
+                </div>
+              </>
+            )}
+            <div className="flex justify-between text-slate-900 font-bold pt-2 border-t border-slate-200 text-sm">
+              <span>المبلغ المطلوب تحصيله:</span>
+              <span className="text-emerald-600 font-black font-mono">{Number(completedInvoice.total_amount).toFixed(2)} ج.م</span>
+            </div>
+          </div>
+
+          
+          {/* QR Code & Device Tracking Sticker Card */}
+          <div className="bg-gradient-to-br from-emerald-50 via-teal-50 to-blue-50 border-2 border-dashed border-emerald-300 rounded-2xl p-4 text-center space-y-3">
+            <div className="flex items-center justify-center gap-1.5 text-xs font-bold text-emerald-950">
+              <QrCode className="w-4 h-4 text-emerald-600" />
+              <span>ملصق استيكر الباركود والـ QR للجهاز المصين</span>
+            </div>
+
+            <div className="bg-white border-2 border-slate-800 rounded-xl p-3 shadow-md max-w-xs mx-auto text-right text-xs space-y-2">
+              <div className="flex justify-between items-center border-b pb-1 text-[11px] font-bold">
+                <span className="text-slate-800 font-black">مركز الصيانة والدعم الفني</span>
+                <span className="font-mono text-blue-700">{completedInvoice.invoice_number}</span>
+              </div>
+
+              <div className="flex items-center justify-between gap-2">
+                <div className="space-y-0.5 text-xs flex-1">
+                  <div className="font-bold text-slate-900 truncate">
+                    {completedInvoice.device_model || 'جهاز صيانة'}
+                  </div>
+                  <div className="font-mono font-bold text-blue-700 text-[11px]">
+                    S/N: {completedInvoice.serial_number || 'بدون سيريال'}
+                  </div>
+                  <div className="text-slate-600 text-[10px] truncate">
+                    العميل: {completedInvoice.business_name || completedInvoice.customer_name}
+                  </div>
+                </div>
+
+                <div className="shrink-0 flex flex-col items-center">
+                  {completedQrUrl ? (
+                    <img src={completedQrUrl} alt="QR Code" className="w-16 h-16 object-contain" />
+                  ) : (
+                    <div className="w-16 h-16 bg-slate-100 flex items-center justify-center text-[10px]">QR</div>
+                  )}
+                  <span className="text-[8px] text-emerald-700 font-bold mt-0.5">امسح للفتح 📱</span>
+                </div>
+              </div>
+
+              <div className="text-[8.5px] text-center text-slate-500 pt-1 border-t">
+                امسح الـ QR بكاميرا الهاتف لعرض سجل صيانة وقطع غيار الجهاز
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={handlePrintCompletedSticker}
+              className="w-full py-2.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 active:scale-95 text-white font-bold rounded-xl text-xs shadow-md shadow-emerald-500/20 flex items-center justify-center gap-2 transition-all cursor-pointer"
+            >
+              <Printer className="w-4 h-4" />
+              <span>طباعة استيكر الباركود للجهاز 🏷️</span>
+            </button>
+          </div>
+
+
+          {/* Action Buttons */}
+          {/* 🚗 زر مسار العودة للمقر الرئيسي */}
+          {storeSettings?.lat && storeSettings?.lng ? (
+            <a
+              href={`https://www.google.com/maps/dir/?api=1&destination=${storeSettings.lat},${storeSettings.lng}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="w-full py-3.5 bg-gradient-to-r from-blue-700 via-indigo-700 to-indigo-800 hover:from-blue-800 hover:to-indigo-900 active:scale-95 text-white font-black rounded-2xl text-xs shadow-lg shadow-indigo-600/30 flex items-center justify-center gap-2 transition-all cursor-pointer border border-blue-400/30"
+            >
+              <Navigation className="w-4 h-4 text-sky-300 animate-pulse" />
+              <span>🚗 بدء مسار العودة للمقر الرئيسي (Google Maps)</span>
+              <ExternalLink className="w-3.5 h-3.5 text-sky-200" />
+            </a>
+          ) : (
+            <button
+              type="button"
+              onClick={() => alert('إحداثيات المقر الرئيسي غير محددة بعد في إعدادات النظام')}
+              className="w-full py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-2xl text-xs flex items-center justify-center gap-2 transition-all cursor-pointer"
+            >
+              <Navigation className="w-4 h-4 text-slate-400" />
+              <span>🚗 مسار العودة للمقر (يرجى تحديد موقع الشركة من الإدارة)</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => handlePrintPDF(completedInvoice)}
-            className="w-full py-3.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-2xl text-xs shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer"
+            className="w-full py-3 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-2xl text-xs shadow-md shadow-blue-500/20 flex items-center justify-center gap-2 transition-all cursor-pointer"
           >
             <Printer className="w-4 h-4" />
-            <span>طباعة / حفظ الفاتورة PDF للعميل</span>
+            <span>طباعة أو تحميل الفاتورة (PDF)</span>
           </button>
 
           <button
             type="button"
-            onClick={() => handleSendWhatsApp(completedInvoice)}
-            className="w-full py-3.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-2xl text-xs shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer"
+            onClick={() => {
+              setCompletedInvoice(null);
+              loadData();
+            }}
+            className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-2xl text-xs shadow-md shadow-emerald-500/20 flex items-center justify-center gap-2 transition-all cursor-pointer"
           >
-            <Send className="w-4 h-4" />
-            <span>إرسال الفاتورة عبر واتساب للعميل</span>
+            <Plus className="w-4 h-4" />
+            <span>إصدار فاتورة جديدة لعميل آخر</span>
           </button>
 
           <button
@@ -390,8 +901,8 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
             <ReceiptText className="w-5 h-5" />
           </div>
           <div>
-            <h2 className="text-base font-bold text-slate-800">تسليم أوردر وفاتورة بيع</h2>
-            <div className="text-[11px] text-slate-400">البيانات والأسعار مقفلة ومحددة من الإدارة</div>
+            <h2 className="text-base font-bold text-slate-800">تسليم أوردر وإصدار فاتورة بيع</h2>
+            <div className="text-[11px] text-slate-400">الأسعار مقفلة والخصومات تتطلب موافقة الإدارة</div>
           </div>
         </div>
 
@@ -405,29 +916,103 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
 
       {error && (
         <div className="p-3.5 bg-rose-50 border border-rose-200 text-rose-800 rounded-2xl text-xs font-semibold flex items-center gap-2">
-          <AlertCircle className="w-4 h-4" />
+          <AlertCircle className="w-4 h-4 shrink-0" />
           <span>{error}</span>
         </div>
       )}
 
       <form onSubmit={handleSubmitInvoice} className="space-y-4">
+        {/* Sale Type Selector: Retail vs Wholesale */}
+        <div className="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-xs space-y-1.5">
+          <div className="flex items-center justify-between text-xs font-bold text-slate-700">
+            <span>نوع الفاتورة ونظام التسعير:</span>
+            <span className={`text-[10px] font-black px-2 py-0.5 rounded-full ${
+              saleType === 'wholesale' ? 'bg-blue-100 text-blue-800' : 'bg-emerald-100 text-emerald-800'
+            }`}>
+              {saleType === 'wholesale' ? 'أسعار الجملة 🏢' : 'أسعار القطاعي 🛒'}
+            </span>
+          </div>
+          <div className="grid grid-cols-2 gap-2 text-xs">
+            <button
+              type="button"
+              onClick={() => setSaleType('retail')}
+              className={`py-2 px-3 rounded-xl font-bold border transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                saleType === 'retail'
+                  ? 'bg-emerald-600 border-emerald-600 text-white shadow-xs'
+                  : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              <span>🛒 بيع قطاعي</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSaleType('wholesale')}
+              className={`py-2 px-3 rounded-xl font-bold border transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                saleType === 'wholesale'
+                  ? 'bg-blue-600 border-blue-600 text-white shadow-xs'
+                  : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              <span>🏢 بيع جملة</span>
+            </button>
+          </div>
+        </div>
+
         {/* Step 1: Assigned Customer Info (READ ONLY) */}
         <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs space-y-2">
           <label className="block text-xs font-bold text-slate-700">1. العميل المسند إليك لهذه الرحلة</label>
           
           {assignedCustomers.length > 1 ? (
-            <select
+            <SearchableSelect
+              options={assignedCustomers.map(c => ({
+                value: c.customer_id,
+                label: `${c.business_name} (${c.customer_name})`,
+                sublabel: c.address || '',
+                badge: c.delivery_status === 'delivered' ? '✓ تم تسليمه' : null,
+                disabled: c.delivery_status === 'delivered'
+              }))}
               value={selectedCustomerId}
-              onChange={(e) => setSelectedCustomerId(e.target.value)}
-              className="w-full p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800 focus:ring-2 focus:ring-blue-500"
-            >
-              {assignedCustomers.map(c => (
-                <option key={c.customer_id} value={c.customer_id} disabled={c.delivery_status === 'delivered'}>
-                  {c.business_name} ({c.customer_name}) {c.delivery_status === 'delivered' ? '✓ تم تسليمه' : ''}
-                </option>
-              ))}
-            </select>
+              onChange={(val) => {
+                setSelectedCustomerId(val ? String(val) : '');
+                handleCancelDiscount();
+              }}
+              placeholder="-- اختر العميل من القائمة --"
+              searchPlaceholder="ابحث في العملاء المسندين..."
+              clearable={false}
+            />
           ) : null}
+
+          {/* Customer Branch / Location Selector */}
+          {customerLocations.length > 0 && (
+            <div className="pt-2 border-t border-slate-100 space-y-1">
+              <div className="flex items-center justify-between text-xs font-bold text-slate-700">
+                <span className="flex items-center gap-1 text-slate-600">
+                  <MapPin className="w-3.5 h-3.5 text-blue-600" />
+                  <span>تحديد موقع / فرع العميل المسلم له:</span>
+                </span>
+                {customerLocations.length > 1 && (
+                  <span className="text-[10px] text-blue-600 bg-blue-50 px-2 py-0.5 rounded-full font-bold">
+                    {customerLocations.length} فروع
+                  </span>
+                )}
+              </div>
+              <SearchableSelect
+                options={customerLocations.map(l => ({
+                  value: l.id !== undefined && l.id !== null ? String(l.id) : '',
+                  label: l.name || 'المقر الرئيسي',
+                  sublabel: l.address || '',
+                  badge: l.is_default ? 'الموقع الافتراضي' : null,
+                  icon: <MapPin className="w-3.5 h-3.5 text-blue-500" />
+                }))}
+                value={selectedLocationId}
+                onChange={(val) => setSelectedLocationId(val ? String(val) : '')}
+                placeholder="-- اختر فرع أو موقع العميل --"
+                searchPlaceholder="ابحث في فروع العميل..."
+                clearable={false}
+              />
+            </div>
+          )}
 
           {activeCustomer ? (
             <div className="bg-slate-50 p-3 rounded-xl border border-slate-100 text-xs space-y-1">
@@ -445,65 +1030,272 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
           )}
         </div>
 
+        {/* Step 1.5: Maintenance Device Specs & Tech Report (Shown ONLY if order_type === 'service' or 'both') */}
+        {hasService && (
+          <div className="bg-gradient-to-br from-indigo-950 via-slate-900 to-indigo-900 text-white p-4 sm:p-5 rounded-3xl border border-indigo-500/30 shadow-xl space-y-3.5 animate-fade-in">
+            <div className="flex items-center justify-between border-b border-indigo-800/80 pb-3">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-xl bg-indigo-500/30 text-indigo-300 flex items-center justify-center border border-indigo-400/30">
+                  <Wrench className="w-4 h-4 text-indigo-200" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-xs sm:text-sm">بيانات جهاز الصيانة وأمر الشغل</h3>
+                  <div className="text-[10px] text-indigo-200">يمكنك مراجعة وتعديل بيانات الجهاز والملاحظات الفنية</div>
+                </div>
+              </div>
+              <span className="text-[10px] bg-indigo-400/20 text-indigo-200 border border-indigo-400/30 px-2 py-0.5 rounded-full font-bold">
+                {trip?.order_type === 'both' ? 'بضاعة وصيانة' : 'صيانة فقط'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div>
+                <label className="text-[10px] font-bold text-indigo-200 block mb-1">موديل ونوع الجهاز *</label>
+                <input
+                  type="text"
+                  value={deviceModel}
+                  onChange={(e) => setDeviceModel(e.target.value)}
+                  placeholder="مثال: شاشة سامسونج 55 / ثلاجة إل جي..."
+                  className="w-full px-3 py-2 bg-white/10 border border-white/20 rounded-xl text-xs font-bold text-white placeholder:text-white/40 focus:bg-white/15"
+                />
+              </div>
+
+              <div>
+                <label className="text-[10px] font-bold text-indigo-200 block mb-1">الرقم التسلسلي (السيريال نامبر S/N)</label>
+                <input
+                  type="text"
+                  value={serialNumber}
+                  onChange={(e) => setSerialNumber(e.target.value)}
+                  placeholder="مثال: SN-12345678"
+                  className="w-full px-3 py-2 bg-white/10 border border-white/20 rounded-xl text-xs font-mono font-bold text-amber-300 placeholder:text-white/40 focus:bg-white/15"
+                />
+              </div>
+            </div>
+
+            {trip?.maintenance_notes && (
+              <div className="bg-white/5 p-2.5 rounded-xl border border-white/10 text-xs">
+                <span className="font-bold text-amber-300 text-[11px] block">شكوى / عطل العميل:</span>
+                <span className="text-slate-200 text-xs mt-0.5 block">{trip.maintenance_notes}</span>
+              </div>
+            )}
+
+            <div>
+              <label className="text-[10px] font-bold text-indigo-200 block mb-1">تقرير الفني وملاحظات الإصلاح (ستظهر بالفاتورة)</label>
+              <textarea
+                rows="2"
+                value={technicianNotes}
+                onChange={(e) => setTechnicianNotes(e.target.value)}
+                placeholder="اكتب تقرير الصيانة، الأعطال التي تم إصلاحها، والقطع المستبدلة..."
+                className="w-full px-3 py-2 bg-white/10 border border-white/20 rounded-xl text-xs text-white placeholder:text-white/40 focus:bg-white/15"
+              ></textarea>
+            </div>
+
+            {/* Service Fee Box inside Maintenance Card */}
+            <div className="bg-black/35 rounded-2xl p-3.5 border border-white/10 space-y-2">
+              <div className="flex items-center justify-between">
+                <div>
+                  <div className="text-[11px] text-slate-300">سعر ومصنعية خدمة الصيانة:</div>
+                  <div className="text-xl font-black font-mono text-emerald-400 mt-0.5">
+                    {currentServiceFee.toFixed(2)} ج.م
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRequestedFeeAmount(String(currentServiceFee));
+                    setFeeReason('');
+                    setIsFeeModalOpen(true);
+                  }}
+                  disabled={feeStatus === 'pending'}
+                  className="px-3.5 py-2 bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-600 hover:to-orange-600 text-white rounded-xl text-xs font-bold shadow-md transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>طلب تعديل سعر الصيانة ⚡</span>
+                </button>
+              </div>
+
+              {/* Fee Change Status Badges */}
+              {feeStatus === 'pending' && (
+                <div className="bg-amber-500/20 border border-amber-400/30 p-2 rounded-xl text-amber-200 text-[11px] flex items-center justify-between animate-pulse">
+                  <div className="flex items-center gap-1.5">
+                    <Clock className="w-3.5 h-3.5 animate-spin" />
+                    <span>طلب تعديل السعر إلى ({requestedFeeAmount} ج.م) قيد انتظار موافقة المدير...</span>
+                  </div>
+                </div>
+              )}
+
+              {feeStatus === 'approved' && (
+                <div className="bg-emerald-500/20 border border-emerald-400/30 p-2 rounded-xl text-emerald-200 text-[11px] flex items-center gap-1.5">
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>تمت موافقة المدير على السعر الجديد ({serviceFee} ج.م) وتم تحديث الفاتورة ✓</span>
+                </div>
+              )}
+
+              {feeStatus === 'modified' && (
+                <div className="bg-blue-500/20 border border-blue-400/30 p-2 rounded-xl text-blue-200 text-[11px] space-y-0.5">
+                  <div className="flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 text-blue-400" />
+                    <span>اعتمد المدير سعراً معدلاً ({serviceFee} ج.م)</span>
+                  </div>
+                  {adminFeeNotes && (
+                    <div className="text-[10px] text-blue-300">ملاحظة المدير: {adminFeeNotes}</div>
+                  )}
+                </div>
+              )}
+
+              {feeStatus === 'rejected' && (
+                <div className="bg-rose-500/20 border border-rose-400/30 p-2 rounded-xl text-rose-200 text-[11px] flex items-center gap-1.5">
+                  <AlertCircle className="w-3.5 h-3.5 text-rose-400" />
+                  <span>رفض المدير تعديل السعر: {adminFeeNotes || 'تم الإبقاء على السعر المسجل مسبقاً'}</span>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* Step 2: Select Items from Custody */}
         <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs space-y-3">
           <div className="flex items-center justify-between">
-            <label className="text-xs font-bold text-slate-700">2. حدد الكميات المباعة (من عهدتك المسلمة)</label>
+            <label className="text-xs font-bold text-slate-700">
+              {trip?.order_type === 'both' 
+                ? '2. حدد قطع الغيار والأصناف المسلمة (من عهدتك)' 
+                : (trip?.order_type === 'service' 
+                    ? '2. قطع الغيار المستهلكة في الصيانة (اختياري إذا تم استخدام قطع)' 
+                    : '2. حدد الكميات المباعة (من عهدتك المسلمة)')}
+            </label>
             <span className="text-[11px] text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded font-bold">الأسعار مقفلة</span>
           </div>
 
           {custody.length === 0 ? (
             <div className="text-center py-6 text-slate-400 text-xs">
-              ⚠️ لا توجد عهدة مسجلة لك حالياً.
+              {trip?.order_type === 'service' 
+                ? 'أمر شغل صيانة فقط - لا توجد قطع غيار مسجلة مسبقاً.' 
+                : '⚠️ لا توجد عهدة مسجلة لك حالياً.'}
             </div>
           ) : (
             <div className="space-y-2.5">
-              {custody.map((item) => {
+              {custody.map(item => {
                 const qty = quantities[item.product_id] || 0;
                 const canAdd = qty < item.quantity_remaining;
+                const isSerialized = item.has_serial === 1;
+                const itemSelectedSerials = selectedSerials[item.product_id] || [];
+                const serialsComplete = itemSelectedSerials.length === qty;
 
                 return (
-                  <div
+                  <div 
                     key={item.product_id}
-                    className={`p-3.5 rounded-2xl border transition-all flex items-center justify-between ${
-                      qty > 0 ? 'border-blue-500 bg-blue-50/40' : 'border-slate-100 bg-slate-50/50'
-                    }`}
+                    className="p-3 bg-slate-50 border border-slate-200/80 rounded-2xl space-y-2.5"
                   >
-                    <div>
-                      <div className="font-bold text-sm text-slate-900">{item.product_name}</div>
-                      <div className="text-xs text-slate-500 mt-0.5 flex items-center gap-2">
-                        <span className="font-bold text-emerald-600">{item.unit_price} ج.م</span>
-                        <span>•</span>
-                        <span className="text-[11px] text-slate-400">
-                          المتاح معك: <b>{item.quantity_remaining} {item.unit}</b>
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <div className="font-bold text-xs text-slate-900 flex items-center gap-1.5">
+                          <span>{item.product_name}</span>
+                          {isSerialized && (
+                            <span className="text-[10px] bg-amber-50 text-amber-700 px-1.5 py-0.5 rounded-md font-mono border border-amber-200 font-bold">
+                              🔢 مسلسل
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-slate-500">
+                          السعر: <b>{getItemEffectivePrice(item).toFixed(2)} ج.م</b>
+                          {saleType === 'wholesale' && <span className="text-[10px] text-blue-600 font-bold mr-1">(جملة)</span>}
+                          • المتبقي بالعهدة: <b>{item.quantity_remaining}</b>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 bg-white px-2 py-1 rounded-xl border border-slate-200">
+                        <button
+                          type="button"
+                          onClick={() => handleDecrement(item.product_id)}
+                          disabled={qty <= 0}
+                          className="w-8 h-8 rounded-xl bg-slate-100 hover:bg-slate-200 disabled:opacity-40 flex items-center justify-center font-bold text-slate-700 transition-colors cursor-pointer"
+                        >
+                          <Minus className="w-4 h-4" />
+                        </button>
+
+                        <span className="w-8 text-center font-bold text-sm text-slate-900">
+                          {qty}
                         </span>
+
+                        <button
+                          type="button"
+                          onClick={() => handleIncrement(item.product_id, item.quantity_remaining)}
+                          disabled={!canAdd}
+                          className="w-8 h-8 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-40 flex items-center justify-center font-bold text-white transition-colors cursor-pointer"
+                        >
+                          <Plus className="w-4 h-4" />
+                        </button>
                       </div>
                     </div>
 
-                    {/* Plus / Minus Counter */}
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => handleDecrement(item.product_id)}
-                        disabled={qty === 0}
-                        className="w-8 h-8 rounded-xl bg-slate-200 hover:bg-slate-300 disabled:opacity-40 flex items-center justify-center font-bold text-slate-700 transition-colors cursor-pointer"
-                      >
-                        <Minus className="w-4 h-4" />
-                      </button>
+                    {/* Serial Numbers Selection when qty > 0 */}
+                    {isSerialized && qty > 0 && (
+                      <div className="pt-2 border-t border-slate-200 bg-amber-50/50 rounded-xl p-2.5 space-y-2">
+                        <div className="flex items-center justify-between text-xs">
+                          <div className="flex items-center gap-1.5 font-bold text-slate-700">
+                            <span>السيريالات المسلمة للعميل:</span>
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold ${
+                              serialsComplete
+                                ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                                : 'bg-amber-100 text-amber-800 border border-amber-300'
+                            }`}>
+                              محدد {itemSelectedSerials.length} من {qty}
+                            </span>
+                          </div>
 
-                      <span className="w-8 text-center font-bold text-sm text-slate-900">
-                        {qty}
-                      </span>
+                          <button
+                            type="button"
+                            onClick={() => handleAutoSelectRepSerials(item)}
+                            className="px-2 py-0.5 bg-blue-600 hover:bg-blue-700 text-white rounded-md font-semibold text-[10px] cursor-pointer"
+                          >
+                            تحديد أول {qty} تلقائياً
+                          </button>
+                        </div>
 
-                      <button
-                        type="button"
-                        onClick={() => handleIncrement(item.product_id, item.quantity_remaining)}
-                        disabled={!canAdd}
-                        className="w-8 h-8 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-40 flex items-center justify-center font-bold text-white transition-colors cursor-pointer"
-                      >
-                        <Plus className="w-4 h-4" />
-                      </button>
-                    </div>
+                        {/* Barcode input for scanning device serial */}
+                        <input
+                          type="text"
+                          placeholder="امسح الباركود أو اكتب السيريال ثم اضغط Enter..."
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              handleManualScanRepSerial(item, e.target.value);
+                              e.target.value = '';
+                            }
+                          }}
+                          className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-mono focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
+                        />
+
+                        {/* Available serials in rep custody */}
+                        {(!item.available_serials || item.available_serials.length === 0) ? (
+                          <div className="text-[11px] text-rose-600 font-semibold py-1">
+                            ⚠️ لا توجد سيريالات متاحة في عهدتك لهذا الصنف!
+                          </div>
+                        ) : (
+                          <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto p-1 bg-white rounded-lg border border-slate-200">
+                            {item.available_serials.map(sn => {
+                              const isPicked = itemSelectedSerials.includes(sn);
+                              return (
+                                <button
+                                  key={sn}
+                                  type="button"
+                                  onClick={() => handleToggleRepSerial(item.product_id, sn)}
+                                  className={`px-2 py-1 rounded-md text-xs font-mono font-bold transition-all cursor-pointer flex items-center gap-1 ${
+                                    isPicked
+                                      ? 'bg-emerald-600 text-white shadow-xs'
+                                      : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200'
+                                  }`}
+                                >
+                                  {isPicked && <Check className="w-3 h-3" />}
+                                  <span>{sn}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -511,9 +1303,163 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
           )}
         </div>
 
-        {/* Notes */}
+        {/* Step 3: Discount Approval Workflow (خصم بإذن الأدمن) */}
+        {subtotal > 0 && (
+          <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs space-y-3">
+            <div className="flex items-center justify-between">
+              <label className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                <Percent className="w-4 h-4 text-amber-600" />
+                <span>3. خصم خاص على الفاتورة (يتطلب إذن الإدارة)</span>
+              </label>
+              {discountStatus === 'approved' && (
+                <span className="text-[11px] bg-emerald-100 text-emerald-800 font-bold px-2 py-0.5 rounded-full flex items-center gap-1">
+                  <Check className="w-3 h-3" /> تم القبول
+                </span>
+              )}
+              {discountStatus === 'modified' && (
+                <span className="text-[11px] bg-blue-100 text-blue-800 font-bold px-2 py-0.5 rounded-full flex items-center gap-1">
+                  <Sparkles className="w-3 h-3" /> تم تعديل القيمة
+                </span>
+              )}
+              {discountStatus === 'rejected' && (
+                <span className="text-[11px] bg-rose-100 text-rose-800 font-bold px-2 py-0.5 rounded-full flex items-center gap-1">
+                  <X className="w-3 h-3" /> تم الرفض
+                </span>
+              )}
+            </div>
+
+            {/* If no request or rejected, allow entering discount and requesting approval */}
+            {(discountStatus === 'none' || discountStatus === 'rejected') && (
+              <div className="space-y-2.5 pt-1">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div>
+                    <label className="text-[10px] font-bold text-slate-600 block mb-1">قيمة الخصم المطلوب (ج.م) *</label>
+                    <input
+                      type="number"
+                      step="0.5"
+                      min="1"
+                      max={subtotal}
+                      value={requestedDiscount}
+                      onChange={(e) => setRequestedDiscount(e.target.value)}
+                      placeholder="مثال: 50"
+                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold font-mono text-slate-800"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[10px] font-bold text-slate-600 block mb-1">سبب الخصم (اختياري)</label>
+                    <input
+                      type="text"
+                      value={discountReason}
+                      onChange={(e) => setDiscountReason(e.target.value)}
+                      placeholder="مثال: عميل مميز أو كمية كبيرة..."
+                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800"
+                    />
+                  </div>
+                </div>
+
+                {Number(requestedDiscount) > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleRequestDiscount}
+                    disabled={requestingDiscount}
+                    className="w-full py-2.5 bg-amber-500 hover:bg-amber-600 text-white font-bold rounded-xl text-xs shadow-sm flex items-center justify-center gap-2 cursor-pointer transition-all disabled:opacity-50"
+                  >
+                    <Sparkles className="w-4 h-4" />
+                    <span>{requestingDiscount ? 'جاري إرسال الطلب...' : 'إرسال طلب موافقة المدير على الخصم ⚡'}</span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* Pending State Card */}
+            {discountStatus === 'pending' && (
+              <div className="bg-amber-50 border border-amber-200 p-3.5 rounded-xl space-y-2 animate-pulse">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2 text-amber-900 font-bold text-xs">
+                    <Clock className="w-4 h-4 text-amber-600 animate-spin" />
+                    <span>بانتظار موافقة المدير لحظياً على خصم ({requestedDiscount} ج.م)...</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleCancelDiscount}
+                    className="text-[11px] text-rose-600 hover:underline font-bold cursor-pointer"
+                  >
+                    إلغاء الطلب
+                  </button>
+                </div>
+                <div className="text-[11px] text-amber-700">
+                  تم إرسال إشعار فوري لشاشة المدير بالطلب، ستتحدث الشاشة تلقائياً فور اتخاذ قراره.
+                </div>
+              </div>
+            )}
+
+            {/* Approved State Card */}
+            {discountStatus === 'approved' && (
+              <div className="bg-emerald-50 border border-emerald-200 p-3.5 rounded-xl space-y-1">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5 text-emerald-800 font-black text-xs">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                    <span>تمت موافقة المدير على الخصم بالكامل ({approvedDiscountAmount} ج.م)!</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleCancelDiscount}
+                    className="text-[10px] text-slate-400 hover:text-slate-600 cursor-pointer"
+                  >
+                    إلغاء وتعديل
+                  </button>
+                </div>
+                <div className="text-[11px] text-emerald-700">
+                  تم تطبيق الخصم وخصمه من إجمالي الفاتورة المطلوب تحصيله.
+                </div>
+              </div>
+            )}
+
+            {/* Modified State Card */}
+            {discountStatus === 'modified' && (
+              <div className="bg-blue-50 border border-blue-200 p-3.5 rounded-xl space-y-1">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5 text-blue-900 font-black text-xs">
+                    <Sparkles className="w-4 h-4 text-blue-600" />
+                    <span>قام المدير بتعديل قيمة الخصم المسموح بها إلى ({approvedDiscountAmount} ج.م)!</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleCancelDiscount}
+                    className="text-[10px] text-slate-400 hover:text-slate-600 cursor-pointer"
+                  >
+                    إلغاء
+                  </button>
+                </div>
+                {adminDiscountNotes && (
+                  <div className="text-[11px] text-blue-700 font-semibold">
+                    ملاحظة المدير: {adminDiscountNotes}
+                  </div>
+                )}
+                <div className="text-[11px] text-blue-600">
+                  تم اعتماد وتطبيق القيمة المعدلة على صافي الفاتورة.
+                </div>
+              </div>
+            )}
+
+            {/* Rejected State Card */}
+            {discountStatus === 'rejected' && (
+              <div className="bg-rose-50 border border-rose-200 p-3 rounded-xl space-y-1">
+                <div className="flex items-center gap-1.5 text-rose-800 font-bold text-xs">
+                  <ShieldAlert className="w-4 h-4 text-rose-600" />
+                  <span>رفضت الإدارة تطبيق الخصم {adminDiscountNotes ? `(${adminDiscountNotes})` : ''}</span>
+                </div>
+                <div className="text-[11px] text-rose-600">
+                  يرجى تسليم الأوردر بالسعر الرسمي الأصلي، أو إدخال قيمة أخرى وإرسال طلب جديد.
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Step 4: Notes */}
         <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs">
-          <label className="block text-xs font-bold text-slate-700 mb-1">3. ملاحظات على الاستلام (اختياري)</label>
+          <label className="block text-xs font-bold text-slate-700 mb-1">4. ملاحظات على الاستلام (اختياري)</label>
           <input
             type="text"
             value={notes}
@@ -525,25 +1471,142 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
 
         {/* Invoice Summary & Big Submit Button */}
         <div className="bg-slate-900 text-white p-5 rounded-3xl shadow-xl space-y-3">
+          {hasService && (
+            <div className="flex justify-between items-center text-xs text-indigo-300 border-b border-slate-800 pb-2">
+              <span className="font-bold flex items-center gap-1.5">
+                <Wrench className="w-3.5 h-3.5" />
+                <span>مصنعية وخدمة الصيانة:</span>
+              </span>
+              <span className="font-mono font-bold text-white text-sm">{currentServiceFee.toFixed(2)} ج.م</span>
+            </div>
+          )}
+
           <div className="flex justify-between items-center text-xs">
-            <span className="text-slate-400">عدد القطع المباعة:</span>
+            <span className="text-slate-400">عدد قطع الغيار / المنتجات:</span>
             <b className="text-slate-200">{totalItemsCount} قطعة</b>
           </div>
+
+          <div className="flex justify-between items-center text-xs text-slate-400">
+            <span>إجمالي قطع الغيار:</span>
+            <span className="font-mono text-slate-300 font-bold">{itemsSubtotal.toFixed(2)} ج.م</span>
+          </div>
+
+          <div className="flex justify-between items-center text-xs text-slate-300 pt-1 border-t border-slate-800">
+            <span>الإجمالي الكلي قبل الخصم:</span>
+            <span className="font-mono text-slate-200 font-bold">{subtotal.toFixed(2)} ج.م</span>
+          </div>
+
+          {effectiveDiscount > 0 && (
+            <div className="flex justify-between items-center text-xs text-rose-400 pt-1">
+              <span>الخصم المعتمد من الإدارة:</span>
+              <span className="font-mono font-bold">- {effectiveDiscount.toFixed(2)} ج.م</span>
+            </div>
+          )}
+
           <div className="flex justify-between items-center text-sm pt-2 border-t border-slate-800">
-            <span className="font-semibold text-slate-300">إجمالي الفاتورة المطلوب تحصيله:</span>
-            <span className="text-2xl font-bold text-emerald-400">{totalAmount.toFixed(2)} ج.م</span>
+            <span className="font-semibold text-slate-300">الصافي النهائي المطلوب تحصيله:</span>
+            <span className="text-2xl font-black text-emerald-400 font-mono">{finalTotalAmount.toFixed(2)} ج.م</span>
           </div>
 
           <button
             type="submit"
-            disabled={submitting || totalItemsCount === 0 || !selectedCustomerId}
+            disabled={
+              submitting || 
+              (!hasService && totalItemsCount === 0) || 
+              (hasService && totalItemsCount === 0 && currentServiceFee === 0) || 
+              !selectedCustomerId || 
+              discountStatus === 'pending' ||
+              feeStatus === 'pending'
+            }
             className="w-full py-3.5 bg-emerald-500 hover:bg-emerald-600 text-white font-bold rounded-2xl text-sm shadow-lg transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40"
           >
             <CheckCircle2 className="w-5 h-5" />
-            <span>{submitting ? 'جاري إرسال الفاتورة...' : 'إتمام الفاتورة وتأكيد تسليم الأوردر للآدمن'}</span>
+            <span>
+              {submitting 
+                ? 'جاري إرسال الفاتورة...' 
+                : (discountStatus === 'pending' 
+                    ? 'بانتظار رد المدير على الخصم...' 
+                    : (feeStatus === 'pending' ? 'بانتظار رد المدير على سعر الصيانة...' : 'إتمام الفاتورة وتأكيد تسليم الأوردر للآدمن'))}
+            </span>
           </button>
         </div>
       </form>
+
+      {/* Modal: Request Fee Change directly from Invoicing */}
+      {isFeeModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 animate-fade-in font-sans">
+          <div className="bg-white rounded-3xl shadow-2xl border border-slate-200 w-full max-w-md overflow-hidden animate-scale-up">
+            <div className="bg-gradient-to-r from-amber-500 via-orange-500 to-amber-600 text-white p-4 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-5 h-5 text-amber-100" />
+                <h3 className="font-bold text-sm">طلب إذن المدير لتعديل سعر الصيانة</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsFeeModalOpen(false)}
+                className="p-1 hover:bg-white/20 rounded-lg cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleRequestFeeChange} className="p-5 space-y-3.5 text-xs">
+              <div className="bg-slate-50 p-3 rounded-2xl border border-slate-100 flex items-center justify-between">
+                <span className="text-slate-500 font-bold">السعر الحالي لمصنعية الصيانة:</span>
+                <span className="font-black font-mono text-slate-800 text-sm">{currentServiceFee.toFixed(2)} ج.م</span>
+              </div>
+
+              <div>
+                <label className="text-[11px] font-bold text-slate-700 block mb-1">سعر ومصنعية الصيانة المقترح الجديد (ج.م) *</label>
+                <input
+                  type="number"
+                  step="0.5"
+                  min="0"
+                  required
+                  value={requestedFeeAmount}
+                  onChange={(e) => setRequestedFeeAmount(e.target.value)}
+                  placeholder="مثال: 150"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold font-mono text-slate-900"
+                  autoFocus
+                />
+              </div>
+
+              <div>
+                <label className="text-[11px] font-bold text-slate-700 block mb-1">سبب تعديل السعر الموجه للمدير *</label>
+                <input
+                  type="text"
+                  required
+                  value={feeReason}
+                  onChange={(e) => setFeeReason(e.target.value)}
+                  placeholder="مثال: تبين وجود عطل إضافي في الباور أو فك معقد..."
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900"
+                />
+              </div>
+
+              <div className="bg-amber-50 p-2.5 rounded-xl border border-amber-200 text-[11px] text-amber-800">
+                ⚡ سيصل إشعار لحظي للمدير على شاشته للموافقة على السعر أو تعديله، وستتحدث قيمة الفاتورة تلقائياً فور موافقته.
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setIsFeeModalOpen(false)}
+                  className="px-4 py-2 text-slate-600 hover:bg-slate-100 rounded-xl font-bold cursor-pointer"
+                >
+                  إلغاء
+                </button>
+                <button
+                  type="submit"
+                  disabled={requestingFee}
+                  className="px-5 py-2 bg-amber-500 hover:bg-amber-600 text-white font-bold rounded-xl shadow-xs cursor-pointer disabled:opacity-50"
+                >
+                  {requestingFee ? 'جاري الإرسال...' : 'إرسال للمدير الآن'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

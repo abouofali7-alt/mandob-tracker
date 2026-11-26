@@ -6,11 +6,16 @@ const path = require('path');
 require('dotenv').config();
 
 const { db, initDB } = require('./config/db');
-const { setupTrackingSocket } = require('./sockets/tracking.socket');
 const { verifyToken } = require('./middleware/auth');
+
+const compression = require('compression');
 
 const app = express();
 const server = http.createServer(app);
+
+// Keep-alive timeouts to prevent connection drops through proxies/tunnels
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
 
 // Setup Socket.io
 const io = new Server(server, {
@@ -25,10 +30,8 @@ app.set('io', io);
 
 // Middleware
 app.use(cors());
+app.use(compression());
 app.use(express.json());
-
-// Setup Real-time Sockets
-setupTrackingSocket(io);
 
 // Mount Routes
 app.use('/api/auth', require('./routes/auth.routes'));
@@ -37,8 +40,39 @@ app.use('/api/customers', require('./routes/customer.routes'));
 app.use('/api/users', require('./routes/user.routes'));
 app.use('/api/trips', require('./routes/trip.routes'));
 app.use('/api/invoices', require('./routes/invoice.routes'));
-app.use('/api/tracking', require('./routes/tracking.routes'));
-app.use('/api/settings', require('./routes/settings.routes'));
+app.use('/api/tracking', require('./routes/makeTracking.routes'));
+app.use('/api/suppliers', require('./routes/supplier.routes'));
+app.use('/api/purchases', require('./routes/purchase.routes'));
+app.use('/api/reports', require('./routes/report.routes'));
+app.use('/api/discounts', require('./routes/discount.routes'));
+app.use('/api/returns', require('./routes/return.routes'));
+app.use('/api/categories', require('./routes/category.routes'));
+app.use('/api/warehouse', require('./routes/warehouse.routes'));
+app.use('/api/partners', require('./routes/partner.routes'));
+app.use('/api/action-requests', require('./routes/actionRequest.routes'));
+app.use('/api/purchase-returns', require('./routes/purchaseReturn.routes'));
+app.use('/api/employees', require('./routes/employee.routes'));
+app.use('/api/attendance', require('./routes/attendance.routes'));
+app.use('/api/expenses', require('./routes/expense.routes'));
+app.use('/api/offers', require('./routes/offer.routes'));
+app.use('/api/notifications', require('./routes/notification.routes'));
+app.use('/api/promotions', require('./routes/promotion.routes'));
+
+// Status Change Logs Endpoint (Customer, Supplier, Product)
+app.get('/api/status-logs/:entityType/:id', verifyToken, async (req, res) => {
+  try {
+    const { entityType, id } = req.params;
+    const logs = await db.allAsync(
+      `SELECT * FROM status_change_logs 
+       WHERE entity_type = ? AND entity_id = ? 
+       ORDER BY id DESC LIMIT 50`,
+      [entityType, id]
+    );
+    res.json({ success: true, logs });
+  } catch (err) {
+    res.status(500).json({ success: false, message: 'خطأ في جلب سجل تغيير الحالة' });
+  }
+});
 
 // Overview Stats Endpoint (Admin)
 app.get('/api/stats', verifyToken, async (req, res) => {
@@ -82,6 +116,8 @@ app.use(express.static(clientDistPath, {
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       res.setHeader('Pragma', 'no-cache');
       res.setHeader('Expires', '0');
+    } else if (filePath.includes('assets')) {
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
     }
   }
 }));

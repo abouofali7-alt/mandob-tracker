@@ -9,29 +9,153 @@ export const socket = io(window.location.origin, {
   reconnectionDelay: 1000,
 });
 
+let currentActionToken = null;
+
+export function setActionToken(token) {
+  currentActionToken = token;
+}
+
+export function getActionToken() {
+  return currentActionToken;
+}
+
+// ============================================================================
+// CLIENT-SIDE API CACHING, DEDUPLICATION & OFFLINE FALLBACK LAYER
+// ============================================================================
+const apiCache = new Map();
+const inFlightRequests = new Map();
+const DEFAULT_CACHE_TTL = 45 * 1000; // 45 seconds default TTL
+
+export function getCacheKey(endpoint, options = {}) {
+  const method = (options.method || 'GET').toUpperCase();
+  const token = localStorage.getItem('token') || '';
+  const tokenHash = token ? token.slice(-12) : 'guest';
+  return `${method}:${endpoint}:${tokenHash}`;
+}
+
+export function clearApiCache() {
+  apiCache.clear();
+}
+
+export function invalidateApiCache(pattern) {
+  if (!pattern) {
+    apiCache.clear();
+    return;
+  }
+  for (const key of apiCache.keys()) {
+    if (key.includes(pattern)) {
+      apiCache.delete(key);
+    }
+  }
+}
+
+// Invalidate cache on live socket events
+if (typeof window !== 'undefined' && socket) {
+  socket.onAny(() => {
+    invalidateApiCache('/api/reports');
+    invalidateApiCache('/api/trips');
+    invalidateApiCache('/api/invoices');
+    invalidateApiCache('/api/discounts');
+    invalidateApiCache('/api/action-requests');
+  });
+}
+
 export async function apiFetch(endpoint, options = {}) {
-  const token = localStorage.getItem('token');
-  const headers = {
-    'Content-Type': 'application/json',
-    ...(options.headers || {})
+  const method = (options.method || 'GET').toUpperCase();
+  const isGet = method === 'GET';
+  const bypassCache = options.bypassCache || options.noCache;
+  const ttl = options.cacheTtl !== undefined ? options.cacheTtl : DEFAULT_CACHE_TTL;
+  const cacheKey = getCacheKey(endpoint, options);
+
+  // 1. If GET and not bypassed, check fresh cache
+  if (isGet && !bypassCache && ttl > 0) {
+    const cached = apiCache.get(cacheKey);
+    if (cached && (Date.now() - cached.timestamp < ttl)) {
+      return cached.data;
+    }
+
+    // 2. In-flight request deduplication: return existing pending promise
+    if (inFlightRequests.has(cacheKey)) {
+      return inFlightRequests.get(cacheKey);
+    }
+  }
+
+  // Execute network request
+  const executeFetch = async () => {
+    const token = localStorage.getItem('token');
+    const headers = {
+      'Content-Type': 'application/json',
+      ...(options.headers || {})
+    };
+
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+
+    if (options.actionToken || currentActionToken) {
+      headers['x-action-token'] = options.actionToken || currentActionToken;
+    }
+
+    try {
+      const response = await fetch(`${API_BASE}${endpoint}`, {
+        ...options,
+        headers
+      });
+
+      const data = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        const err = new Error(data.message || `خطأ في الخادم (${response.status})`);
+        err.status = response.status;
+        err.data = data;
+        throw err;
+      }
+
+      // If GET and successful, store in cache
+      if (isGet && ttl > 0) {
+        apiCache.set(cacheKey, {
+          data,
+          timestamp: Date.now()
+        });
+      }
+
+      // If Mutation (POST/PUT/DELETE/PATCH), invalidate related cache entries!
+      if (!isGet) {
+        const match = endpoint.match(/^(\/api\/[^\/\?]+)/);
+        const prefix = match ? match[1] : '';
+        if (prefix) {
+          invalidateApiCache(prefix);
+        }
+        invalidateApiCache('/api/auth');
+        invalidateApiCache('/api/reports');
+        invalidateApiCache('/api/partners');
+      }
+
+      return data;
+    } catch (err) {
+      // Offline fallback: if network error on GET, return last cached data if available
+      if (isGet) {
+        const fallback = apiCache.get(cacheKey);
+        if (fallback) {
+          console.warn(`[API Cache Fallback] Network failed, serving cached data for ${endpoint}`);
+          return fallback.data;
+        }
+      }
+      throw err;
+    } finally {
+      if (isGet) {
+        inFlightRequests.delete(cacheKey);
+      }
+    }
   };
 
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`;
+  if (isGet && !bypassCache && ttl > 0) {
+    const pendingPromise = executeFetch();
+    inFlightRequests.set(cacheKey, pendingPromise);
+    return pendingPromise;
   }
 
-  const response = await fetch(`${API_BASE}${endpoint}`, {
-    ...options,
-    headers
-  });
-
-  const data = await response.json().catch(() => ({}));
-
-  if (!response.ok) {
-    throw new Error(data.message || `خطأ في الخادم (${response.status})`);
-  }
-
-  return data;
+  return executeFetch();
 }
 
 export const api = {
@@ -40,7 +164,7 @@ export const api = {
     method: 'POST',
     body: JSON.stringify({ username, password })
   }),
-  getMe: () => apiFetch('/api/auth/me'),
+  getMe: () => apiFetch('/api/auth/me', { bypassCache: true }),
 
   // Products
   getProducts: () => apiFetch('/api/products'),
@@ -52,6 +176,10 @@ export const api = {
     method: 'PUT',
     body: JSON.stringify(product)
   }),
+  updateProductStatus: (id, data) => apiFetch(`/api/products/${id}/status`, {
+    method: 'PATCH',
+    body: JSON.stringify(data)
+  }),
   deleteProduct: (id) => apiFetch(`/api/products/${id}`, {
     method: 'DELETE'
   }),
@@ -59,6 +187,11 @@ export const api = {
     method: 'POST',
     body: JSON.stringify({ adjustment })
   }),
+  bulkUpdatePrices: (data) => apiFetch('/api/products/bulk-price-update', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  getPriceHistory: (params = '') => apiFetch(`/api/products/price-history${params}`),
 
   // Customers
   getCustomers: () => apiFetch('/api/customers'),
@@ -70,8 +203,42 @@ export const api = {
     method: 'PUT',
     body: JSON.stringify(customer)
   }),
+  updateCustomerStatus: (id, data) => apiFetch(`/api/customers/${id}/status`, {
+    method: 'PATCH',
+    body: JSON.stringify(data)
+  }),
   deleteCustomer: (id) => apiFetch(`/api/customers/${id}`, {
     method: 'DELETE'
+  }),
+  getCustomerLocations: (id) => apiFetch(`/api/customers/${id}/locations`),
+  addCustomerLocation: (id, location) => apiFetch(`/api/customers/${id}/locations`, {
+    method: 'POST',
+    body: JSON.stringify(location)
+  }),
+  updateCustomerLocation: (id, locId, location) => apiFetch(`/api/customers/${id}/locations/${locId}`, {
+    method: 'PUT',
+    body: JSON.stringify(location)
+  }),
+  deleteCustomerLocation: (id, locId) => apiFetch(`/api/customers/${id}/locations/${locId}`, {
+    method: 'DELETE'
+  }),
+
+  // Customer Location Baskets (سلات مواقع ومناطق العملاء المخصصة)
+  getCustomerBaskets: () => apiFetch('/api/customers/baskets'),
+  addCustomerBasket: (name) => apiFetch('/api/customers/baskets', {
+    method: 'POST',
+    body: JSON.stringify({ name })
+  }),
+  renameCustomerBasket: (old_name, new_name) => apiFetch('/api/customers/baskets/rename', {
+    method: 'PUT',
+    body: JSON.stringify({ old_name, new_name })
+  }),
+  deleteCustomerBasket: (name) => apiFetch(`/api/customers/baskets/${encodeURIComponent(name)}`, {
+    method: 'DELETE'
+  }),
+  bulkAssignCustomerBasket: (customer_ids, basket_name) => apiFetch('/api/customers/baskets/bulk-assign', {
+    method: 'POST',
+    body: JSON.stringify({ customer_ids, basket_name })
   }),
 
   // Reps (Users)
@@ -89,14 +256,23 @@ export const api = {
   }),
 
   // Trips & Custody
-  dispatchTrip: (rep_id, items, customer_ids, notes) => apiFetch('/api/trips/dispatch', {
+  dispatchTrip: (rep_id, items, customer_ids, notes, order_type = 'products', maintenance_notes = '', service_fee = 0, device_model = '', serial_number = '', maintenance_status = 'received', customer_location_id = null, customer_location_name = null, customer_location_address = null, category = 'maintenance', assigned_reps = []) => apiFetch('/api/trips/dispatch', {
     method: 'POST',
-    body: JSON.stringify({ rep_id, items, customer_ids, notes })
+    body: JSON.stringify(typeof rep_id === 'object' && rep_id !== null ? rep_id : { rep_id, items, customer_ids, notes, order_type, maintenance_notes, service_fee, device_model, serial_number, maintenance_status, customer_location_id, customer_location_name, customer_location_address, category, assigned_reps })
   }),
   getActiveTrips: () => apiFetch('/api/trips/active'),
   getMyActiveTrip: () => apiFetch('/api/trips/my-active'),
-  startTrip: (tripId) => apiFetch(`/api/trips/${tripId}/start`, {
-    method: 'POST'
+  startTrip: (tripId, data) => apiFetch(`/api/trips/${tripId}/start`, {
+    method: 'POST',
+    body: JSON.stringify(data || {})
+  }),
+  prepareTrip: (tripId, data) => apiFetch(`/api/trips/${tripId}/prepare`, {
+    method: 'POST',
+    body: JSON.stringify(data || {})
+  }),
+  confirmTrip: (tripId, data) => apiFetch(`/api/trips/${tripId}/confirm`, {
+    method: 'POST',
+    body: JSON.stringify(data || {})
   }),
   returnTrip: (tripId) => apiFetch(`/api/trips/${tripId}/return`, {
     method: 'POST'
@@ -106,46 +282,569 @@ export const api = {
     body: JSON.stringify({ returns, cash_collected, notes })
   }),
   getTripHistory: () => apiFetch('/api/trips/history'),
+  getTripDetails: (tripId) => apiFetch(`/api/trips/${tripId}`),
+  getDeviceHistory: (serial) => apiFetch(`/api/trips/device-history/${encodeURIComponent(serial)}`),
+  updateTrip: (tripId, data) => apiFetch(`/api/trips/${tripId}`, {
+    method: 'PUT',
+    body: JSON.stringify(data)
+  }),
 
-  // Invoices
+
+  // Suppliers
+  getSuppliers: () => apiFetch('/api/suppliers'),
+  addSupplier: (supplier) => apiFetch('/api/suppliers', {
+    method: 'POST',
+    body: JSON.stringify(supplier)
+  }),
+  updateSupplier: (id, supplier) => apiFetch(`/api/suppliers/${id}`, {
+    method: 'PUT',
+    body: JSON.stringify(supplier)
+  }),
+  updateSupplierStatus: (id, data) => apiFetch(`/api/suppliers/${id}/status`, {
+    method: 'PATCH',
+    body: JSON.stringify(data)
+  }),
+  deleteSupplier: (id) => apiFetch(`/api/suppliers/${id}`, {
+    method: 'DELETE'
+  }),
+  getSupplierLocations: (id) => apiFetch(`/api/suppliers/${id}/locations`),
+  addSupplierLocation: (id, location) => apiFetch(`/api/suppliers/${id}/locations`, {
+    method: 'POST',
+    body: JSON.stringify(location)
+  }),
+  updateSupplierLocation: (id, locId, location) => apiFetch(`/api/suppliers/${id}/locations/${locId}`, {
+    method: 'PUT',
+    body: JSON.stringify(location)
+  }),
+  deleteSupplierLocation: (id, locId) => apiFetch(`/api/suppliers/${id}/locations/${locId}`, {
+    method: 'DELETE'
+  }),
+  getSupplierLedger: (id) => apiFetch(`/api/suppliers/${id}/ledger`),
+  recordSupplierPayment: (id, payment) => apiFetch(`/api/suppliers/${id}/payments`, {
+    method: 'POST',
+    body: JSON.stringify(payment)
+  }),
+
+  // Purchases & Serial Tracking
+  getPurchases: (params = '') => apiFetch(`/api/purchases${params}`),
+  getPurchaseDetails: (id) => apiFetch(`/api/purchases/${id}`),
+  createPurchase: (data) => apiFetch('/api/purchases', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  updatePurchase: (id, data) => apiFetch(`/api/purchases/${id}`, {
+    method: 'PUT',
+    body: JSON.stringify(data)
+  }),
+  deletePurchase: (id) => apiFetch(`/api/purchases/${id}`, {
+    method: 'DELETE'
+  }),
+  lookupSerial: (serial) => apiFetch(`/api/purchases/serials/lookup/${encodeURIComponent(serial)}`),
+  lookupProductSerial: (serial) => apiFetch(`/api/products/serial-lookup/${encodeURIComponent(serial)}`),
+  getInStockSerials: (productId, warehouse = '') => apiFetch(`/api/purchases/serials/in-stock/${productId}${warehouse ? `?warehouse=${warehouse}` : ''}`),
+  checkSerialsAvailability: (data) => apiFetch('/api/purchases/serials/check-availability', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+
+  // Customer Ledger & Debt Collection
+  getCustomerLedger: (id, params = {}) => {
+    const query = new URLSearchParams();
+    if (params && typeof params === 'object') {
+      Object.entries(params).forEach(([k, v]) => {
+        if (v !== undefined && v !== null && v !== '') query.append(k, v);
+      });
+    }
+    const qStr = query.toString();
+    return apiFetch(`/api/customers/${id}/ledger${qStr ? `?${qStr}` : ''}`);
+  },
+  recordCustomerPayment: (id, payment) => apiFetch(`/api/customers/${id}/payments`, {
+    method: 'POST',
+    body: JSON.stringify(payment)
+  }),
+
+  // Comprehensive Reports
+  getReportsOverview: (params = '') => apiFetch(`/api/reports/overview${params}`),
+  getSalesReport: (params = '') => apiFetch(`/api/reports/sales${params}`),
+  getCashFlowReport: (params = '') => apiFetch(`/api/reports/cash-flow${params}`),
+  getDrawerSafeReport: (params = '') => apiFetch(`/api/reports/drawer-safe${params}`),
+  getUserRequestsReport: (params = '') => apiFetch(`/api/reports/user-requests${params}`),
+  getDebtsReport: () => apiFetch('/api/reports/debts'),
+  getInventorySerialsReport: () => apiFetch('/api/reports/inventory-serials'),
+  getRepsPerformanceReport: () => apiFetch('/api/reports/reps-performance'),
+  getAttendanceReport: (params = '') => apiFetch(`/api/reports/attendance${params}`),
+  getPayrollReport: (params = '') => apiFetch(`/api/reports/payroll${params}`),
+  getDashboardCharts: (params = '') => apiFetch(`/api/reports/dashboard-charts${params}`),
+
+  // Partners & General Accounts Financial Hub
+  getPartners: () => apiFetch('/api/partners'),
+  addPartner: (data) => apiFetch('/api/partners', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  updatePartner: (id, data) => apiFetch(`/api/partners/${id}`, {
+    method: 'PUT',
+    body: JSON.stringify(data)
+  }),
+  deletePartner: (id) => apiFetch(`/api/partners/${id}`, {
+    method: 'DELETE'
+  }),
+  recordPartnerTransaction: (id, data) => apiFetch(`/api/partners/${id}/transactions`, {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  getPartnerTransactions: (id) => apiFetch(`/api/partners/${id}/transactions`),
+  getPartnersHubOverview: () => apiFetch('/api/partners/overview/hub'),
+
+  // Cash Drawer & Main Safe System (الدرج والخزنة الرئيسية ودفتر اليومية)
+  getDrawerHubOverview: () => apiFetch('/api/partners/drawer-hub'),
+  getExpensesHub: (query = '') => apiFetch(`/api/partners/expenses-hub${query ? (query.startsWith('?') ? query : `?${query}`) : ''}`),
+  getDrawerTransactions: (query = '') => apiFetch(`/api/partners/drawer/transactions${query ? (query.startsWith('?') ? query : `?${query}`) : ''}`),
+  createSafeTransfer: (data) => apiFetch('/api/partners/transfers', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  respondSafeTransfer: (id, data) => apiFetch(`/api/partners/transfers/${id}/respond`, {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  getSafeTransfers: (query = '') => apiFetch(`/api/partners/transfers${query ? (query.startsWith('?') ? query : `?${query}`) : ''}`),
+  addDrawerManualEntry: (data) => apiFetch('/api/partners/drawer/manual-entry', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  adjustSafeBalance: (data) => apiFetch('/api/partners/safe/adjust', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+
+  // Invoice Discount Approval Workflow
+  requestDiscount: (data) => apiFetch('/api/discounts/request', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  getPendingDiscounts: () => apiFetch('/api/discounts/pending'),
+  getDiscountStatus: (id) => apiFetch(`/api/discounts/status/${id}`),
+  respondToDiscount: (id, data) => apiFetch(`/api/discounts/${id}/respond`, {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  cancelDiscountRequest: (id) => apiFetch(`/api/discounts/${id}/cancel`, {
+    method: 'POST'
+  }),
+
+  // Trip Maintenance & Fee Change (Technician)
+  updateTripMaintenance: (tripId, data) => apiFetch(`/api/trips/${tripId}/maintenance`, {
+    method: 'PUT',
+    body: JSON.stringify(data)
+  }),
+  requestFeeChange: (tripId, data) => apiFetch(`/api/trips/${tripId}/request-fee-change`, {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+
+  // Aliases for convenience across all pages
+  createProduct: (product) => api.addProduct(product),
+  adjustProductStock: (id, amount, reason) => api.adjustStock(id, amount, reason),
+  createCustomer: (customer) => api.addCustomer(customer),
+  createRep: (rep) => api.addRep(rep),
+
+  // Invoices & Transactions
   createInvoice: (data) => apiFetch('/api/invoices', {
     method: 'POST',
     body: JSON.stringify(data)
   }),
+  createDirectInvoice: (data) => apiFetch('/api/invoices/direct', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
   getInvoices: (params = '') => apiFetch(`/api/invoices${params}`),
+  getInvoiceDetails: (id) => apiFetch(`/api/invoices/${id}`),
+  updateInvoice: (id, data) => apiFetch(`/api/invoices/${id}`, {
+    method: 'PUT',
+    body: JSON.stringify(data)
+  }),
+  getAllTransactions: (params = '') => apiFetch(`/api/invoices/all-transactions${params}`),
 
-  // Tracking
-  getActiveRepsTracking: () => apiFetch('/api/tracking/active-reps'),
-  getTripTrail: (tripId) => apiFetch(`/api/tracking/trip-trail/${tripId}`),
-  clearTripTrail: (tripId) => apiFetch(`/api/tracking/clear-trail/${tripId}`, {
-    method: 'POST'
-  }),
-  updateLocationREST: (coords) => apiFetch('/api/tracking/update-location', {
+  // Users & Permissions Management
+  getUsers: () => apiFetch('/api/users'),
+  createUser: (data) => apiFetch('/api/users', {
     method: 'POST',
-    body: JSON.stringify(coords)
+    body: JSON.stringify(data)
   }),
-  simulateMovement: (rep_id, enable) => apiFetch('/api/tracking/simulate-movement', {
+  updateUser: (id, data) => apiFetch(`/api/users/${id}`, {
+    method: 'PUT',
+    body: JSON.stringify(data)
+  }),
+  deleteUser: (id) => apiFetch(`/api/users/${id}`, {
+    method: 'DELETE'
+  }),
+  updateSidebarOrder: (sidebar_order, sidebar_baskets) => apiFetch('/api/users/sidebar-order', {
+    method: 'PUT',
+    body: JSON.stringify({ sidebar_order, sidebar_baskets })
+  }),
+
+  // Employees & Payroll
+  getEmployees: () => apiFetch('/api/employees'),
+  getEmployeeDetails: (id) => apiFetch(`/api/employees/${id}`),
+  createEmployee: (data) => apiFetch('/api/employees', {
     method: 'POST',
-    body: JSON.stringify({ rep_id, enable })
+    body: JSON.stringify(data)
+  }),
+  updateEmployee: (id, data) => apiFetch(`/api/employees/${id}`, {
+    method: 'PUT',
+    body: JSON.stringify(data)
+  }),
+  deleteEmployee: (id) => apiFetch(`/api/employees/${id}`, {
+    method: 'DELETE'
+  }),
+  getEmployeeStatement: (id, params = '') => apiFetch(`/api/employees/${id}/statement${params}`),
+  linkEmployeeAccount: (employeeId, userId) => apiFetch(`/api/employees/${employeeId}/link-account`, {
+    method: 'POST',
+    body: JSON.stringify({ user_id: userId })
+  }),
+  unlinkEmployeeAccount: (employeeId, userId) => apiFetch(`/api/employees/${employeeId}/unlink-account/${userId}`, {
+    method: 'DELETE'
+  }),
+
+  // Returns (مرتجع المبيعات)
+  createReturn: (data) => apiFetch('/api/returns', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  getReturns: () => apiFetch('/api/returns'),
+  getReturnDetails: (id) => apiFetch(`/api/returns/${id}`),
+  lookupSalesReturnSerial: (serial) => apiFetch(`/api/returns/lookup-serial/${encodeURIComponent(serial)}`),
+
+  // Purchase Returns (مرتجع المشتريات للمورد)
+  getPurchaseReturns: (params = '') => apiFetch(`/api/purchase-returns${params}`),
+  getPurchaseReturnDetails: (id) => apiFetch(`/api/purchase-returns/${id}`),
+  lookupPurchaseReturnSerial: (serial) => apiFetch(`/api/purchase-returns/lookup-serial/${encodeURIComponent(serial)}`),
+  createPurchaseReturn: (data) => apiFetch('/api/purchase-returns', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+
+  // Categories & Departments
+  getCategories: () => apiFetch('/api/categories'),
+  createCategory: (data) => apiFetch('/api/categories', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  updateCategory: (id, data) => apiFetch(`/api/categories/${id}`, {
+    method: 'PUT',
+    body: JSON.stringify(data)
+  }),
+  deleteCategory: (id) => apiFetch(`/api/categories/${id}`, {
+    method: 'DELETE'
+  }),
+
+  // Product Serials & Discounts
+  getProductSerials: (id) => apiFetch(`/api/products/${id}/serials`),
+  updateProductDiscount: (id, data) => apiFetch(`/api/products/${id}/discount`, {
+    method: 'PUT',
+    body: JSON.stringify(data)
   }),
 
   // Stats
   getStats: () => apiFetch('/api/stats'),
 
-  // Settings
-  getGoogleMapsKey: () => apiFetch('/api/settings/google-maps-key'),
-  saveGoogleMapsKey: (key) => apiFetch('/api/settings/google-maps-key', {
+  // Tracking (Mapbox & Make)
+  getLiveRepsTracking: () => apiFetch('/api/tracking/live'),
+  getTripTrail: (tripId) => apiFetch(`/api/tracking/trail/${tripId}`),
+  getTrackingConfig: () => apiFetch('/api/tracking/config'),
+  saveTrackingConfig: (config) => apiFetch('/api/tracking/config', {
     method: 'POST',
-    body: JSON.stringify({ key })
+    body: JSON.stringify(config)
   }),
-  getMapboxToken: () => apiFetch('/api/settings/mapbox-token'),
-  saveMapboxToken: (token) => apiFetch('/api/settings/mapbox-token', {
+  searchPlaces: (q, lat, lng) => apiFetch(`/api/tracking/places-search?q=${encodeURIComponent(q)}&lat=${lat || ''}&lng=${lng || ''}`),
+  sendToMakeWebhook: (payload) => apiFetch('/api/tracking/send-to-make', {
     method: 'POST',
-    body: JSON.stringify({ token })
+    body: JSON.stringify(payload)
   }),
-  getMapConfig: () => apiFetch('/api/settings/map-config'),
-  saveMapConfig: (provider) => apiFetch('/api/settings/map-config', {
+  simulateStep: (data) => apiFetch('/api/tracking/simulate-step', {
     method: 'POST',
-    body: JSON.stringify({ provider })
-  })
+    body: JSON.stringify(data)
+  }),
+  sendRepLocationPing: (data) => apiFetch('/api/tracking/rep-ping', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  getStoreSettings: () => apiFetch('/api/tracking/store-settings'),
+  saveStoreSettings: (data) => apiFetch('/api/tracking/store-settings', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+
+  // Multi-Warehouse & Side Warehouse
+  getSideWarehouse: () => apiFetch('/api/warehouse/side'),
+  getLowStockAlerts: () => apiFetch('/api/warehouse/low-stock-alerts'),
+  transferStock: (data) => apiFetch('/api/warehouse/transfer', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  adjustWarehouseStock: (data) => apiFetch('/api/warehouse/adjust', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  getInventoryTransfers: () => apiFetch('/api/warehouse/transfers'),
+  commitInventoryAudit: (data) => apiFetch('/api/warehouse/audits', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  getInventoryAudits: () => apiFetch('/api/warehouse/audits'),
+  getInventoryAuditDetails: (id) => apiFetch(`/api/warehouse/audits/${id}`),
+
+  // Stock Requests (Storekeeper Approval)
+  requestStock: (data) => apiFetch('/api/warehouse/request-stock', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  getStockRequests: (params = '') => apiFetch(`/api/warehouse/stock-requests${params}`),
+  respondStockRequest: (id, data) => apiFetch(`/api/warehouse/stock-requests/${id}/respond`, {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+
+  // Manager Action Authorization Guard & Audit Logs (Add/Edit/Delete)
+  getActionAuditLogs: (params = {}) => {
+    const q = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '') q.append(k, v);
+    });
+    return apiFetch(`/api/action-requests?${q.toString()}`);
+  },
+  requestActionPermission: (data) => apiFetch('/api/action-requests/request', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  getPendingActionRequests: () => apiFetch('/api/action-requests/pending'),
+  getActionRequestStatus: (id) => apiFetch(`/api/action-requests/status/${id}`),
+  respondActionRequest: (id, data) => apiFetch(`/api/action-requests/${id}/respond`, {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  verifyActionPin: (data) => apiFetch('/api/action-requests/verify-pin', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  logDirectAuditAction: (data) => apiFetch('/api/action-requests/audit-log', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+
+  // Categories & Departments
+  getCategories: () => apiFetch('/api/categories'),
+
+  // Employees & Payroll
+  getEmployees: () => apiFetch('/api/employees'),
+  getEmployeeDetails: (id) => apiFetch(`/api/employees/${id}`),
+  createEmployee: (data) => apiFetch('/api/employees', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  updateEmployee: (id, data) => apiFetch(`/api/employees/${id}`, {
+    method: 'PUT',
+    body: JSON.stringify(data)
+  }),
+  deleteEmployee: (id) => apiFetch(`/api/employees/${id}`, {
+    method: 'DELETE'
+  }),
+  getEmployeeStatement: (id, query = '') => apiFetch(`/api/employees/${id}/statement${query}`),
+
+  // Employee Advances (السلف)
+  getEmployeeAdvances: (id, query = '') => apiFetch(`/api/employees/${id}/advances${query}`),
+  createEmployeeAdvance: (id, data) => apiFetch(`/api/employees/${id}/advances`, {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  deleteEmployeeAdvance: (id, advId) => apiFetch(`/api/employees/${id}/advances/${advId}`, {
+    method: 'DELETE'
+  }),
+
+  // Advance Requests (طلبات السلف لكافة الحسابات)
+  submitAdvanceRequest: (data) => apiFetch('/api/employees/advance-requests', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  getMyAdvanceRequests: () => apiFetch('/api/employees/advance-requests/my'),
+  getAllAdvanceRequests: (query = '') => apiFetch(`/api/employees/advance-requests${query ? (query.startsWith('?') ? query : `?${query}`) : ''}`),
+  respondAdvanceRequest: (id, data) => apiFetch(`/api/employees/advance-requests/${id}/respond`, {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+
+  // Salary Settlements (تقفيل المرتبات)
+  settleEmployeeSalary: (id, data) => apiFetch(`/api/employees/${id}/settle-salary`, {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  getEmployeeSalarySettlements: (id) => apiFetch(`/api/employees/${id}/salary-settlements`),
+  getAllSalarySettlements: (query = '') => apiFetch(`/api/employees/salary-settlements/all${query ? (query.startsWith('?') ? query : `?${query}`) : ''}`),
+
+  // Employee Deductions & Penalties (الخصومات والجزاءات)
+  getEmployeeDeductions: (id, query = '') => apiFetch(`/api/employees/${id}/deductions${query}`),
+  createEmployeeDeduction: (id, data) => apiFetch(`/api/employees/${id}/deductions`, {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  deleteEmployeeDeduction: (id, dedId) => apiFetch(`/api/employees/${id}/deductions/${dedId}`, {
+    method: 'DELETE'
+  }),
+
+  // Employee Leaves & Vacations (الإجازات)
+  getEmployeeLeaves: (id) => apiFetch(`/api/employees/${id}/leaves`),
+  createEmployeeLeave: (id, data) => apiFetch(`/api/employees/${id}/leaves`, {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  deleteEmployeeLeave: (id, leaveId) => apiFetch(`/api/employees/${id}/leaves/${leaveId}`, {
+    method: 'DELETE'
+  }),
+
+  // Employee Self-Service Leaves (طلبات الإجازات)
+  getMyLeaves: () => apiFetch('/api/employees/my-leaves'),
+  submitMyLeaveRequest: (data) => apiFetch('/api/employees/my-leave-request', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  getAllLeaveRequests: (query = '') => apiFetch(`/api/employees/leaves/all-requests${query}`),
+  respondLeaveRequest: (leaveId, data) => apiFetch(`/api/employees/leaves/${leaveId}/respond`, {
+    method: 'PUT',
+    body: JSON.stringify(data)
+  }),
+
+  // Attendance & Biometrics (الحضور والانصراف البيومتري)
+  getTodayAttendance: () => apiFetch('/api/attendance/today'),
+  clockInAttendance: (data) => apiFetch('/api/attendance/clock-in', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  clockOutAttendance: (data) => apiFetch('/api/attendance/clock-out', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  getMyAttendanceHistory: (query = '') => apiFetch(`/api/attendance/my-history${query}`),
+  getAllAttendanceRecords: (query = '') => apiFetch(`/api/attendance/all${query}`),
+  getAttendanceSettings: () => apiFetch('/api/attendance/settings'),
+  updateAttendanceSettings: (data) => apiFetch('/api/attendance/settings', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  getBiometricsChallenge: () => apiFetch('/api/attendance/biometrics/challenge', {
+    method: 'POST'
+  }),
+  registerBiometrics: (data) => apiFetch('/api/attendance/biometrics/register', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  registerFaceBiometric: (data) => apiFetch('/api/attendance/biometrics/register-face', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+
+  // Overtime Management (إدارة الوقت الإضافي)
+  submitOvertimeRequest: (data) => apiFetch('/api/attendance/overtime-requests', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  getActiveOvertime: () => apiFetch('/api/attendance/overtime-requests/active'),
+  getPendingOvertimeRequests: () => apiFetch('/api/attendance/overtime-requests/pending'),
+  respondOvertimeRequest: (id, data) => apiFetch(`/api/attendance/overtime-requests/${id}/respond`, {
+    method: 'PUT',
+    body: JSON.stringify(data)
+  }),
+
+  // Expenses & Rep Transportation Requests
+  getExpenses: (params = '') => apiFetch(`/api/expenses${params}`),
+  getExpenseTree: (params = '') => apiFetch(`/api/expenses/tree${params}`),
+  createExpense: (data) => apiFetch('/api/expenses', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  deleteExpense: (id) => apiFetch(`/api/expenses/${id}`, {
+    method: 'DELETE'
+  }),
+  getRepExpenseRequests: (params = '') => apiFetch(`/api/expenses/rep-requests${params}`),
+  respondRepExpenseRequest: (id, data) => apiFetch(`/api/expenses/rep-requests/${id}/respond`, {
+    method: 'PUT',
+    body: JSON.stringify(data)
+  }),
+  getMyExpenseRequests: (params = '') => apiFetch(`/api/expenses/my-requests${params}`),
+  submitMyExpenseRequest: (data) => apiFetch('/api/expenses/my-requests', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+
+  // Barcode Generation & Batch Processing
+  generateBarcode: () => apiFetch('/api/products/generate-barcode'),
+  batchGenerateBarcodes: () => apiFetch('/api/products/batch-generate-barcodes', {
+    method: 'POST'
+  }),
+
+  // Customer Offers & Quotations (عروض الأسعار والعملاء)
+  getOffers: (params = '') => apiFetch(`/api/offers${params}`),
+  getOffer: (id) => apiFetch(`/api/offers/${id}`),
+  createOffer: (data) => apiFetch('/api/offers', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  updateOffer: (id, data) => apiFetch(`/api/offers/${id}`, {
+    method: 'PUT',
+    body: JSON.stringify(data)
+  }),
+  updateOfferStatus: (id, status) => apiFetch(`/api/offers/${id}/status`, {
+    method: 'PATCH',
+    body: JSON.stringify({ status })
+  }),
+  deleteOffer: (id) => apiFetch(`/api/offers/${id}`, {
+    method: 'DELETE'
+  }),
+  reserveOffer: (id, data) => apiFetch(`/api/offers/${id}/reserve`, {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  getReservedInventorySummary: () => apiFetch('/api/offers/reserved-summary'),
+  convertOfferToInvoice: (id, data = {}) => apiFetch(`/api/offers/${id}/convert-to-invoice`, {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+
+  // Admin Central Notifications
+  getNotificationsSummary: () => apiFetch('/api/notifications/summary'),
+
+  // Customer Promotions & Discounts (العروض والخصومات)
+  getPromotions: (params = '') => apiFetch(`/api/promotions${params}`),
+  getAvailablePromotions: (params = {}) => {
+    const q = new URLSearchParams();
+    if (params.customer_id) q.set('customer_id', params.customer_id);
+    if (params.subtotal !== undefined) q.set('subtotal', params.subtotal);
+    const qs = q.toString() ? `?${q.toString()}` : '';
+    return apiFetch(`/api/promotions/available${qs}`);
+  },
+  getPromotion: (id) => apiFetch(`/api/promotions/${id}`),
+  createPromotion: (data) => apiFetch('/api/promotions', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  updatePromotion: (id, data) => apiFetch(`/api/promotions/${id}`, {
+    method: 'PUT',
+    body: JSON.stringify(data)
+  }),
+  deletePromotion: (id) => apiFetch(`/api/promotions/${id}`, {
+    method: 'DELETE'
+  }),
+  togglePromotion: (id) => apiFetch(`/api/promotions/${id}/toggle`, {
+    method: 'PATCH'
+  }),
+
+  // Entity Status Logs (Customers, Suppliers, Products)
+  getStatusLogs: (entityType, id) => apiFetch(`/api/status-logs/${entityType}/${id}`),
+
+  // Cache Utilities
+  clearCache: clearApiCache,
+  invalidateCache: invalidateApiCache
 };
+
+export default api;
+

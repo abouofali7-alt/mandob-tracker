@@ -1,21 +1,80 @@
-﻿const express = require('express');
+const express = require('express');
 const router = express.Router();
 const { db } = require('../config/db');
-const { verifyToken, requireAdmin } = require('../middleware/auth');
+const { verifyToken, requireAdmin, requireAdminOrActionToken } = require('../middleware/auth');
 
 // GET /api/products (available for admin & rep)
 router.get('/', verifyToken, async (req, res) => {
   try {
-    const products = await db.allAsync('SELECT * FROM products ORDER BY name ASC');
+    const products = await db.allAsync(`
+      SELECT p.*,
+        COALESCE(p.status, 'active') as status,
+        COALESCE(p.status_note, '') as status_note,
+        p.status_updated_at
+      FROM products p
+      ORDER BY p.name ASC
+    `);
+
+    // Fetch bundle items for bundle products
+    const bundleItemsMap = {};
+    try {
+      const bundleRows = await db.allAsync(`
+        SELECT bi.id as bundle_item_id, bi.bundle_id, bi.product_id, bi.quantity,
+               p.name, p.code, p.barcode, p.unit, p.unit_price, p.wholesale_price, p.purchase_price,
+               p.stock_quantity, p.has_serial, p.item_type
+        FROM product_bundle_items bi
+        JOIN products p ON bi.product_id = p.id
+      `);
+
+      for (const bRow of bundleRows) {
+        if (!bundleItemsMap[bRow.bundle_id]) {
+          bundleItemsMap[bRow.bundle_id] = [];
+        }
+        bundleItemsMap[bRow.bundle_id].push(bRow);
+      }
+    } catch (e) {
+      console.warn('Could not load bundle items:', e.message);
+    }
+
+    // Attach bundle_items and compute dynamic bundle stock & serial requirement
+    for (const p of products) {
+      if (p.item_type === 'bundle' || bundleItemsMap[p.id]) {
+        p.bundle_items = bundleItemsMap[p.id] || [];
+        if (p.bundle_items.length > 0) {
+          // Dynamic stock is minimum available bundles from components
+          const maxBundles = Math.min(
+            ...p.bundle_items.map(bi => {
+              if (bi.item_type === 'service') return 999999;
+              const reqQty = Number(bi.quantity) || 1;
+              return Math.floor((Number(bi.stock_quantity) || 0) / reqQty);
+            })
+          );
+          p.stock_quantity = maxBundles >= 0 ? maxBundles : 0;
+          // If any component product requires serial, mark bundle as requiring serials
+          p.has_serial = p.bundle_items.some(bi => Boolean(bi.has_serial)) ? 1 : 0;
+        }
+      } else {
+        p.bundle_items = [];
+      }
+    }
+
     res.json({ success: true, products });
   } catch (err) {
+    console.error('Error in GET /api/products:', err);
     res.status(500).json({ success: false, message: 'خطأ في جلب قائمة المنتجات' });
   }
 });
 
 // POST /api/products (Admin only)
 router.post('/', verifyToken, requireAdmin, async (req, res) => {
-  const { code, name, category, unit, unit_price, stock_quantity } = req.body;
+  const { 
+    code, name, category, department = '', subcategory = '', unit, unit_price, wholesale_price, stock_quantity, 
+    item_type = 'product', barcode = '', has_serial = 0,
+    discount_type = null, discount_value = 0, discount_end_date = null,
+    min_stock = 5, purchase_price = 0,
+    status = 'active', status_note = '',
+    bundle_items = []
+  } = req.body;
 
   if (!code || !name || unit_price === undefined) {
     return res.status(400).json({ success: false, message: 'كود المنتج والاسم وسعر البيع حقول مطلوبة' });
@@ -27,13 +86,68 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
       return res.status(400).json({ success: false, message: 'كود المنتج مسجل مسبقاً' });
     }
 
+    const resolvedDept = (department || '').trim();
+    const resolvedSub = (subcategory || '').trim();
+    const resolvedCat = (category || (resolvedSub ? (resolvedDept ? `${resolvedDept} > ${resolvedSub}` : resolvedSub) : resolvedDept)).trim();
+    const resolvedWholesalePrice = wholesale_price !== undefined && wholesale_price !== null && wholesale_price !== ''
+      ? Number(wholesale_price)
+      : Number(unit_price);
+    const cleanStatus = ['active', 'inactive'].includes(status) ? status : 'active';
+    const cleanStatusNote = (status_note || '').trim();
+
     const result = await db.runAsync(
-      `INSERT INTO products (code, name, category, unit, unit_price, stock_quantity)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [code.trim(), name.trim(), category || '', unit || 'قطعة', Number(unit_price), Number(stock_quantity || 0)]
+      `INSERT INTO products 
+       (code, name, category, department, subcategory, unit, unit_price, wholesale_price, purchase_price, stock_quantity, item_type, barcode, has_serial, discount_type, discount_value, discount_end_date, min_stock, status, status_note, status_updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
+      [
+        code.trim(), 
+        name.trim(), 
+        resolvedCat,
+        resolvedDept,
+        resolvedSub,
+        unit || (item_type === 'service' ? 'خدمة' : (item_type === 'bundle' ? 'سلة' : 'قطعة')), 
+        Number(unit_price), 
+        resolvedWholesalePrice,
+        Number(purchase_price) || 0,
+        Number(stock_quantity || 0), 
+        item_type,
+        barcode ? barcode.trim() : null,
+        has_serial ? 1 : 0,
+        discount_type || null,
+        Number(discount_value) || 0,
+        discount_end_date || null,
+        Number(min_stock) || 5,
+        cleanStatus,
+        cleanStatusNote
+      ]
     );
 
-    const product = await db.getAsync('SELECT * FROM products WHERE id = ?', [result.lastID]);
+    const newProductId = result.lastID;
+
+    // Save bundle items if item_type is bundle
+    if (item_type === 'bundle' && Array.isArray(bundle_items) && bundle_items.length > 0) {
+      for (const bi of bundle_items) {
+        if (bi.product_id) {
+          await db.runAsync(
+            `INSERT INTO product_bundle_items (bundle_id, product_id, quantity) VALUES (?, ?, ?)`,
+            [newProductId, Number(bi.product_id), Number(bi.quantity) || 1]
+          );
+        }
+      }
+    }
+
+    const product = await db.getAsync('SELECT * FROM products WHERE id = ?', [newProductId]);
+    if (item_type === 'bundle') {
+      const bItems = await db.allAsync(`
+        SELECT bi.id as bundle_item_id, bi.bundle_id, bi.product_id, bi.quantity,
+               p.name, p.code, p.barcode, p.unit, p.unit_price, p.wholesale_price, p.has_serial, p.stock_quantity
+        FROM product_bundle_items bi
+        JOIN products p ON bi.product_id = p.id
+        WHERE bi.bundle_id = ?
+      `, [newProductId]);
+      product.bundle_items = bItems;
+    }
+
     res.status(201).json({ success: true, message: 'تم إضافة المنتج بنجاح', product });
   } catch (err) {
     console.error(err);
@@ -41,28 +155,392 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
   }
 });
 
-// PUT /api/products/:id (Admin only)
-router.put('/:id', verifyToken, requireAdmin, async (req, res) => {
-  const { code, name, category, unit, unit_price, stock_quantity } = req.body;
+// PUT /api/products/:id (Admin or Action Token)
+router.put('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
+  const { 
+    code, name, category, department = '', subcategory = '', unit, unit_price, wholesale_price, purchase_price, stock_quantity, 
+    item_type = 'product', barcode = '', has_serial = 0,
+    discount_type = null, discount_value = 0, discount_end_date = null,
+    min_stock = 5, price_change_reason = '',
+    status, status_note,
+    bundle_items = []
+  } = req.body;
+  const productId = req.params.id;
+
+  try {
+    const existing = await db.getAsync('SELECT * FROM products WHERE id = ?', [productId]);
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'المنتج غير موجود' });
+    }
+
+    const resolvedDept = (department || '').trim();
+    const resolvedSub = (subcategory || '').trim();
+    const resolvedCat = (category || (resolvedSub ? (resolvedDept ? `${resolvedDept} > ${resolvedSub}` : resolvedSub) : resolvedDept)).trim();
+    
+    const newRetail = Number(unit_price);
+    const newWholesale = wholesale_price !== undefined && wholesale_price !== null && wholesale_price !== ''
+      ? Number(wholesale_price)
+      : (existing.wholesale_price || newRetail);
+    const newPurchase = purchase_price !== undefined && purchase_price !== null && purchase_price !== ''
+      ? Number(purchase_price)
+      : (existing.purchase_price || 0);
+
+    const oldRetail = Number(existing.unit_price) || 0;
+    const oldWholesale = Number(existing.wholesale_price && existing.wholesale_price > 0 ? existing.wholesale_price : existing.unit_price);
+
+    await db.runAsync(
+      `UPDATE products 
+       SET code = ?, name = ?, category = ?, department = ?, subcategory = ?, unit = ?, 
+           unit_price = ?, wholesale_price = ?, purchase_price = ?, stock_quantity = ?, 
+           item_type = ?, barcode = ?, has_serial = ?, discount_type = ?, discount_value = ?, discount_end_date = ?, min_stock = ?
+       WHERE id = ?`,
+      [
+        code.trim(), 
+        name.trim(), 
+        resolvedCat,
+        resolvedDept,
+        resolvedSub,
+        unit || (item_type === 'service' ? 'خدمة' : (item_type === 'bundle' ? 'سلة' : 'قطعة')), 
+        newRetail, 
+        newWholesale,
+        newPurchase,
+        Number(stock_quantity || 0), 
+        item_type || 'product',
+        barcode ? barcode.trim() : null,
+        has_serial ? 1 : 0,
+        discount_type || null,
+        Number(discount_value) || 0,
+        discount_end_date || null,
+        Number(min_stock) || 5,
+        productId
+      ]
+    );
+
+    // Update bundle items if item_type is bundle
+    if (item_type === 'bundle') {
+      await db.runAsync('DELETE FROM product_bundle_items WHERE bundle_id = ?', [productId]);
+      if (Array.isArray(bundle_items) && bundle_items.length > 0) {
+        for (const bi of bundle_items) {
+          if (bi.product_id) {
+            await db.runAsync(
+              `INSERT INTO product_bundle_items (bundle_id, product_id, quantity) VALUES (?, ?, ?)`,
+              [productId, Number(bi.product_id), Number(bi.quantity) || 1]
+            );
+          }
+        }
+      }
+    }
+
+    // Update status if passed
+    if (status && ['active', 'inactive'].includes(status)) {
+      const oldStatus = existing.status || 'active';
+      const cleanReason = (status_note || '').trim();
+      await db.runAsync(
+        `UPDATE products SET status = ?, status_note = ?, status_updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+        [status, cleanReason, productId]
+      );
+
+      if (oldStatus !== status || cleanReason) {
+        try {
+          await db.runAsync(
+            `INSERT INTO status_change_logs (entity_type, entity_id, old_status, new_status, reason, user_id, user_name)
+             VALUES ('product', ?, ?, ?, ?, ?, ?)`,
+            [productId, oldStatus, status, cleanReason, req.user?.id || null, req.user?.name || 'المدير العام']
+          );
+        } catch (logErr) {}
+      }
+    }
+
+    // Record price history if prices changed
+    if (Math.abs(newRetail - oldRetail) > 0.001 || Math.abs(newWholesale - oldWholesale) > 0.001) {
+      try {
+        await db.runAsync(`
+          INSERT INTO product_price_history
+          (product_id, old_retail_price, new_retail_price, old_wholesale_price, new_wholesale_price, change_type, adjustment_method, change_value, reason, user_id, user_name, batch_id)
+          VALUES (?, ?, ?, ?, ?, 'single', 'direct', ?, ?, ?, ?, ?)
+        `, [
+          productId,
+          oldRetail,
+          newRetail,
+          oldWholesale,
+          newWholesale,
+          newRetail - oldRetail,
+          price_change_reason || 'تعديل سعر المنتج من بطاقة الصنف',
+          req.user?.id || null,
+          req.user?.name || 'المدير',
+          `SINGLE-${Date.now()}`
+        ]);
+      } catch (histErr) {
+        console.error('Error logging price history:', histErr);
+      }
+    }
+
+    const product = await db.getAsync('SELECT * FROM products WHERE id = ?', [productId]);
+    res.json({ success: true, message: 'تم تعديل المنتج بنجاح', product });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ success: false, message: 'خطأ في تعديل المنتج' });
+  }
+});
+
+// PATCH /api/products/:id/status - Update product active/inactive status with note/reason
+router.patch('/:id/status', verifyToken, requireAdminOrActionToken, async (req, res) => {
+  const productId = req.params.id;
+  const { status, status_note, note } = req.body;
+  const reason = (note !== undefined ? note : (status_note || '')).trim();
+
+  if (!status || !['active', 'inactive'].includes(status)) {
+    return res.status(400).json({ success: false, message: 'حالة غير صالحة، يجب أن تكون نشط أو غير نشط' });
+  }
+
+  try {
+    const existing = await db.getAsync('SELECT * FROM products WHERE id = ?', [productId]);
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'المنتج غير موجود' });
+    }
+
+    const oldStatus = existing.status || 'active';
+
+    await db.runAsync(
+      `UPDATE products 
+       SET status = ?, status_note = ?, status_updated_at = CURRENT_TIMESTAMP 
+       WHERE id = ?`,
+      [status, reason, productId]
+    );
+
+    try {
+      await db.runAsync(
+        `INSERT INTO status_change_logs (entity_type, entity_id, old_status, new_status, reason, user_id, user_name)
+         VALUES ('product', ?, ?, ?, ?, ?, ?)`,
+        [productId, oldStatus, status, reason, req.user?.id || null, req.user?.name || 'المدير العام']
+      );
+    } catch (logErr) {
+      console.warn('Could not write status log:', logErr);
+    }
+
+    const updated = await db.getAsync('SELECT * FROM products WHERE id = ?', [productId]);
+    res.json({
+      success: true,
+      message: status === 'active' ? 'تم تنشيط المنتج بنجاح' : 'تم تحويل المنتج إلى غير نشط بنجاح',
+      product: updated
+    });
+  } catch (err) {
+    console.error('Error changing product status:', err);
+    res.status(500).json({ success: false, message: 'خطأ في تحديث حالة المنتج' });
+  }
+});
+
+// POST /api/products/bulk-price-update (Admin or Action Token)
+router.post('/bulk-price-update', verifyToken, requireAdminOrActionToken, async (req, res) => {
+  const {
+    target_type = 'selected', // 'single' | 'selected' | 'category' | 'department' | 'all'
+    product_ids = [],
+    category,
+    department,
+    apply_to = 'both', // 'retail' | 'wholesale' | 'both'
+    adjustment_method = 'percentage', // 'percentage' | 'fixed' | 'set_price'
+    adjustment_value = 0,
+    rounding = 'none', // 'none' | 'integer' | 'round_5' | 'round_10'
+    reason = ''
+  } = req.body;
+
+  try {
+    let query = 'SELECT * FROM products WHERE 1=1';
+    const params = [];
+
+    if (target_type === 'single' || target_type === 'selected') {
+      if (!product_ids || !product_ids.length) {
+        return res.status(400).json({ success: false, message: 'يرجى تحديد المنتجات المراد تعديل أسعارها' });
+      }
+      query += ` AND id IN (${product_ids.map(() => '?').join(',')})`;
+      params.push(...product_ids);
+    } else if (target_type === 'category' && category && category !== 'all') {
+      query += ' AND category = ?';
+      params.push(category);
+    } else if (target_type === 'department' && department && department !== 'all') {
+      query += ' AND department = ?';
+      params.push(department);
+    }
+
+    const targetProducts = await db.allAsync(query, params);
+    if (!targetProducts.length) {
+      return res.status(400).json({ success: false, message: 'لم يتم العثور على منتجات مطابقة للتعديل' });
+    }
+
+    const batchId = `BATCH-${Date.now()}`;
+    const roundPrice = (price) => {
+      if (rounding === 'integer') return Math.round(price);
+      if (rounding === 'round_5') return Math.round(price / 5) * 5;
+      if (rounding === 'round_10') return Math.round(price / 10) * 10;
+      return Math.round(price * 100) / 100;
+    };
+
+    const val = Number(adjustment_value) || 0;
+    const calculateNewPrice = (oldPrice) => {
+      let p = oldPrice;
+      if (adjustment_method === 'percentage') {
+        p = oldPrice + (oldPrice * (val / 100));
+      } else if (adjustment_method === 'fixed') {
+        p = oldPrice + val;
+      } else if (adjustment_method === 'set_price') {
+        p = val;
+      }
+      return Math.max(0, roundPrice(p));
+    };
+
+    const updatedList = [];
+    for (const prod of targetProducts) {
+      const oldRetail = Number(prod.unit_price) || 0;
+      const oldWholesale = Number(prod.wholesale_price && prod.wholesale_price > 0 ? prod.wholesale_price : prod.unit_price);
+
+      let newRetail = oldRetail;
+      let newWholesale = oldWholesale;
+
+      if (apply_to === 'retail' || apply_to === 'both') {
+        newRetail = calculateNewPrice(oldRetail);
+      }
+      if (apply_to === 'wholesale' || apply_to === 'both') {
+        newWholesale = calculateNewPrice(oldWholesale);
+      }
+
+      await db.runAsync(
+        'UPDATE products SET unit_price = ?, wholesale_price = ? WHERE id = ?',
+        [newRetail, newWholesale, prod.id]
+      );
+
+      await db.runAsync(`
+        INSERT INTO product_price_history
+        (product_id, old_retail_price, new_retail_price, old_wholesale_price, new_wholesale_price, change_type, adjustment_method, change_value, reason, user_id, user_name, batch_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `, [
+        prod.id,
+        oldRetail,
+        newRetail,
+        oldWholesale,
+        newWholesale,
+        target_type,
+        adjustment_method,
+        val,
+        reason || 'تعديل أسعار جماعي',
+        req.user?.id || null,
+        req.user?.name || 'المدير العام',
+        batchId
+      ]);
+
+      updatedList.push({ id: prod.id, name: prod.name, oldRetail, newRetail, oldWholesale, newWholesale });
+    }
+
+    res.json({
+      success: true,
+      message: `تم تحديث أسعار ${updatedList.length} منتج بنجاح`,
+      batch_id: batchId,
+      updated_count: updatedList.length,
+      updated_products: updatedList
+    });
+  } catch (err) {
+    console.error('Error in bulk price update:', err);
+    res.status(500).json({ success: false, message: 'فشل في تحديث الأسعار الجماعي' });
+  }
+});
+
+// GET /api/products/price-history (Admin or authorized)
+router.get('/price-history', verifyToken, async (req, res) => {
+  try {
+    const { product_id, batch_id, limit = 150 } = req.query;
+    let query = `
+      SELECT h.*, p.name as product_name, p.code as product_code, p.category as product_category
+      FROM product_price_history h
+      JOIN products p ON h.product_id = p.id
+      WHERE 1=1
+    `;
+    const params = [];
+
+    if (product_id) {
+      query += ' AND h.product_id = ?';
+      params.push(product_id);
+    }
+    if (batch_id) {
+      query += ' AND h.batch_id = ?';
+      params.push(batch_id);
+    }
+
+    query += ' ORDER BY h.created_at DESC, h.id DESC LIMIT ?';
+    params.push(Number(limit));
+
+    const history = await db.allAsync(query, params);
+    res.json({ success: true, history });
+  } catch (err) {
+    console.error('Error fetching price history:', err);
+    res.status(500).json({ success: false, message: 'فشل في جلب سجل تعديلات الأسعار' });
+  }
+});
+
+// PUT /api/products/:id/discount (Admin sets temporary promotion)
+router.put('/:id/discount', verifyToken, requireAdmin, async (req, res) => {
+  const { discount_type, discount_value, discount_end_date } = req.body;
   const productId = req.params.id;
 
   try {
     await db.runAsync(
       `UPDATE products 
-       SET code = ?, name = ?, category = ?, unit = ?, unit_price = ?, stock_quantity = ?
+       SET discount_type = ?, discount_value = ?, discount_end_date = ?
        WHERE id = ?`,
-      [code.trim(), name.trim(), category || '', unit || 'قطعة', Number(unit_price), Number(stock_quantity), productId]
+      [
+        discount_type || null,
+        Number(discount_value) || 0,
+        discount_end_date || null,
+        productId
+      ]
     );
 
-    const product = await db.getAsync('SELECT * FROM products WHERE id = ?', [productId]);
-    res.json({ success: true, message: 'تم تعديل المنتج بنجاح', product });
+    const updated = await db.getAsync('SELECT * FROM products WHERE id = ?', [productId]);
+    res.json({ success: true, message: 'تم تحديث خصم المنتج بنجاح', product: updated });
   } catch (err) {
-    res.status(500).json({ success: false, message: 'خطأ في تعديل المنتج' });
+    res.status(500).json({ success: false, message: 'خطأ في تحديث الخصم' });
+  }
+});
+
+// GET /api/products/:id/serials (Get all serials for a product with optional status / warehouse filter)
+router.get('/:id/serials', verifyToken, async (req, res) => {
+  const productId = req.params.id;
+  const { status, warehouse } = req.query;
+  try {
+    let query = `
+      SELECT ps.*, 
+             inv.invoice_number as sold_invoice_number,
+             c.name as customer_name
+      FROM product_serials ps
+      LEFT JOIN invoices inv ON ps.sold_invoice_id = inv.id
+      LEFT JOIN customers c ON inv.customer_id = c.id
+      WHERE ps.product_id = ?
+    `;
+    const params = [productId];
+
+    if (status) {
+      query += ` AND ps.status = ?`;
+      params.push(status);
+    }
+    if (warehouse) {
+      if (warehouse === 'main') {
+        query += ` AND (ps.warehouse = 'main' OR ps.warehouse IS NULL)`;
+      } else {
+        query += ` AND ps.warehouse = ?`;
+        params.push(warehouse);
+      }
+    }
+
+    query += ` ORDER BY ps.id ASC`;
+
+    const serials = await db.allAsync(query, params);
+
+    res.json({ success: true, serials });
+  } catch (err) {
+    res.status(500).json({ success: false, message: 'خطأ في جلب سيريالات المنتج' });
   }
 });
 
 // DELETE /api/products/:id (Admin only)
-router.delete('/:id', verifyToken, requireAdmin, async (req, res) => {
+router.delete('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
   const productId = req.params.id;
   try {
     // Check if product is linked to invoices or trips
@@ -71,6 +549,7 @@ router.delete('/:id', verifyToken, requireAdmin, async (req, res) => {
       return res.status(400).json({ success: false, message: 'لا يمكن حذف المنتج لأنه مرتبط بفواتير سابقة' });
     }
 
+    await db.runAsync('DELETE FROM product_bundle_items WHERE bundle_id = ? OR product_id = ?', [productId, productId]);
     await db.runAsync('DELETE FROM products WHERE id = ?', [productId]);
     res.json({ success: true, message: 'تم حذف المنتج بنجاح' });
   } catch (err) {
@@ -80,7 +559,7 @@ router.delete('/:id', verifyToken, requireAdmin, async (req, res) => {
 
 // POST /api/products/:id/adjust-stock (Admin only)
 router.post('/:id/adjust-stock', verifyToken, requireAdmin, async (req, res) => {
-  const { adjustment, reason } = req.body; // adjustment can be positive or negative
+  const { adjustment, reason, warehouse = 'main' } = req.body; // adjustment can be positive or negative
   const productId = req.params.id;
 
   try {
@@ -89,17 +568,143 @@ router.post('/:id/adjust-stock', verifyToken, requireAdmin, async (req, res) => 
       return res.status(404).json({ success: false, message: 'المنتج غير موجود' });
     }
 
-    const newStock = product.stock_quantity + Number(adjustment);
+    const targetWh = warehouse === 'side' ? 'side' : 'main';
+    const currentQty = targetWh === 'main' ? Number(product.stock_quantity) : Number(product.side_stock_quantity);
+    const newStock = currentQty + Number(adjustment);
+
     if (newStock < 0) {
       return res.status(400).json({ success: false, message: 'الكمية المطلوبة تتجاوز الرصيد المتاح' });
     }
 
-    await db.runAsync('UPDATE products SET stock_quantity = ? WHERE id = ?', [newStock, productId]);
-    const updated = await db.getAsync('SELECT * FROM products WHERE id = ?', [productId]);
+    if (targetWh === 'main') {
+      await db.runAsync('UPDATE products SET stock_quantity = ? WHERE id = ?', [newStock, productId]);
+    } else {
+      await db.runAsync('UPDATE products SET side_stock_quantity = ? WHERE id = ?', [newStock, productId]);
+    }
 
-    res.json({ success: true, message: 'تم تعديل رصيد المخزن بنجاح', product: updated });
+    // Log in inventory_transfers
+    try {
+      const dateStr = new Date().toISOString().slice(2, 10).replace(/-/g, '');
+      const randNum = Math.floor(1000 + Math.random() * 9000);
+      await db.runAsync(`
+        INSERT INTO inventory_transfers 
+        (transfer_number, product_id, from_warehouse, to_warehouse, quantity, transfer_type, notes, user_id)
+        VALUES (?, ?, ?, ?, ?, 'adjustment', ?, ?)
+      `, [
+        `ADJ-${dateStr}-${randNum}`, 
+        productId, 
+        Number(adjustment) < 0 ? targetWh : 'adjustment', 
+        Number(adjustment) > 0 ? targetWh : 'adjustment', 
+        Math.abs(Number(adjustment)), 
+        reason || 'تسوية رصيد', 
+        req.user?.id || 1
+      ]);
+    } catch (e) {}
+
+    const updated = await db.getAsync('SELECT * FROM products WHERE id = ?', [productId]);
+    res.json({ success: true, message: `تم تعديل رصيد ${targetWh === 'main' ? 'المقر الرئيسي' : 'المخزن الجانبي'} بنجاح`, product: updated });
   } catch (err) {
     res.status(500).json({ success: false, message: 'خطأ في تعديل الرصيد' });
+  }
+});
+
+
+// GET /api/products/serial-lookup/:serial - Fast lookup for cashier / returns
+router.get('/serial-lookup/:serial', verifyToken, async (req, res) => {
+  try {
+    const serial = (req.params.serial || '').trim();
+    if (!serial) {
+      return res.status(400).json({ success: false, message: 'يرجى إدخال رقم السيريال' });
+    }
+
+    const serialRecord = await db.getAsync(`
+      SELECT ps.*, 
+             p.name as product_name, p.code as product_code, p.unit_price, p.stock_quantity, p.side_stock_quantity, p.has_serial,
+             inv.invoice_number as sold_invoice_number, inv.created_at as sold_at,
+             c.name as customer_name
+      FROM product_serials ps
+      JOIN products p ON ps.product_id = p.id
+      LEFT JOIN invoices inv ON ps.sold_invoice_id = inv.id
+      LEFT JOIN customers c ON inv.customer_id = c.id
+      WHERE ps.serial_number = ?
+    `, [serial]);
+
+    if (!serialRecord) {
+      return res.status(404).json({ success: false, message: 'السيريال غير موجود بالنظام' });
+    }
+
+    res.json({ success: true, serial: serialRecord });
+  } catch (err) {
+    console.error('Serial lookup error:', err);
+    res.status(500).json({ success: false, message: 'خطأ أثناء البحث عن السيريال' });
+  }
+});
+
+// Helper: Calculate EAN-13 checksum
+function computeEAN13(base12) {
+  let sum = 0;
+  for (let i = 0; i < 12; i++) {
+    const d = parseInt(base12[i], 10) || 0;
+    sum += (i % 2 === 0) ? d : d * 3;
+  }
+  const check = (10 - (sum % 10)) % 10;
+  return `${base12}${check}`;
+}
+
+async function getNextUniqueBarcode() {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    // Prefix 200 (internal store) + 9 random digits
+    const randPart = Math.floor(100000000 + Math.random() * 900000000).toString();
+    const candidate12 = `200${randPart}`;
+    const candidate13 = computeEAN13(candidate12);
+
+    const exists = await db.getAsync('SELECT id FROM products WHERE barcode = ?', [candidate13]);
+    if (!exists) {
+      return candidate13;
+    }
+  }
+  // Fallback to timestamp based
+  const ts = Date.now().toString().slice(-9);
+  return computeEAN13(`200${ts}`);
+}
+
+// GET /api/products/generate-barcode - Generate a guaranteed unique 13-digit barcode
+router.get('/generate-barcode', verifyToken, async (req, res) => {
+  try {
+    const barcode = await getNextUniqueBarcode();
+    res.json({ success: true, barcode });
+  } catch (err) {
+    console.error('Barcode generation error:', err);
+    res.status(500).json({ success: false, message: 'فشل في توليد الباركود' });
+  }
+});
+
+// POST /api/products/batch-generate-barcodes - Auto-generate barcodes for all products missing one
+router.post('/batch-generate-barcodes', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    const missing = await db.allAsync(
+      "SELECT id, name, code FROM products WHERE barcode IS NULL OR TRIM(barcode) = ''"
+    );
+
+    if (!missing || missing.length === 0) {
+      return res.json({ success: true, message: 'جميع المنتجات تملك باركود بالفعل', count: 0 });
+    }
+
+    let updatedCount = 0;
+    for (const prod of missing) {
+      const barcode = await getNextUniqueBarcode();
+      await db.runAsync('UPDATE products SET barcode = ? WHERE id = ?', [barcode, prod.id]);
+      updatedCount++;
+    }
+
+    res.json({
+      success: true,
+      message: `تم توليد وتعيين باركود بنجاح لـ ${updatedCount} صنف`,
+      count: updatedCount
+    });
+  } catch (err) {
+    console.error('Batch barcode generation error:', err);
+    res.status(500).json({ success: false, message: 'فشل في التوليد الجماعي للباركود' });
   }
 });
 

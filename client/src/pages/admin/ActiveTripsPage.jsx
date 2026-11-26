@@ -1,9 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import { api, socket } from '../../services/api';
-import LiveTrackingModal from '../../components/LiveTrackingModal';
-import GoogleMapsKeyModal from '../../components/GoogleMapsKeyModal';
+import MultiRepActiveTripsMap from '../../components/tracking/MultiRepActiveTripsMap';
 import { 
-  Truck, Navigation, RefreshCw, Package, ArrowRight, Lock, Key 
+  Truck, Navigation, RefreshCw, Package, ArrowRight, CheckCircle2,
+  MapPin, Map, Compass, Radio
 } from 'lucide-react';
 
 function formatTimeSafe(dateVal) {
@@ -21,15 +21,22 @@ function formatTimeSafe(dateVal) {
 export default function ActiveTripsPage({ setActiveTab }) {
   const [trips, setTrips] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [selectedTripForModal, setSelectedTripForModal] = useState(null);
-  const [showKeyModal, setShowKeyModal] = useState(false);
   const [filter, setFilter] = useState('all'); // all, in_progress, pending_start, returned
+  const [showMap, setShowMap] = useState(true);
+  const [selectedTripId, setSelectedTripId] = useState(null);
+  const [storeSettings, setStoreSettings] = useState(null);
 
   const loadTrips = async () => {
     try {
-      const res = await api.getActiveTrips();
+      const [res, storeRes] = await Promise.all([
+        api.getActiveTrips(),
+        api.getStoreSettings().catch(() => null)
+      ]);
       if (res.success) {
         setTrips(res.trips || []);
+      }
+      if (storeRes && (storeRes.store || storeRes.settings)) {
+        setStoreSettings(storeRes.store || storeRes.settings);
       }
     } catch (err) {
       console.error(err);
@@ -48,33 +55,11 @@ export default function ActiveTripsPage({ setActiveTab }) {
     socket.on('rep-returned-to-base', onTripChange);
     socket.on('trip-settled', onTripChange);
 
-    // Update real-time rep coordinates in the trip cards
-    function onLocationUpdate(data) {
-      if (!data) return;
-      setTrips((prevTrips) =>
-        prevTrips.map((t) => {
-          if (t.rep_id === data.rep_id) {
-            return {
-              ...t,
-              current_lat: data.latitude,
-              current_lng: data.longitude,
-              speed: data.speed,
-              last_active: data.timestamp
-            };
-          }
-          return t;
-        })
-      );
-    }
-
-    socket.on('rep-location-update', onLocationUpdate);
-
     return () => {
       socket.off('trip-dispatched', onTripChange);
       socket.off('trip-started', onTripChange);
       socket.off('rep-returned-to-base', onTripChange);
       socket.off('trip-settled', onTripChange);
-      socket.off('rep-location-update', onLocationUpdate);
     };
   }, []);
 
@@ -101,12 +86,26 @@ export default function ActiveTripsPage({ setActiveTab }) {
               </span>
             </div>
             <p className="text-xs text-slate-500">
-              مراقبة خروج المناديب للميدان وبث المتابعة الحية على خريطة Google Maps
+              متابعة حالة رحلات المناديب النشطة وتوزيع العهدة والفواتير
             </p>
           </div>
         </div>
 
         <div className="flex items-center gap-2">
+          {/* Toggle Map View Button */}
+          <button
+            type="button"
+            onClick={() => setShowMap(prev => !prev)}
+            className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer border ${
+              showMap
+                ? 'bg-blue-600 text-white border-blue-500 shadow-md shadow-blue-500/20'
+                : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-200'
+            }`}
+          >
+            <Radio className={`w-3.5 h-3.5 ${showMap ? 'text-white animate-pulse' : 'text-blue-600'}`} />
+            <span>{showMap ? 'إخفاء الخريطة' : 'خريطة المناديب لايف'}</span>
+          </button>
+
           {setActiveTab && (
             <button
               onClick={() => setActiveTab('dispatch')}
@@ -118,15 +117,6 @@ export default function ActiveTripsPage({ setActiveTab }) {
           )}
 
           <button
-            onClick={() => setShowKeyModal(true)}
-            className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shadow-xs"
-            title="إعداد وتفعيل مفتاح Google Maps API الرسمي"
-          >
-            <Key className="w-3.5 h-3.5 text-blue-600" />
-            <span className="hidden sm:inline">إعدادات Google API</span>
-          </button>
-
-          <button
             onClick={loadTrips}
             className="p-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl transition-colors cursor-pointer text-xs"
             title="تحديث القائمة"
@@ -135,6 +125,20 @@ export default function ActiveTripsPage({ setActiveTab }) {
           </button>
         </div>
       </div>
+
+      {/* Live Multi-Rep Fleet Map */}
+      {showMap && (
+        <div className="animate-in fade-in zoom-in-95 duration-200">
+          <MultiRepActiveTripsMap
+            trips={filteredTrips}
+            selectedTripId={selectedTripId}
+            onSelectTrip={(t) => setSelectedTripId(t.id)}
+            storeSettings={storeSettings}
+            height="460px"
+            onRefresh={loadTrips}
+          />
+        </div>
+      )}
 
       {/* Filter Tabs */}
       <div className="flex flex-wrap items-center gap-2 bg-slate-200/60 p-1.5 rounded-2xl w-fit text-xs font-bold">
@@ -274,30 +278,36 @@ export default function ActiveTripsPage({ setActiveTab }) {
                   </div>
                 </div>
 
-                {/* Card Action Button */}
+                {/* Card Action / Status */}
                 <div className="pt-3 border-t border-slate-100 space-y-2">
-                  {isPending ? (
-                    <div className="p-3 bg-amber-50 border border-amber-200/80 rounded-2xl text-center space-y-1.5">
-                      <div className="flex items-center justify-center gap-1.5 text-xs text-amber-800 font-bold">
-                        <Lock className="w-3.5 h-3.5" />
-                        <span>زر المتابعة الحية معطل حالياً</span>
-                      </div>
-                      <p className="text-[11px] text-amber-700">
-                        سيتفعل زر المتابعة فور خروج المندوب وضغطه على "بدء الرحلة".
-                      </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedTripId(trip.id);
+                      if (!showMap) setShowMap(true);
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
+                    className="w-full py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200/80 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <MapPin className="w-3.5 h-3.5 text-indigo-600" />
+                    <span>تحديد مكان المندوب على الخريطة</span>
+                  </button>
+
+                  {isPending && (
+                    <div className="p-3 bg-amber-50 border border-amber-200/80 rounded-2xl text-center">
+                      <span className="text-xs text-amber-800 font-bold">
+                        ⏳ بانتظار خروج المندوب للميدان لبدء خط السير
+                      </span>
                     </div>
-                  ) : (
-                    <button
-                      onClick={() => setSelectedTripForModal(trip)}
-                      className={`w-full py-3 rounded-2xl text-xs font-black transition-all shadow-md flex items-center justify-center gap-2 cursor-pointer ${
-                        isInProgress
-                          ? 'bg-linear-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white shadow-emerald-500/25 active:scale-98 animate-pulse'
-                          : 'bg-blue-600 hover:bg-blue-700 text-white'
-                      }`}
-                    >
-                      <Navigation className="w-4 h-4" />
-                      <span>{isInProgress ? '🛰️ المتابعة الحية لايف (خريطة Google)' : '👁️ مراجعة مسار وخط سير الرحلة'}</span>
-                    </button>
+                  )}
+
+                  {isInProgress && (
+                    <div className="p-3 bg-emerald-50 border border-emerald-200/80 rounded-2xl text-center flex items-center justify-center gap-2">
+                      <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse"></span>
+                      <span className="text-xs text-emerald-800 font-bold">
+                        🚚 المندوب في الميدان لتوزيع العهدة وإصدار الفواتير
+                      </span>
+                    </div>
                   )}
 
                   {isReturned && setActiveTab && (
@@ -315,21 +325,6 @@ export default function ActiveTripsPage({ setActiveTab }) {
             );
           })}
         </div>
-      )}
-
-      {/* Live Tracking Modal Prompt */}
-      {selectedTripForModal && (
-        <LiveTrackingModal
-          trip={selectedTripForModal}
-          onClose={() => setSelectedTripForModal(null)}
-        />
-      )}
-
-      {/* Google Maps API Key Settings Modal */}
-      {showKeyModal && (
-        <GoogleMapsKeyModal
-          onClose={() => setShowKeyModal(false)}
-        />
       )}
     </div>
   );

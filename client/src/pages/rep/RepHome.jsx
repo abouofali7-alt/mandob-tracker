@@ -1,10 +1,41 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { api, socket } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 import { 
   Truck, Package, Navigation, ReceiptText, CheckCircle2, 
-  MapPin, Phone, Send, ExternalLink, ShieldCheck, ArrowRight, Play 
+  MapPin, Phone, Send, ExternalLink, ShieldCheck, ArrowRight, Play, Zap, Store, QrCode, Camera,
+  Wrench, Edit3, DollarSign, Sparkles, Clock, X, Check, AlertCircle, FileText,
+  Compass, Maximize2, Minimize2, ChevronDown, ChevronUp, RefreshCw, Navigation2,
+  Users, Percent, Star, CheckCircle
 } from 'lucide-react';
+import { calculateDrivingRoute, optimizeStopsSequence } from '../../services/routingService';
+import { getMapboxTokenSync, useMapboxToken } from '../../services/mapboxConfig';
+import MapboxProViewer from '../../components/tracking/MapboxProViewer';
+import QRScannerModal from '../../components/QRScannerModal';
+import DevicePublicHistoryCard from '../../components/DevicePublicHistoryCard';
+
+const getCategoryBadgeInfo = (category) => {
+  switch (category) {
+    case 'installation':
+      return { label: 'تركيب', icon: '🛠️', bg: 'bg-emerald-500/20 text-emerald-200 border-emerald-400/40' };
+    case 'setup':
+      return { label: 'تجهيزات', icon: '📦', bg: 'bg-purple-500/20 text-purple-200 border-purple-400/40' };
+    case 'inspection':
+      return { label: 'معاينات', icon: '🔍', bg: 'bg-amber-500/20 text-amber-200 border-amber-400/40' };
+    case 'maintenance':
+    default:
+      return { label: 'صيانة', icon: '🔧', bg: 'bg-blue-500/20 text-blue-200 border-blue-400/40' };
+  }
+};
+
+const MAINTENANCE_STATUS_MAP = {
+  received: { label: 'تم الاستلام', color: 'bg-blue-100 text-blue-800 border-blue-200' },
+  in_progress: { label: 'قيد الفحص والصيانة', color: 'bg-amber-100 text-amber-800 border-amber-200' },
+  waiting_parts: { label: 'بانتظار قطع غيار', color: 'bg-purple-100 text-purple-800 border-purple-200' },
+  repaired: { label: 'تم الإصلاح بنجاح', color: 'bg-emerald-100 text-emerald-800 border-emerald-200' },
+  delivered: { label: 'تم التسليم للعميل', color: 'bg-green-100 text-green-800 border-green-200' },
+  unrepairable: { label: 'تعذر الإصلاح', color: 'bg-rose-100 text-rose-800 border-rose-200' }
+};
 
 export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
   const { user } = useAuth();
@@ -12,11 +43,165 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
   const [custody, setCustody] = useState([]);
   const [assignedCustomers, setAssignedCustomers] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [isTracking, setIsTracking] = useState(true);
-  const [currentCoords, setCurrentCoords] = useState(null);
-  const [wakeLockActive, setWakeLockActive] = useState(false);
   const [actionMsg, setActionMsg] = useState('');
   const [startingTrip, setStartingTrip] = useState(false);
+  const [storeSettings, setStoreSettings] = useState(null);
+  const [isScannerOpen, setIsScannerOpen] = useState(false);
+  const [inspectedSerial, setInspectedSerial] = useState(null);
+
+  // In-App Interactive Navigation & Map States
+  const [showInAppMap, setShowInAppMap] = useState(true);
+  const [isMapExpanded, setIsMapExpanded] = useState(false);
+  const [targetStop, setTargetStop] = useState(null);
+  const [navRouteData, setNavRouteData] = useState(null);
+  const [trailCoords, setTrailCoords] = useState([]);
+  const [liveCoords, setLiveCoords] = useState(null);
+  const [isCalculatingRoute, setIsCalculatingRoute] = useState(false);
+  const mapboxToken = useMapboxToken();
+  const routeRequestIdRef = useRef(0);
+  const tripDataRef = useRef(tripData);
+  const storeSettingsRef = useRef(storeSettings);
+  useEffect(() => {
+    tripDataRef.current = tripData;
+  }, [tripData]);
+  useEffect(() => {
+    storeSettingsRef.current = storeSettings;
+  }, [storeSettings]);
+
+  // Maintenance Edit & Fee Change States
+  const [isEditMaintenanceOpen, setIsEditMaintenanceOpen] = useState(false);
+  const [mDeviceModel, setMDeviceModel] = useState('');
+  const [mSerialNumber, setMSerialNumber] = useState('');
+  const [mStatus, setMStatus] = useState('in_progress');
+  const [mTechNotes, setMTechNotes] = useState('');
+  const [savingMaintenance, setSavingMaintenance] = useState(false);
+
+  const [isRequestFeeOpen, setIsRequestFeeOpen] = useState(false);
+  const [requestedFeeInput, setRequestedFeeInput] = useState('');
+  const [feeReasonInput, setFeeReasonInput] = useState('');
+  const [sendingFeeRequest, setSendingFeeRequest] = useState(false);
+  const [feeRequestId, setFeeRequestId] = useState(null);
+  const [feeStatus, setFeeStatus] = useState('none'); // 'none' | 'pending' | 'approved' | 'modified' | 'rejected'
+  const [feeStatusMsg, setFeeStatusMsg] = useState('');
+
+  // 1. Calculate Route To Customer Stop or HQ
+  const calculateRouteToCustomer = useCallback(async (origin, stop) => {
+    if (!origin || !stop) return;
+    const reqId = ++routeRequestIdRef.current;
+    setIsCalculatingRoute(true);
+    setTargetStop(stop);
+
+    try {
+      const tokenToUse = mapboxToken || getMapboxTokenSync();
+      const routeRes = await calculateDrivingRoute(origin, stop, tokenToUse);
+      if (reqId === routeRequestIdRef.current && routeRes) {
+        setNavRouteData({
+          ...routeRes,
+          targetCustomerName: stop.business_name || stop.customer_name
+        });
+      }
+    } catch (err) {
+      console.error('Error calculating rep driving route:', err);
+    } finally {
+      if (reqId === routeRequestIdRef.current) {
+        setIsCalculatingRoute(false);
+      }
+    }
+  }, [mapboxToken]);
+
+  // 2. Load Trip Trail & Synchronize Map Navigation
+  const loadTripTrail = async (tripId, currentPos = null) => {
+    try {
+      const res = await api.getTripTrail(tripId);
+      if (res.success) {
+        if (res.store) {
+          const s = res.store;
+          setStoreSettings({
+            lat: parseFloat(s.lat || s.store_lat || 29.942386),
+            lng: parseFloat(s.lng || s.store_lng || 30.917492),
+            name: s.name || s.store_name || 'المقر الرئيسي / المخزن العام',
+            address: s.address || s.store_address || 'المقر الرئيسي',
+            phone: s.phone || s.store_phone || ''
+          });
+        }
+        // Blue trail line disabled per user request
+        setTrailCoords([]);
+
+        const stops = res.stops || [];
+        if (stops.length > 0) {
+          setAssignedCustomers(prev => {
+            const prevMap = new Map((prev || []).map(p => [p.customer_id || p.id, p]));
+            return stops.map(s => {
+              const old = prevMap.get(s.customer_id || s.id);
+              return old ? { ...old, ...s } : s;
+            });
+          });
+        }
+
+        const effectiveStore = res.store || storeSettings;
+        const origin = currentPos || (liveCoords ? { lat: liveCoords.lat, lng: liveCoords.lng } : (user?.current_lat ? { lat: Number(user.current_lat), lng: Number(user.current_lng) } : (effectiveStore?.lat ? { lat: Number(effectiveStore.lat), lng: Number(effectiveStore.lng) } : null)));
+
+        // Auto target first pending stop
+        const stopsList = stops.length > 0 ? stops : assignedCustomers;
+        const pending = stopsList.find(c => c.delivery_status !== 'delivered');
+        if (pending) {
+          setTargetStop(pending);
+          if (origin) {
+            calculateRouteToCustomer(origin, pending);
+          }
+        } else if (stopsList.length > 0 && effectiveStore?.lat && effectiveStore?.lng && origin) {
+          const hqStop = {
+            id: 'store-hq-return',
+            business_name: effectiveStore.name || 'المقر الرئيسي للمتجر',
+            customer_name: effectiveStore.address || 'المقر الرئيسي (تسوية العهدة)',
+            latitude: Number(effectiveStore.lat),
+            longitude: Number(effectiveStore.lng),
+            phone: effectiveStore.phone || '',
+            isHqReturn: true
+          };
+          setTargetStop(hqStop);
+          calculateRouteToCustomer(origin, hqStop);
+        }
+      }
+    } catch (e) {
+      console.warn('Error loading rep trip trail:', e);
+    }
+  };
+
+  const handleNavigateToCustomer = (stop) => {
+    setShowInAppMap(true);
+    setTargetStop(stop);
+    const origin = liveCoords || (user?.current_lat ? { lat: Number(user.current_lat), lng: Number(user.current_lng) } : (storeSettings?.lat ? { lat: Number(storeSettings.lat), lng: Number(storeSettings.lng) } : null));
+    if (origin) {
+      calculateRouteToCustomer(origin, stop);
+    }
+    const mapElem = document.getElementById('in-app-rep-map');
+    if (mapElem) {
+      mapElem.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  };
+
+  const handleRouteToHq = () => {
+    if (!storeSettings || !storeSettings.lat || !storeSettings.lng) {
+      alert('لم يتم تحديد موقع المقر الرئيسي بالمتجر بعد');
+      return;
+    }
+    const hqStop = {
+      id: 'store-hq-return',
+      business_name: storeSettings.name || 'المقر الرئيسي للمتجر',
+      customer_name: storeSettings.address || 'المقر الرئيسي (تسوية العهدة)',
+      latitude: Number(storeSettings.lat),
+      longitude: Number(storeSettings.lng),
+      phone: storeSettings.phone || '',
+      isHqReturn: true
+    };
+    handleNavigateToCustomer(hqStop);
+  };
+
+  const handleRerouteNeeded = useCallback((currentCoords) => {
+    if (!targetStop) return;
+    calculateRouteToCustomer(currentCoords, targetStop);
+  }, [targetStop, calculateRouteToCustomer]);
 
   const loadMyTrip = async () => {
     try {
@@ -25,6 +210,9 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
         setTripData(res.trip);
         setCustody(res.custody || []);
         setAssignedCustomers(res.assigned_customers || []);
+        if (res.trip?.id) {
+          loadTripTrail(res.trip.id);
+        }
       }
     } catch (err) {
       console.error(err);
@@ -33,14 +221,49 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
     }
   };
 
+  const loadStoreSettings = async () => {
+    try {
+      const res = await api.getStoreSettings();
+      if (res && res.success && (res.store || res.settings)) {
+        const raw = res.store || res.settings;
+        setStoreSettings({
+          lat: parseFloat(raw.lat || raw.store_lat || 29.942386),
+          lng: parseFloat(raw.lng || raw.store_lng || 30.917492),
+          name: raw.name || raw.store_name || 'المقر الرئيسي / المخزن العام',
+          address: raw.address || raw.store_address || 'المقر الرئيسي',
+          phone: raw.phone || raw.store_phone || ''
+        });
+      }
+    } catch (e) {
+      console.error('Failed to load store settings:', e);
+    }
+  };
+
   const handleStartTrip = async () => {
     if (!tripData) return;
     setStartingTrip(true);
     try {
-      const res = await api.startTrip(tripData.id);
+      // Get current GPS coords if available
+      let startCoords = null;
+      if (navigator.geolocation) {
+        try {
+          const pos = await new Promise((resolve) => {
+            navigator.geolocation.getCurrentPosition(resolve, () => resolve(null), { timeout: 3500, enableHighAccuracy: true });
+          });
+          if (pos && pos.coords) {
+            startCoords = { latitude: pos.coords.latitude, longitude: pos.coords.longitude };
+          }
+        } catch (e) {}
+      }
+
+      const res = await api.startTrip(tripData.id, startCoords);
       if (res.success) {
-        setActionMsg('🚀 تم بدء الرحلة بنجاح! بدأ تتبع الـ GPS وتفعلت المتابعة المباشرة للإدارة.');
+        setActionMsg('🚀 تم بدء الرحلة بنجاح! تم تسجيل خروجك للميدان وتفعيل إصدار الفواتير والملاحة.');
+        setShowInAppMap(true);
         await loadMyTrip();
+        if (tripData?.id) {
+          await loadTripTrail(tripData.id, startCoords ? { lat: startCoords.latitude, lng: startCoords.longitude } : null);
+        }
       }
     } catch (err) {
       alert(err.message || 'فشل في بدء الرحلة');
@@ -49,65 +272,246 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
     }
   };
 
+  const openEditMaintenance = () => {
+    if (!tripData) return;
+    setMDeviceModel(tripData.device_model || '');
+    setMSerialNumber(tripData.serial_number || '');
+    setMStatus(tripData.maintenance_status || 'in_progress');
+    setMTechNotes(tripData.technician_notes || '');
+    setIsEditMaintenanceOpen(true);
+  };
+
+  const handleSaveMaintenance = async (e) => {
+    e.preventDefault();
+    if (!tripData) return;
+    setSavingMaintenance(true);
+    try {
+      const res = await api.updateTripMaintenance(tripData.id, {
+        device_model: mDeviceModel,
+        serial_number: mSerialNumber,
+        maintenance_status: mStatus,
+        technician_notes: mTechNotes
+      });
+      if (res.success) {
+        setTripData(prev => ({
+          ...prev,
+          device_model: mDeviceModel,
+          serial_number: mSerialNumber,
+          maintenance_status: mStatus,
+          technician_notes: mTechNotes
+        }));
+        setIsEditMaintenanceOpen(false);
+        setActionMsg('✅ تم حفظ وتحديث تقرير ومواصفات الصيانة بنجاح');
+        setTimeout(() => setActionMsg(''), 4000);
+      }
+    } catch (err) {
+      alert(err.message || 'فشل في حفظ بيانات الصيانة');
+    } finally {
+      setSavingMaintenance(false);
+    }
+  };
+
+  const handlePrepareTrip = async () => {
+    if (!tripData) return;
+    if (!window.confirm('هل أنت متأكد من إتمام وتجهيز أمر الشغل وإرساله لمراجعة واعتماد الإدارة؟\nسيتم تحويل حالة الأمر إلى (مجهز) مع إمكانية استمرار التعديل لحين اعتماد المدير.')) return;
+    try {
+      const res = await api.prepareTrip(tripData.id);
+      if (res.success) {
+        setActionMsg('✨ تم تحويل أمر الشغل لحالة (مجهز) بنجاح وإرسال إشعار للمدير والزملاء!');
+        await loadMyTrip();
+      }
+    } catch (err) {
+      alert(err.message || 'فشل في إتمام وتجهيز أمر الشغل');
+    }
+  };
+
+  const openRequestFeeModal = () => {
+    if (!tripData) return;
+    setRequestedFeeInput(String(tripData.service_fee || 0));
+    setFeeReasonInput('');
+    setIsRequestFeeOpen(true);
+  };
+
+  const handleSendFeeRequest = async (e) => {
+    e.preventDefault();
+    const val = Number(requestedFeeInput);
+    if (isNaN(val) || val < 0) {
+      alert('يرجى إدخال سعر صيانة صالح');
+      return;
+    }
+    setSendingFeeRequest(true);
+    try {
+      const res = await api.requestFeeChange(tripData.id, {
+        requested_fee: val,
+        reason: feeReasonInput
+      });
+      if (res.success) {
+        setFeeRequestId(res.request_id);
+        setFeeStatus('pending');
+        setFeeStatusMsg(`تم إرسال طلب تعديل السعر إلى (${val} ج.م) للمدير وبانتظار موافقته...`);
+        setIsRequestFeeOpen(false);
+      }
+    } catch (err) {
+      alert(err.message || 'فشل في إرسال طلب تعديل السعر');
+    } finally {
+      setSendingFeeRequest(false);
+    }
+  };
+
   useEffect(() => {
     loadMyTrip();
+    loadStoreSettings();
 
     function onTripEvent() { loadMyTrip(); }
+    function onMaintenanceEvent(data) {
+      if (tripData && Number(data.tripId) === Number(tripData.id)) {
+        setTripData(prev => ({ ...prev, ...data.trip }));
+      }
+    }
+    function onFeeResponse(data) {
+      if (tripData && Number(data.trip_id) === Number(tripData.id)) {
+        if (data.status === 'approved') {
+          setFeeStatus('approved');
+          setTripData(prev => ({ ...prev, service_fee: data.approved_fee }));
+          setActionMsg(`🎉 وافق المدير على سعر الصيانة الجديد (${data.approved_fee} ج.م)!`);
+          setTimeout(() => setActionMsg(''), 5000);
+        } else if (data.status === 'modified') {
+          setFeeStatus('modified');
+          setTripData(prev => ({ ...prev, service_fee: data.approved_fee }));
+          setActionMsg(`⚡ اعتمد المدير سعر صيانة معدل (${data.approved_fee} ج.م) - ${data.admin_notes || ''}`);
+          setTimeout(() => setActionMsg(''), 5000);
+        } else if (data.status === 'rejected') {
+          setFeeStatus('rejected');
+          setActionMsg(`⚠️ رفض المدير تعديل السعر: ${data.admin_notes || 'الإبقاء على السعر المسجل'}`);
+          setTimeout(() => setActionMsg(''), 5000);
+        }
+      }
+    }
+
     socket.on('trip-dispatched', onTripEvent);
     socket.on('trip-settled', onTripEvent);
     socket.on('new-invoice', onTripEvent);
+    socket.on('trip-maintenance-updated', onMaintenanceEvent);
+    socket.on('fee-change-response', onFeeResponse);
 
     return () => {
       socket.off('trip-dispatched', onTripEvent);
       socket.off('trip-settled', onTripEvent);
       socket.off('new-invoice', onTripEvent);
+      socket.off('trip-maintenance-updated', onMaintenanceEvent);
+      socket.off('fee-change-response', onFeeResponse);
     };
-  }, []);
+  }, [tripData?.id]);
 
-  // Live GPS tracking mechanism
+  // --------------------------------------------------------------------------
+  // Real-Time Background GPS Tracking Engine with Accuracy & Stationary Filters
+  // --------------------------------------------------------------------------
+  const [gpsStatus, setGpsStatus] = useState({ active: false, accuracy: null, lastSent: null, error: null });
+  const lastSentCoordsRef = useRef(null);
+  const lastSentTimeRef = useRef(0);
+
   useEffect(() => {
-    if (!isTracking || !navigator.geolocation) return;
-
-    let wakeLockSentinel = null;
-
-    if ('wakeLock' in navigator) {
-      navigator.wakeLock.request('screen').then(lock => {
-        wakeLockSentinel = lock;
-        setWakeLockActive(true);
-      }).catch(() => {});
+    if (!navigator.geolocation) {
+      setGpsStatus({ active: false, accuracy: null, lastSent: null, error: 'المتصفح لا يدعم تحديد الموقع GPS' });
+      return;
     }
 
-    const watchId = navigator.geolocation.watchPosition(
-      (pos) => {
-        const { latitude, longitude, speed } = pos.coords;
-        setCurrentCoords({ lat: latitude, lng: longitude, speed: speed || 0 });
+    if (!tripData || (tripData.status !== 'in_progress' && tripData.status !== 'returned')) {
+      setGpsStatus({ active: false, accuracy: null, lastSent: null, error: null });
+      return;
+    }
 
-        if (socket.connected && user) {
-          socket.emit('send-location', {
-            rep_id: user.id,
+    const onPosSuccess = async (pos) => {
+      const { latitude, longitude, accuracy, speed, heading } = pos.coords;
+
+      // Filter out inaccurate readings (e.g. cellular approximations > 65m)
+      if (accuracy > 65) {
+        setGpsStatus(prev => ({ ...prev, accuracy: Math.round(accuracy) }));
+        return;
+      }
+
+      const now = Date.now();
+      const prev = lastSentCoordsRef.current;
+      const speedKmh = speed != null && speed > 0 ? Math.round(speed * 3.6) : 0;
+
+      // Stationary noise filter:
+      // If moved less than 6 meters and stationary (< 3km/h), don't spam server unless 40s passed
+      if (prev) {
+        const dLat = Math.abs(latitude - prev.latitude);
+        const dLng = Math.abs(longitude - prev.longitude);
+        const approxMeters = Math.hypot(dLat, dLng) * 111000;
+        const timeDiffSec = (now - lastSentTimeRef.current) / 1000;
+
+        if (approxMeters < 6 && speedKmh < 3 && timeDiffSec < 40) {
+          setGpsStatus(prevStatus => ({ ...prevStatus, active: true, accuracy: Math.round(accuracy) }));
+          return;
+        }
+      }
+
+      lastSentCoordsRef.current = { latitude, longitude };
+      lastSentTimeRef.current = now;
+
+      // Update live position firmly on rep map
+      const currentPos = {
+        lat: latitude,
+        lng: longitude,
+        speed: speedKmh,
+        heading: heading != null && !isNaN(heading) ? Math.round(heading) : null,
+        battery: null,
+        timestamp: new Date().toISOString()
+      };
+      setLiveCoords(currentPos);
+
+      const currentTrip = tripDataRef.current;
+
+      try {
+        let batteryLevel = null;
+        if (navigator.getBattery) {
+          try {
+            const b = await navigator.getBattery();
+            batteryLevel = Math.round(b.level * 100);
+          } catch (e) {}
+        }
+
+        if (currentTrip?.id) {
+          await api.sendRepLocationPing({
             latitude,
             longitude,
-            speed: speed || 0,
-            trip_id: tripData?.id || null
+            speed: speedKmh,
+            heading: heading != null && !isNaN(heading) ? Math.round(heading) : null,
+            battery: batteryLevel,
+            trip_id: currentTrip.id
           });
         }
-      },
+
+        setGpsStatus({
+          active: true,
+          accuracy: Math.round(accuracy),
+          lastSent: new Date().toLocaleTimeString('ar-EG'),
+          error: null
+        });
+      } catch (err) {
+        console.warn('Location ping error:', err);
+      }
+    };
+
+    const watchId = navigator.geolocation.watchPosition(
+      onPosSuccess,
       (err) => {
-        console.warn('Geolocation watch error:', err.message);
+        console.warn('Geolocation error:', err);
+        setGpsStatus(prev => ({ ...prev, active: false, error: err.message }));
       },
       {
         enableHighAccuracy: true,
-        maximumAge: 5000,
+        maximumAge: 4000,
         timeout: 10000
       }
     );
 
     return () => {
       navigator.geolocation.clearWatch(watchId);
-      if (wakeLockSentinel) wakeLockSentinel.release();
-      setWakeLockActive(false);
     };
-  }, [isTracking, user, tripData]);
+  }, [tripData?.id, tripData?.status]);
 
   const handleReturnToBase = async () => {
     if (!tripData) return;
@@ -125,6 +529,23 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
     }
   };
 
+  const handleOptimizeStops = async () => {
+    if (assignedCustomers.length <= 1) return;
+    const currentLoc = user?.current_lat && user?.current_lng 
+      ? { lat: user.current_lat, lng: user.current_lng } 
+      : { lat: 30.0444, lng: 31.2357 };
+    const pending = assignedCustomers.filter(c => c.delivery_status !== 'delivered');
+    const delivered = assignedCustomers.filter(c => c.delivery_status === 'delivered');
+    try {
+      const sorted = await optimizeStopsSequence(currentLoc, pending);
+      setAssignedCustomers([...delivered, ...sorted]);
+      setActionMsg('⚡ تم إعادة ترتيب المحطات لتسليم الأقرب فالأقرب وتوفير الوقت!');
+      setTimeout(() => setActionMsg(''), 4000);
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
   const handleStartInvoiceForCustomer = (cust) => {
     if (onSelectCustomerForInvoice) {
       onSelectCustomerForInvoice(cust);
@@ -134,6 +555,30 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
 
   const totalGivenUnits = custody.reduce((sum, item) => sum + item.quantity_given, 0);
   const totalRemainingUnits = custody.reduce((sum, item) => sum + item.quantity_remaining, 0);
+
+  if (inspectedSerial) {
+    return (
+      <div className="max-w-xl mx-auto space-y-4 pb-20">
+        <DevicePublicHistoryCard
+          serial={inspectedSerial}
+          backLabel="رجوع لصفحة العهدة"
+          onBack={() => setInspectedSerial(null)}
+          onScanAnother={() => {
+            setInspectedSerial(null);
+            setIsScannerOpen(true);
+          }}
+        />
+        <QRScannerModal
+          isOpen={isScannerOpen}
+          onClose={() => setIsScannerOpen(false)}
+          onScan={(serial) => {
+            setIsScannerOpen(false);
+            setInspectedSerial(serial);
+          }}
+        />
+      </div>
+    );
+  }
 
   if (loading) {
     return (
@@ -154,6 +599,28 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
         </div>
       )}
 
+      {/* Prominent Device QR & Barcode Scanner Card for Reps */}
+      <div className="bg-gradient-to-r from-blue-700 via-indigo-700 to-blue-800 text-white rounded-3xl p-4 sm:p-5 shadow-lg border border-blue-400/20 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <div className="w-12 h-12 rounded-2xl bg-white/15 backdrop-blur-md flex items-center justify-center text-white shrink-0 shadow-inner">
+            <QrCode className="w-6 h-6" />
+          </div>
+          <div>
+            <div className="text-sm sm:text-base font-black">📷 فحص باركود / QR جهاز العميل</div>
+            <div className="text-xs text-blue-200">افحص سجل الصيانة والأعطال السابقة وقطع الغيار المستبدلة فورياً</div>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setIsScannerOpen(true)}
+          className="px-5 py-3 bg-white hover:bg-blue-50 text-blue-900 rounded-2xl text-xs sm:text-sm font-black shadow-md transition-all active:scale-95 flex items-center justify-center gap-2 cursor-pointer shrink-0"
+        >
+          <Camera className="w-4 h-4 text-blue-600" />
+          <span>مسح باركود الجهاز الآن</span>
+        </button>
+      </div>
+
       {/* Rep Status Hero Card */}
       <div className="bg-linear-to-br from-blue-600 via-blue-700 to-indigo-800 text-white rounded-3xl p-6 shadow-xl shadow-blue-500/15">
         <div className="flex items-center justify-between mb-4">
@@ -169,7 +636,11 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
 
           <span className={`text-xs px-3 py-1 rounded-full font-bold flex items-center gap-1.5 ${
             tripData
-              ? (tripData.status === 'pending_start'
+              ? (tripData.status === 'prepared'
+                  ? 'bg-purple-400/20 text-purple-200 border border-purple-400/40'
+                  : tripData.status === 'confirmed'
+                  ? 'bg-emerald-400/20 text-emerald-200 border border-emerald-400/40'
+                  : tripData.status === 'pending_start'
                   ? 'bg-amber-400/20 text-amber-300 border border-amber-400/30'
                   : (tripData.status === 'returned'
                       ? 'bg-blue-400/20 text-blue-300 border border-blue-400/30'
@@ -178,33 +649,117 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
           }`}>
             <span className={`w-2 h-2 rounded-full ${
               tripData 
-                ? (tripData.status === 'pending_start' ? 'bg-amber-400' : (tripData.status === 'returned' ? 'bg-blue-400' : 'bg-emerald-400 animate-pulse'))
+                ? (tripData.status === 'prepared' 
+                    ? 'bg-purple-400 animate-pulse' 
+                    : tripData.status === 'confirmed' 
+                    ? 'bg-emerald-400' 
+                    : tripData.status === 'pending_start' 
+                    ? 'bg-amber-400' 
+                    : (tripData.status === 'returned' ? 'bg-blue-400' : 'bg-emerald-400 animate-pulse'))
                 : 'bg-slate-400'
             }`}></span>
             <span>
               {tripData 
-                ? (tripData.status === 'pending_start' ? 'بانتظار خروجك وبدء الرحلة' : (tripData.status === 'returned' ? 'في طريق العودة للمقر' : 'في الميدان - رحلة نشطة'))
+                ? (tripData.status === 'prepared' 
+                    ? '✨ مجهز (بانتظار تأكيد المدير)' 
+                    : tripData.status === 'confirmed' 
+                    ? '✅ مؤكد ومعتمد' 
+                    : tripData.status === 'pending_start' 
+                    ? 'بانتظار خروجك وبدء الرحلة' 
+                    : (tripData.status === 'returned' ? 'في طريق العودة للمقر' : 'في الميدان - رحلة نشطة'))
                 : 'لا توجد رحلة حالياً'}
             </span>
           </span>
         </div>
 
-        {/* GPS Live Status Indicator */}
-        <div className="bg-black/20 rounded-2xl p-3 backdrop-blur-md flex items-center justify-between text-xs">
-          <div className="flex items-center gap-2">
-            <Navigation className={`w-4 h-4 ${tripData?.status === 'in_progress' ? 'text-emerald-400 animate-spin-slow' : 'text-slate-400'}`} />
-            <span>
-              {tripData?.status === 'in_progress'
-                ? (currentCoords ? `GPS مباشر متصل (${currentCoords.lat.toFixed(4)}, ${currentCoords.lng.toFixed(4)})` : 'جاري التقاط إشارة الأقمار الصناعية...')
-                : (tripData?.status === 'pending_start' ? 'التتبع في وضع الاستعداد حتى تبدأ الرحلة' : 'التتبع متوقف')}
-            </span>
+        {tripData && (
+          <div className="flex items-center gap-2 flex-wrap mt-3 pt-3 border-t border-white/10 text-xs">
+            {(() => {
+              const cat = getCategoryBadgeInfo(tripData.category);
+              return (
+                <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${cat.bg}`}>
+                  <span>{cat.icon}</span>
+                  <span>{cat.label}</span>
+                </span>
+              );
+            })()}
+            <span className="text-blue-200 font-mono">#أمر-{tripData.id}</span>
+
+            {/* Multiple Reps Team Badges */}
+            {tripData.assigned_reps && tripData.assigned_reps.length > 1 && (
+              <div className="flex items-center gap-1 flex-wrap">
+                <span className="text-white/70 text-[11px] flex items-center gap-1 mr-2">
+                  <Users className="w-3 h-3" />
+                  <span>الزملاء المشاركون:</span>
+                </span>
+                {tripData.assigned_reps.map(ar => (
+                  <span 
+                    key={ar.rep_id} 
+                    className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border ${
+                      ar.rep_id === user?.id ? 'bg-white/20 text-white border-white/30' : 'bg-black/20 text-blue-200 border-white/10'
+                    }`}
+                  >
+                    {ar.rep_name || ar.name} {ar.is_primary ? '⭐' : ''}
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
-          {wakeLockActive && (
-            <span className="text-[10px] bg-blue-500/40 px-2 py-0.5 rounded-full text-blue-100 font-mono">
-              الشاشة مفعلة
-            </span>
-          )}
-        </div>
+        )}
+
+        {/* Rep's Own Commission Card */}
+        {tripData?.my_commission && (
+          <div className="bg-emerald-500/20 border border-emerald-400/40 rounded-2xl p-3 flex items-center justify-between text-xs mt-3">
+            <div className="flex items-center gap-2">
+              <Percent className="w-4 h-4 text-emerald-300" />
+              <div>
+                <span className="font-bold text-emerald-100">عمولتك من هذا الأمر: </span>
+                <span className="font-black text-emerald-300 font-mono text-sm">
+                  {Number(tripData.my_commission.amount || 0).toFixed(2)} ج.م
+                </span>
+                <span className="text-[10px] text-emerald-200 mr-1.5">
+                  ({tripData.my_commission.commission_type === 'percent' ? `${tripData.my_commission.commission_value}% من إجمالي الأمر` : 'مبلغ ثابت'})
+                </span>
+              </div>
+            </div>
+            {tripData.my_commission.is_settled ? (
+              <span className="text-[10px] bg-emerald-400 text-emerald-950 font-black px-2 py-0.5 rounded-full">
+                تم الصرف للمحفظة ✓
+              </span>
+            ) : (
+              <span className="text-[10px] bg-amber-400/20 text-amber-200 border border-amber-400/40 font-bold px-2 py-0.5 rounded-full">
+                تُصرف عند تأكيد الأمر
+              </span>
+            )}
+          </div>
+        )}
+
+        {tripData?.status === 'in_progress' && (
+          <div className="bg-black/25 rounded-2xl p-3 backdrop-blur-md space-y-1.5 text-xs border border-white/10">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+                <span className="font-medium text-emerald-100">أنت الآن في الميدان لتوزيع العهدة وإصدار الفواتير</span>
+              </div>
+              <span className={`text-[10px] px-2 py-0.5 rounded-full font-mono font-bold ${
+                gpsStatus.active ? 'bg-emerald-500/30 text-emerald-200 border border-emerald-400/30' : 'bg-amber-500/30 text-amber-200'
+              }`}>
+                {gpsStatus.active ? (gpsStatus.accuracy ? `🛰️ GPS: ±${gpsStatus.accuracy}م` : '🛰️ GPS متصل') : 'جاري استقبال GPS...'}
+              </span>
+            </div>
+            {gpsStatus.lastSent && (
+              <div className="text-[10px] text-blue-200 flex items-center justify-between">
+                <span>تم إرسال إحداثية موقعك للإدارة: {gpsStatus.lastSent}</span>
+                <span className="text-emerald-300 font-bold">بث مباشر ✓</span>
+              </div>
+            )}
+            {gpsStatus.error && (
+              <div className="text-[10px] text-rose-300 font-bold">
+                ⚠️ تنبيه GPS: {gpsStatus.error} (يرجى السماح بالوصول للموقع)
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* START TRIP PROMPT BANNER FOR PENDING_START */}
@@ -217,7 +772,7 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
               </div>
               <div>
                 <h2 className="text-base font-bold">لديك رحلة وعهدة جديدة بانتظار الانطلاق!</h2>
-                <p className="text-amber-100 text-xs">اضغط على الزر أدناه عند خروجك الفعلي من المقر لبدء الرحلة وتفعيل تتبع الـ GPS</p>
+                <p className="text-amber-100 text-xs">اضغط على الزر أدناه عند خروجك الفعلي من المقر لبدء خط السير وتوزيع العهدة</p>
               </div>
             </div>
           </div>
@@ -235,6 +790,161 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
 
       {tripData ? (
         <div className="space-y-4">
+          {/* SECTION: LIVE IN-APP INTERACTIVE NAVIGATION MAP (خريطة الملاحة وخط السير الميداني) */}
+          <div id="in-app-rep-map" className={`bg-slate-900 text-white rounded-3xl p-4 sm:p-5 shadow-2xl border border-slate-700/80 space-y-3.5 transition-all ${isMapExpanded ? 'max-w-4xl -mx-2 sm:-mx-8' : ''}`}>
+            {/* Map Section Header */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-2xl bg-emerald-500/20 text-emerald-400 flex items-center justify-center border border-emerald-400/30">
+                  <Compass className="w-5 h-5 text-emerald-300 animate-pulse" />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2">
+                    <h3 className="font-bold text-sm sm:text-base">🗺️ خريطة الملاحة وخط السير الميداني</h3>
+                    <span className="text-[10px] bg-emerald-400/20 text-emerald-300 border border-emerald-400/30 px-2 py-0.5 rounded-full font-bold">
+                      ملاحة داخلية مباشرة
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    تابع موقعك ومسار شوارع المحطات فورياً دون الحاجة للخروج من الموقع
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setIsMapExpanded(!isMapExpanded)}
+                  className="p-2 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded-xl text-xs font-bold transition-all cursor-pointer border border-slate-700"
+                  title={isMapExpanded ? 'تصغير حجم الخريطة' : 'تكبير حجم الخريطة'}
+                >
+                  {isMapExpanded ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowInAppMap(!showInAppMap)}
+                  className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer border border-slate-700"
+                >
+                  <span>{showInAppMap ? 'إخفاء الخريطة' : 'عرض الخريطة'}</span>
+                  {showInAppMap ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                </button>
+              </div>
+            </div>
+
+            {showInAppMap && (
+              <>
+                {/* Quick Destination Switcher Pills */}
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-1 text-xs no-scrollbar">
+                  <span className="text-slate-400 text-[11px] shrink-0 font-medium">الوجهة المستهدفة:</span>
+                  {assignedCustomers.map((cust, idx) => {
+                    const isSelected = targetStop?.trip_customer_id === cust.trip_customer_id;
+                    const isDelivered = cust.delivery_status === 'delivered';
+                    return (
+                      <button
+                        key={cust.trip_customer_id || idx}
+                        type="button"
+                        onClick={() => handleNavigateToCustomer(cust)}
+                        className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all shrink-0 flex items-center gap-1.5 cursor-pointer border ${
+                          isSelected
+                            ? 'bg-emerald-600 text-white border-emerald-400 shadow-md shadow-emerald-600/30'
+                            : (isDelivered
+                                ? 'bg-slate-800/80 text-emerald-400 border-slate-700 hover:bg-slate-800'
+                                : 'bg-slate-800 text-slate-200 border-slate-700 hover:bg-slate-700 hover:text-white')
+                        }`}
+                      >
+                        <span>{isDelivered ? '✓' : `محطة ${idx + 1}:`}</span>
+                        <span className="max-w-[110px] truncate">{cust.business_name || cust.customer_name}</span>
+                      </button>
+                    );
+                  })}
+
+                  {storeSettings && storeSettings.lat && storeSettings.lng && (
+                    <button
+                      type="button"
+                      onClick={handleRouteToHq}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all shrink-0 flex items-center gap-1.5 cursor-pointer border ${
+                        targetStop?.isHqReturn
+                          ? 'bg-indigo-600 text-white border-indigo-400 shadow-md shadow-indigo-600/30'
+                          : 'bg-indigo-950/60 text-indigo-300 border-indigo-800 hover:bg-indigo-900'
+                      }`}
+                    >
+                      <span>🏢</span>
+                      <span>طريق العودة للمقر</span>
+                    </button>
+                  )}
+                </div>
+
+                {/* Mapbox Component View */}
+                <div className="relative rounded-2xl overflow-hidden border border-slate-800">
+                  <MapboxProViewer
+                    token={mapboxToken}
+                    liveCoords={liveCoords || (user?.current_lat ? { lat: Number(user.current_lat), lng: Number(user.current_lng), speed: 0, battery: 95 } : null)}
+                    trailCoords={trailCoords}
+                    navRouteData={navRouteData}
+                    stops={assignedCustomers}
+                    storeLocation={storeSettings}
+                    activeRepName={user?.name || 'أنا'}
+                    onSelectStop={handleNavigateToCustomer}
+                    onClearNavRoute={() => setNavRouteData(null)}
+                    onRerouteNeeded={handleRerouteNeeded}
+                    className={isMapExpanded ? 'h-[580px] w-full' : 'h-[420px] sm:h-[460px] w-full'}
+                  />
+                </div>
+
+                {/* Active Target Customer Quick Action HUD Card */}
+                {targetStop && (
+                  <div className="bg-slate-800/90 rounded-2xl p-3 border border-slate-700 flex flex-col sm:flex-row sm:items-center justify-between gap-3 animate-fade-in">
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-black text-emerald-400">
+                          {targetStop.isHqReturn ? '🏢 العودة للمقر:' : '🏪 المحطة المستهدفة حالياً:'}
+                        </span>
+                        <span className="text-xs font-bold text-white truncate">
+                          {targetStop.business_name || targetStop.customer_name}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-400 truncate">
+                        {targetStop.address || 'العنوان محدد على الخريطة'}
+                      </div>
+                      {navRouteData && (
+                        <div className="text-[11px] text-cyan-300 font-bold flex items-center gap-2 pt-0.5">
+                          <span>المسافة: {navRouteData.distanceFormatted}</span>
+                          <span>•</span>
+                          <span>الوصول: {navRouteData.etaFormatted} ({navRouteData.arrivalTime})</span>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      {targetStop.phone && (
+                        <a
+                          href={`tel:${targetStop.phone}`}
+                          className="px-3 py-2 bg-slate-700 hover:bg-slate-600 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors"
+                          title="اتصال هاتفي بالعميل"
+                        >
+                          <Phone className="w-3.5 h-3.5 text-emerald-400" />
+                          <span>اتصال</span>
+                        </a>
+                      )}
+
+                      {!targetStop.isHqReturn && targetStop.delivery_status !== 'delivered' && tripData.status === 'in_progress' && (
+                        <button
+                          type="button"
+                          onClick={() => handleStartInvoiceForCustomer(targetStop)}
+                          className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black shadow-md shadow-emerald-600/30 flex items-center gap-1.5 transition-all cursor-pointer active:scale-95"
+                        >
+                          <ReceiptText className="w-4 h-4" />
+                          <span>تسجيل تسليم وفاتورة 🧾</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+
           {/* Quick Stats Bar */}
           <div className="grid grid-cols-2 gap-3">
             <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs text-center">
@@ -247,6 +957,108 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
             </div>
           </div>
 
+          {/* SECTION: Maintenance Device & Work Order Details (Shown ONLY if order_type === 'service' or 'both') */}
+          {(tripData.order_type === 'service' || tripData.order_type === 'both') && (
+            <div className="bg-gradient-to-br from-indigo-950 via-slate-900 to-indigo-900 text-white rounded-3xl p-5 shadow-xl border border-indigo-500/30 space-y-4 animate-fade-in">
+              <div className="flex items-center justify-between border-b border-indigo-800/80 pb-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-10 h-10 rounded-2xl bg-indigo-500/30 text-indigo-300 flex items-center justify-center border border-indigo-400/30">
+                    <Wrench className="w-5 h-5 text-indigo-200" />
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <h3 className="font-bold text-sm sm:text-base">🛠️ جهاز الصيانة وأمر الشغل</h3>
+                      <span className="text-[10px] bg-indigo-400/20 text-indigo-200 border border-indigo-400/30 px-2 py-0.5 rounded-full font-bold">
+                        {tripData.order_type === 'both' ? 'بضاعة وصيانة' : 'صيانة فقط'}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-indigo-200">
+                      يمكنك تعديل مواصفات الجهاز والتقرير بحرية (وتعديل السعر بإذن المدير)
+                    </div>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={openEditMaintenance}
+                  className="px-3 py-1.5 bg-white/10 hover:bg-white/20 text-white rounded-xl text-xs font-bold border border-white/20 flex items-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <Edit3 className="w-3.5 h-3.5 text-indigo-300" />
+                  <span>تعديل المواصفات</span>
+                </button>
+              </div>
+
+              {/* Device Info Grid */}
+              <div className="grid grid-cols-2 gap-3 text-xs">
+                <div className="bg-white/5 p-3 rounded-2xl border border-white/10 space-y-1">
+                  <div className="text-indigo-200 text-[11px] font-bold">موديل الجهاز:</div>
+                  <div className="font-black text-white text-sm">
+                    {tripData.device_model || 'لم يحدد بعد'}
+                  </div>
+                </div>
+
+                <div className="bg-white/5 p-3 rounded-2xl border border-white/10 space-y-1">
+                  <div className="text-indigo-200 text-[11px] font-bold">الرقم التسلسلي (السيريال):</div>
+                  <div className="font-black text-amber-300 font-mono text-sm">
+                    {tripData.serial_number || 'غير مسجل'}
+                  </div>
+                </div>
+
+                <div className="col-span-2 bg-white/5 p-3 rounded-2xl border border-white/10 flex items-center justify-between">
+                  <div className="text-indigo-200 text-[11px] font-bold">حالة الصيانة الحالية:</div>
+                  <span className={`px-2.5 py-1 rounded-xl text-xs font-bold border ${
+                    (MAINTENANCE_STATUS_MAP[tripData.maintenance_status] || MAINTENANCE_STATUS_MAP.received).color
+                  }`}>
+                    {(MAINTENANCE_STATUS_MAP[tripData.maintenance_status] || MAINTENANCE_STATUS_MAP.received).label}
+                  </span>
+                </div>
+
+                {tripData.maintenance_notes && (
+                  <div className="col-span-2 bg-white/5 p-3 rounded-2xl border border-white/10 space-y-1">
+                    <div className="text-amber-300 text-[11px] font-bold">وصف عطل العميل:</div>
+                    <div className="text-slate-200 text-xs">{tripData.maintenance_notes}</div>
+                  </div>
+                )}
+
+                {tripData.technician_notes && (
+                  <div className="col-span-2 bg-indigo-500/20 p-3 rounded-2xl border border-indigo-400/30 space-y-1">
+                    <div className="text-emerald-300 text-[11px] font-bold flex items-center gap-1">
+                      <FileText className="w-3.5 h-3.5" />
+                      <span>تقرير الفني وملاحظات الإصلاح:</span>
+                    </div>
+                    <div className="text-white text-xs">{tripData.technician_notes}</div>
+                  </div>
+                )}
+              </div>
+
+              {/* Service Fee & Permission Box */}
+              <div className="bg-black/30 rounded-2xl p-3.5 border border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <div className="text-[11px] text-slate-300 font-medium">سعر ومصنعية الصيانة المحددة بأمر الشغل:</div>
+                  <div className="text-xl font-black font-mono text-emerald-400 mt-0.5">
+                    {Number(tripData.service_fee || 0).toFixed(2)} ج.م
+                  </div>
+                  {feeStatus === 'pending' && (
+                    <div className="text-[10px] text-amber-300 flex items-center gap-1 mt-1 font-bold animate-pulse">
+                      <Clock className="w-3 h-3 animate-spin" />
+                      <span>{feeStatusMsg}</span>
+                    </div>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={openRequestFeeModal}
+                  disabled={feeStatus === 'pending'}
+                  className="px-4 py-2 bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-600 hover:to-orange-600 text-white rounded-xl text-xs font-bold shadow-md transition-all flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>طلب تعديل سعر الصيانة ⚡</span>
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* SECTION 1: Assigned Customers & Locations Sent By Admin */}
           <div className="bg-white rounded-3xl border border-slate-200 shadow-xs p-5 space-y-3">
             <div className="flex items-center justify-between">
@@ -254,7 +1066,19 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
                 <MapPin className="w-5 h-5 text-amber-500" />
                 <h3 className="font-bold text-slate-800 text-sm">محطات وعملاء الأوردرات المحددة لك</h3>
               </div>
-              <span className="text-xs text-slate-400 font-medium">{assignedCustomers.length} محطات</span>
+              <div className="flex items-center gap-2">
+                {assignedCustomers.length > 1 && (
+                  <button
+                    onClick={handleOptimizeStops}
+                    className="px-2.5 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 rounded-lg text-xs font-bold border border-amber-200 flex items-center gap-1 cursor-pointer transition-colors"
+                    title="ترتيب المحطات بالأقرب فالأقرب"
+                  >
+                    <Zap className="w-3.5 h-3.5 text-amber-600" />
+                    <span>ترتيب أسرع خط سير</span>
+                  </button>
+                )}
+                <span className="text-xs text-slate-400 font-medium">{assignedCustomers.length} محطات</span>
+              </div>
             </div>
             <p className="text-[11px] text-slate-400">
               بيانات ومواقع العملاء محددة لك من الإدارة، اضغط على زر الخريطة للتوجه لموقع العميل:
@@ -310,24 +1134,39 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
                       </div>
 
                       {/* Action buttons for this customer stop */}
-                      <div className="mt-3 pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
-                        {navUrl ? (
-                          <a
-                            href={navUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="px-3 py-2 bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-colors"
+                      <div className="mt-3 pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleNavigateToCustomer(c)}
+                            className={`px-3 py-2 text-xs font-bold rounded-xl flex items-center gap-1.5 transition-all cursor-pointer ${
+                              targetStop?.trip_customer_id === c.trip_customer_id
+                                ? 'bg-emerald-600 text-white shadow-md shadow-emerald-500/20'
+                                : 'bg-indigo-50 hover:bg-indigo-100 text-indigo-700'
+                            }`}
+                            title="متابعة خط السير المباشر نحو هذا العميل على الخريطة الداخلية"
                           >
-                            <Navigation className="w-3.5 h-3.5" />
-                            <span>فتح الملاحة واللوكيشن</span>
-                            <ExternalLink className="w-3 h-3" />
-                          </a>
-                        ) : (
-                          <span className="text-[11px] text-slate-400">لا توجد إحداثيات</span>
-                        )}
+                            <Compass className="w-3.5 h-3.5" />
+                            <span>{targetStop?.trip_customer_id === c.trip_customer_id ? 'الملاحة نشطة بالخريطة ✓' : 'ملاحة بالخريطة الداخلية'}</span>
+                          </button>
+
+                          {navUrl && (
+                            <a
+                              href={navUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="px-2.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-600 text-xs font-semibold rounded-xl flex items-center gap-1 transition-colors"
+                              title="فتح كبديل في تطبيق خرائط Google الخارجي"
+                            >
+                              <ExternalLink className="w-3 h-3 text-slate-400" />
+                              <span className="hidden sm:inline">Google Maps</span>
+                            </a>
+                          )}
+                        </div>
 
                         {!isDelivered && tripData.status === 'in_progress' && (
                           <button
+                            type="button"
                             onClick={() => handleStartInvoiceForCustomer(c)}
                             className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl shadow-xs transition-all flex items-center gap-1 cursor-pointer"
                           >
@@ -348,35 +1187,162 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
             <div className="flex items-center justify-between mb-4">
               <div className="flex items-center gap-2">
                 <Package className="w-5 h-5 text-blue-600" />
-                <h3 className="font-bold text-slate-800 text-sm">أصناف العهدة المسلمة إليك</h3>
+                <h3 className="font-bold text-slate-800 text-sm">
+                  {tripData.order_type === 'service' 
+                    ? 'قطع الغيار المسلمة لخدمة الصيانة' 
+                    : (tripData.order_type === 'both' ? 'أصناف العهدة وقطع الغيار المسلمة إليك' : 'أصناف العهدة المسلمة إليك')}
+                </h3>
               </div>
               <span className="text-xs text-slate-400">{custody.length} أصناف</span>
             </div>
 
-            <div className="space-y-2.5">
-              {custody.map((item) => (
-                <div 
-                  key={item.product_id}
-                  className="p-3 rounded-2xl border border-slate-100 bg-slate-50/60 flex items-center justify-between"
-                >
-                  <div>
-                    <div className="font-bold text-sm text-slate-900">{item.product_name}</div>
-                    <div className="text-xs text-slate-400 mt-0.5 flex items-center gap-2">
-                      <span>السعر الإلزامي: <b className="text-emerald-600">{item.unit_price} ج.م</b></span>
-                      <span>•</span>
-                      <span>المباع: {item.quantity_sold} {item.unit}</span>
+            {custody.length === 0 ? (
+              <div className="text-center py-6 text-slate-400 text-xs">
+                {tripData.order_type === 'service'
+                  ? 'أمر شغل صيانة فقط - لا توجد قطع غيار مسجلة مسبقاً.'
+                  : 'لا توجد أصناف عهدة مسجلة لك حالياً.'}
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {custody.map((item) => (
+                  <div 
+                    key={item.product_id}
+                    className="p-3 rounded-2xl border border-slate-100 bg-slate-50/60 flex items-center justify-between"
+                  >
+                    <div>
+                      <div className="font-bold text-sm text-slate-900">{item.product_name}</div>
+                      <div className="text-xs text-slate-400 mt-0.5 flex items-center gap-2">
+                        <span>السعر الإلزامي: <b className="text-emerald-600">{item.unit_price} ج.م</b></span>
+                        <span>•</span>
+                        <span>المباع / المستهلك: {item.quantity_sold} {item.unit}</span>
+                      </div>
                     </div>
-                  </div>
 
-                  <span className={`inline-flex items-center px-3 py-1 rounded-xl text-xs font-bold ${
-                    item.quantity_remaining > 0 ? 'bg-blue-100 text-blue-800' : 'bg-slate-200 text-slate-600'
-                  }`}>
-                    المتبقي: {item.quantity_remaining} {item.unit}
-                  </span>
-                </div>
-              ))}
-            </div>
+                    <span className={`inline-flex items-center px-3 py-1 rounded-xl text-xs font-bold ${
+                      item.quantity_remaining > 0 ? 'bg-blue-100 text-blue-800' : 'bg-slate-200 text-slate-600'
+                    }`}>
+                      المتبقي: {item.quantity_remaining} {item.unit}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
+
+          {/* SECTION 3: Store HQ Return & Settlement Card (مرجع دائم للعودة وتسوية فواتير اليوم) */}
+          {storeSettings && (
+            <div className={`rounded-3xl border p-5 transition-all shadow-xs ${
+              tripData.status === 'returned'
+                ? 'bg-gradient-to-br from-amber-50 via-orange-50 to-amber-100/60 border-amber-300 ring-2 ring-amber-300/40'
+                : 'bg-white border-slate-200'
+            }`}>
+              <div className="flex items-start justify-between gap-3 mb-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-10 h-10 rounded-2xl bg-amber-500 text-white flex items-center justify-center shadow-xs">
+                    <Store className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="font-bold text-slate-900 text-sm">{storeSettings.name || 'المقر الرئيسي للمتجر'}</h3>
+                    <p className="text-[11px] text-slate-500">{storeSettings.city ? `${storeSettings.city} • ` : ''}{storeSettings.address || 'وجهة العودة الدائمة لتسوية الفواتير'}</p>
+                  </div>
+                </div>
+
+                {tripData.status === 'returned' && (
+                  <span className="px-2.5 py-1 bg-amber-500 text-white text-[11px] font-bold rounded-full animate-pulse shadow-xs">
+                    في طريق العودة
+                  </span>
+                )}
+              </div>
+
+              {/* Store Contact Phones */}
+              <div className="flex flex-wrap gap-2 mb-4 pt-1">
+                {storeSettings.phone && (
+                  <a
+                    href={`tel:${storeSettings.phone}`}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold rounded-xl transition-colors"
+                  >
+                    <Phone className="w-3.5 h-3.5 text-blue-600" />
+                    <span>{storeSettings.phone}</span>
+                  </a>
+                )}
+                {storeSettings.phone2 && (
+                  <a
+                    href={`tel:${storeSettings.phone2}`}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold rounded-xl transition-colors"
+                  >
+                    <Phone className="w-3.5 h-3.5 text-blue-600" />
+                    <span>{storeSettings.phone2}</span>
+                  </a>
+                )}
+              </div>
+
+              {/* Navigation Actions to Store HQ */}
+              {storeSettings.lat && storeSettings.lng ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <a
+                    href={`https://www.google.com/maps/dir/?api=1&destination=${storeSettings.lat},${storeSettings.lng}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="w-full py-2.5 px-3 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 shadow-xs transition-colors"
+                  >
+                    <Navigation className="w-3.5 h-3.5" />
+                    <span>بدء الملاحة للمقر (Google Maps)</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+
+                  <a
+                    href={`https://waze.com/ul?ll=${storeSettings.lat},${storeSettings.lng}&navigate=yes`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="w-full py-2.5 px-3 bg-cyan-600 hover:bg-cyan-700 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 shadow-xs transition-colors"
+                  >
+                    <Navigation className="w-3.5 h-3.5" />
+                    <span>ملاحة Waze</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
+              ) : (
+                <p className="text-xs text-slate-400">إحداثيات المقر الرئيسي غير محددة من الإدارة.</p>
+              )}
+            </div>
+          )}
+
+          {/* Action: Mark as Prepared Button */}
+          {(tripData.status === 'in_progress' || tripData.status === 'returned') && (
+            <button
+              onClick={handlePrepareTrip}
+              className="w-full py-3.5 bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-700 hover:to-indigo-700 text-white font-black rounded-2xl text-sm shadow-lg transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-98"
+            >
+              <Sparkles className="w-5 h-5 text-purple-200" />
+              <span>🏁 إتمام وتجهيز أمر الشغل (تحويل إلى مجهز)</span>
+            </button>
+          )}
+
+          {/* Prepared Status Alert Banner */}
+          {tripData.status === 'prepared' && (
+            <div className="bg-gradient-to-r from-purple-900/90 via-indigo-900/90 to-purple-950/90 border border-purple-500/40 text-purple-100 p-4 rounded-2xl space-y-1.5 text-xs shadow-md">
+              <div className="flex items-center gap-2 font-black text-white text-sm">
+                <Sparkles className="w-4 h-4 text-purple-300 animate-spin" />
+                <span>أمر الشغل في حالة (مجهز) ✨</span>
+              </div>
+              <p className="text-purple-200 leading-relaxed">
+                تم تسجيل إتمامك للعمل بنجاح، والأمر الآن بانتظار مراجعة المدير واعتماده النهائي إلى (مؤكد). لا يزال بإمكانك تعديل تقرير الفني أو مواصفات الجهاز حتى يتم التأكيد النهائي.
+              </p>
+            </div>
+          )}
+
+          {/* Confirmed Status Alert Banner */}
+          {tripData.status === 'confirmed' && (
+            <div className="bg-gradient-to-r from-emerald-900/90 via-teal-900/90 to-emerald-950/90 border border-emerald-500/40 text-emerald-100 p-4 rounded-2xl space-y-1.5 text-xs shadow-md">
+              <div className="flex items-center gap-2 font-black text-white text-sm">
+                <CheckCircle2 className="w-4 h-4 text-emerald-300" />
+                <span>أمر الشغل مؤكد ومعتمد رسمياً ✅</span>
+              </div>
+              <p className="text-emerald-200 leading-relaxed">
+                تم اعتماد وتأكيد أمر الشغل بنجاح، وتمت تسوية العمولة وصرفها لحسابك.
+              </p>
+            </div>
+          )}
 
           {/* Return to Base Button */}
           {tripData.status === 'in_progress' && (
@@ -390,8 +1356,8 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
           )}
 
           {tripData.status === 'returned' && (
-            <div className="bg-amber-50 border border-amber-200 text-amber-800 p-4 rounded-2xl text-center text-xs font-semibold">
-              🚩 تم تسجيل إشعار العودة للمقر. يرجى التوجه لمسؤول المخزن لتسوية العهدة.
+            <div className="bg-amber-100/90 border border-amber-300 text-amber-900 p-4 rounded-2xl text-center text-xs font-bold shadow-xs">
+              🚩 تم تسجيل إشعار العودة للمقر. يرجى التوجه لمسؤول المخزن لتسوية العهدة والفواتير.
             </div>
           )}
         </div>
@@ -402,6 +1368,175 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
           <p className="text-xs text-slate-500 max-w-xs mx-auto">
             ستصلك بيانات الأوردرات واللوكيشنات والعهدة بمجرد اعتماد خروجك من قبل الإدارة.
           </p>
+        </div>
+      )}
+      {/* Modal: Edit Maintenance Specs & Technician Report */}
+      {isEditMaintenanceOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 animate-fade-in font-sans">
+          <div className="bg-white rounded-3xl shadow-2xl border border-slate-200 w-full max-w-lg overflow-hidden animate-scale-up">
+            <div className="bg-gradient-to-r from-indigo-600 to-indigo-800 text-white p-4 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Wrench className="w-5 h-5 text-indigo-200" />
+                <h3 className="font-bold text-sm">تعديل بيانات ومواصفات جهاز الصيانة</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsEditMaintenanceOpen(false)}
+                className="p-1 hover:bg-white/20 rounded-lg cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveMaintenance} className="p-5 space-y-3.5 text-xs">
+              <div>
+                <label className="text-[11px] font-bold text-slate-700 block mb-1">موديل ونوع الجهاز *</label>
+                <input
+                  type="text"
+                  required
+                  value={mDeviceModel}
+                  onChange={(e) => setMDeviceModel(e.target.value)}
+                  placeholder="مثال: شاشة سامسونج 55 بوصة / مكيف شارب..."
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-900"
+                />
+              </div>
+
+              <div>
+                <label className="text-[11px] font-bold text-slate-700 block mb-1">الرقم التسلسلي (السيريال نامبر S/N)</label>
+                <input
+                  type="text"
+                  value={mSerialNumber}
+                  onChange={(e) => setMSerialNumber(e.target.value)}
+                  placeholder="مثال: SN-98234729"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono font-bold text-slate-900"
+                />
+              </div>
+
+              <div>
+                <label className="text-[11px] font-bold text-slate-700 block mb-1">حالة الصيانة الحالية *</label>
+                <select
+                  value={mStatus}
+                  onChange={(e) => setMStatus(e.target.value)}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800"
+                >
+                  <option value="received">تم الاستلام</option>
+                  <option value="in_progress">قيد الفحص والإصلاح</option>
+                  <option value="waiting_parts">بانتظار قطع غيار</option>
+                  <option value="repaired">تم الإصلاح بنجاح</option>
+                  <option value="delivered">تم التسليم للعميل</option>
+                  <option value="unrepairable">تعذر الإصلاح</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="text-[11px] font-bold text-slate-700 block mb-1">تقرير الفني وملاحظات الإصلاح</label>
+                <textarea
+                  rows="3"
+                  value={mTechNotes}
+                  onChange={(e) => setMTechNotes(e.target.value)}
+                  placeholder="سجل ملاحظاتك الفنية، العطل المكتشف، قطع الغيار التي تم تغييرها..."
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900"
+                ></textarea>
+              </div>
+
+              <div className="bg-amber-50 p-2.5 rounded-xl border border-amber-200 text-[11px] text-amber-800">
+                💡 ملاحظة: لا يمكن تغيير سعر الصيانة مباشرة من هنا للحفاظ على سياسة التسعير، استخدم زر (طلب تعديل سعر الصيانة) لطلب موافقة المدير.
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setIsEditMaintenanceOpen(false)}
+                  className="px-4 py-2 text-slate-600 hover:bg-slate-100 rounded-xl font-bold cursor-pointer"
+                >
+                  إلغاء
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingMaintenance}
+                  className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl shadow-xs cursor-pointer disabled:opacity-50"
+                >
+                  {savingMaintenance ? 'جاري الحفظ...' : 'حفظ التعديلات'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Request Fee Change Approval from Manager */}
+      {isRequestFeeOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 animate-fade-in font-sans">
+          <div className="bg-white rounded-3xl shadow-2xl border border-slate-200 w-full max-w-md overflow-hidden animate-scale-up">
+            <div className="bg-gradient-to-r from-amber-500 via-orange-500 to-amber-600 text-white p-4 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-5 h-5 text-amber-100" />
+                <h3 className="font-bold text-sm">طلب موافقة المدير على تعديل سعر الصيانة</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsRequestFeeOpen(false)}
+                className="p-1 hover:bg-white/20 rounded-lg cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSendFeeRequest} className="p-5 space-y-3.5 text-xs">
+              <div className="bg-slate-50 p-3 rounded-2xl border border-slate-100 flex items-center justify-between">
+                <span className="text-slate-500 font-bold">السعر الحالي المسجل بأمر الشغل:</span>
+                <span className="font-black font-mono text-slate-800 text-sm">{Number(tripData.service_fee || 0).toFixed(2)} ج.م</span>
+              </div>
+
+              <div>
+                <label className="text-[11px] font-bold text-slate-700 block mb-1">سعر ومصنعية الصيانة المقترح الجديد (ج.م) *</label>
+                <input
+                  type="number"
+                  step="0.5"
+                  min="0"
+                  required
+                  value={requestedFeeInput}
+                  onChange={(e) => setRequestedFeeInput(e.target.value)}
+                  placeholder="مثال: 150"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold font-mono text-slate-900"
+                  autoFocus
+                />
+              </div>
+
+              <div>
+                <label className="text-[11px] font-bold text-slate-700 block mb-1">سبب تعديل السعر الموجه للمدير *</label>
+                <input
+                  type="text"
+                  required
+                  value={feeReasonInput}
+                  onChange={(e) => setFeeReasonInput(e.target.value)}
+                  placeholder="مثال: تبين وجود عطل إضافي في الباور أو فك معقد..."
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900"
+                />
+              </div>
+
+              <div className="bg-amber-50 p-2.5 rounded-xl border border-amber-200 text-[11px] text-amber-800">
+                ⚡ سيصل إشعار لحظي للمدير على شاشته للموافقة على السعر أو تعديله، وستتحدث قيمة الفاتورة تلقائياً.
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setIsRequestFeeOpen(false)}
+                  className="px-4 py-2 text-slate-600 hover:bg-slate-100 rounded-xl font-bold cursor-pointer"
+                >
+                  إلغاء
+                </button>
+                <button
+                  type="submit"
+                  disabled={sendingFeeRequest}
+                  className="px-5 py-2 bg-amber-500 hover:bg-amber-600 text-white font-bold rounded-xl shadow-xs cursor-pointer disabled:opacity-50"
+                >
+                  {sendingFeeRequest ? 'جاري الإرسال...' : 'إرسال للمدير الآن'}
+                </button>
+              </div>
+            </form>
+          </div>
         </div>
       )}
     </div>

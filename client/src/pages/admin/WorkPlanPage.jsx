@@ -1,0 +1,3123 @@
+import React, { useState, useEffect, useRef } from 'react';
+import MaintenanceBarcodeModal from '../../components/MaintenanceBarcodeModal';
+import EditWorkOrderModal from '../../components/EditWorkOrderModal';
+import QRScannerModal from '../../components/QRScannerModal';
+import ErrorBoundary from '../../components/ErrorBoundary';
+import SearchableSelect from '../../components/SearchableSelect';
+import { api, socket } from '../../services/api';
+import { useDebounce } from '../../hooks/useDebounce';
+import mapboxgl from 'mapbox-gl';
+import { getMapboxTokenSync } from '../../services/mapboxConfig';
+import { reverseGeocodeCoordinates } from '../../services/egyptianLocations';
+import 'mapbox-gl/dist/mapbox-gl.css';
+import { 
+  ClipboardList, Truck, Package, Users, User, CheckCircle2, AlertTriangle, 
+  Clock, DollarSign, Plus, Search, ChevronRight, X, Phone, MapPin, 
+  Radio, ShieldCheck, ArrowRight, FileCheck, RefreshCw, Eye, Lock,
+  Calendar, Layers, Check, ExternalLink, UserPlus, Wrench, Sparkles,
+  Crosshair, Loader2, QrCode, Smartphone, History, Tag, Camera, Trash2, LogOut,
+  Briefcase, Percent, Star, CheckCircle
+} from 'lucide-react';
+
+const DEFAULT_MAPBOX_TOKEN = getMapboxTokenSync() || '';
+
+export const WORK_ORDER_CATEGORIES = [
+  { id: 'maintenance', label: 'صيانة', icon: '🔧', color: 'blue', desc: 'إصلاح وفحص أجهزة ومعدات' },
+  { id: 'installation', label: 'تركيب', icon: '🛠️', color: 'emerald', desc: 'تركيب وتشغيل أنظمة جديدة' },
+  { id: 'setup', label: 'تجهيزات', icon: '📦', color: 'purple', desc: 'تجهيز وتمديد بنية تحتية' },
+  { id: 'inspection', label: 'معاينات', icon: '🔍', color: 'amber', desc: 'معاينة ورفع مقاسات وفحص' }
+];
+
+export const getCategoryBadge = (category) => {
+  switch (category) {
+    case 'installation':
+      return (
+        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
+          <span>🛠️ تركيب</span>
+        </span>
+      );
+    case 'setup':
+      return (
+        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-purple-50 text-purple-800 border border-purple-200">
+          <span>📦 تجهيزات</span>
+        </span>
+      );
+    case 'inspection':
+      return (
+        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
+          <span>🔍 معاينات</span>
+        </span>
+      );
+    case 'maintenance':
+    default:
+      return (
+        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-blue-50 text-blue-800 border border-blue-200">
+          <span>🔧 صيانة</span>
+        </span>
+      );
+  }
+};
+
+export const getTripRequiredAmount = (trip) => {
+  if (!trip) return 0;
+  // If invoices exist for this order, the net invoice sales is the exact final amount closed with the customer
+  if (trip.invoices && trip.invoices.length > 0) {
+    return Number(trip.total_sales_amount || 0);
+  }
+  // If total_sales_amount has been recorded (> 0), use it
+  if (Number(trip.total_sales_amount || 0) > 0) {
+    return Number(trip.total_sales_amount);
+  }
+  // If no invoice yet and order has a maintenance service fee, return that service fee
+  if (trip.order_type === 'service' || trip.order_type === 'both') {
+    return Number(trip.service_fee || 0);
+  }
+  return 0;
+};
+
+export default function WorkPlanPage({ setActiveTab }) {
+  // Main Data States
+  const [activeTrips, setActiveTrips] = useState([]);
+  const [historyTrips, setHistoryTrips] = useState([]);
+  const [reps, setReps] = useState([]);
+  const [products, setProducts] = useState([]);
+  const [customers, setCustomers] = useState([]);
+  const [mapboxToken, setMapboxToken] = useState(DEFAULT_MAPBOX_TOKEN);
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [attendanceNotice, setAttendanceNotice] = useState(null);
+
+  // Filter & Search
+  const [statusFilter, setStatusFilter] = useState('all'); // all, in_progress, returned, pending_start, prepared, confirmed, settled
+  const [categoryFilter, setCategoryFilter] = useState('all'); // all, maintenance, installation, setup, inspection
+  const [searchQuery, setSearchQuery] = useState('');
+  const debouncedSearchQuery = useDebounce(searchQuery, 300);
+  const [isSearchScannerOpen, setIsSearchScannerOpen] = useState(false);
+
+  // Modals States
+  const [isNewPlanOpen, setIsNewPlanOpen] = useState(false);
+  const [detailsTrip, setDetailsTrip] = useState(null);
+  const [settleTripModal, setSettleTripModal] = useState(null);
+  const [isQuickAddRepOpen, setIsQuickAddRepOpen] = useState(false);
+  const [isAddCustomerOpen, setIsAddCustomerOpen] = useState(false);
+  const [barcodeTripModal, setBarcodeTripModal] = useState(null);
+  const [editTripModal, setEditTripModal] = useState(null);
+
+  // Maintenance Device fields in New Work Order
+  const [deviceModel, setDeviceModel] = useState('');
+  const [serialNumber, setSerialNumber] = useState('');
+  const [maintenanceStatus, setMaintenanceStatus] = useState('received');
+  const [deviceSerialHistoryInfo, setDeviceSerialHistoryInfo] = useState(null);
+  const [checkingSerial, setCheckingSerial] = useState(false);
+
+  // --------------------------------------------------------------------------
+  // New Work Order (أمر شغل جديد) Form State
+  // --------------------------------------------------------------------------
+  const [orderCustomer, setOrderCustomer] = useState(null); // Selected Customer object
+  const [orderCustomerLocationId, setOrderCustomerLocationId] = useState('');
+  const [custSearchTerm, setCustSearchTerm] = useState('');
+  const [isSearchingCustDropdown, setIsSearchingCustDropdown] = useState(false);
+
+  // Auto-select default customer location when customer changes in new work order modal
+  useEffect(() => {
+    if (orderCustomer && orderCustomer.locations && orderCustomer.locations.length > 0) {
+      const defLoc = orderCustomer.locations.find(l => l.is_default) || orderCustomer.locations[0];
+      setOrderCustomerLocationId(defLoc && defLoc.id !== null && defLoc.id !== undefined ? String(defLoc.id) : '');
+    } else {
+      setOrderCustomerLocationId('');
+    }
+  }, [orderCustomer]);
+
+  const [orderType, setOrderType] = useState('service'); // 'service' | 'products' | 'both'
+  const [workOrderCategory, setWorkOrderCategory] = useState('maintenance'); // 'maintenance' | 'installation' | 'setup' | 'inspection'
+  const [assignedRepsList, setAssignedRepsList] = useState([]); // [{ rep_id, name, phone, employment_type, commission_type, commission_value, is_primary }]
+  const [maintenanceNotes, setMaintenanceNotes] = useState('');
+  const [serviceFee, setServiceFee] = useState('');
+  const [selectedServiceId, setSelectedServiceId] = useState('');
+
+  const [newPlanItems, setNewPlanItems] = useState([]);
+  const [newPlanRepId, setNewPlanRepId] = useState('');
+  const [repSearchTerm, setRepSearchTerm] = useState('');
+  const [newPlanNotes, setNewPlanNotes] = useState('');
+
+  const [submittingPlan, setSubmittingPlan] = useState(false);
+  const [planError, setPlanError] = useState('');
+  const [planSuccess, setPlanSuccess] = useState('');
+
+  // --------------------------------------------------------------------------
+  // New Customer Modal Form State (مع الخريطة والـ Geocoding)
+  // --------------------------------------------------------------------------
+  const [newCustData, setNewCustData] = useState({
+    name: '',
+    business_name: '',
+    phone: '',
+    address: '',
+    latitude: 30.0444,
+    longitude: 31.2357,
+    notes: ''
+  });
+  const [placeQuery, setPlaceQuery] = useState('');
+  const [placeResults, setPlaceResults] = useState([]);
+  const [isSearchingPlace, setIsSearchingPlace] = useState(false);
+  const [custError, setCustError] = useState('');
+  const [submittingCust, setSubmittingCust] = useState(false);
+
+  const mapContainerRef = useRef(null);
+  const mapRef = useRef(null);
+  const markerRef = useRef(null);
+
+  // Quick Add Rep Form State
+  const [newRepName, setNewRepName] = useState('');
+  const [newRepUsername, setNewRepUsername] = useState('');
+  const [newRepPassword, setNewRepPassword] = useState('');
+  const [newRepPhone, setNewRepPhone] = useState('');
+  const [submittingRep, setSubmittingRep] = useState(false);
+
+  // Settlement Form State
+  const [settleReturns, setSettleReturns] = useState({});
+  const [settleCash, setSettleCash] = useState('');
+  const [settleNotes, setSettleNotes] = useState('');
+  const [submittingSettle, setSubmittingSettle] = useState(false);
+  const [settleError, setSettleError] = useState('');
+
+  // 1. Initial Load & Socket listeners
+  const loadAllData = async (isSilent = false) => {
+    if (!isSilent) setLoading(true);
+    else setRefreshing(true);
+
+    try {
+      const [activeRes, histRes, repsRes, prodRes, custRes, cfgRes] = await Promise.all([
+        api.getActiveTrips(),
+        api.getTripHistory(),
+        api.getReps(),
+        api.getProducts(),
+        api.getCustomers(),
+        api.getTrackingConfig().catch(() => ({ success: false }))
+      ]);
+
+      if (activeRes.success) setActiveTrips(activeRes.trips || []);
+      if (histRes.success) setHistoryTrips(histRes.trips || []);
+      if (repsRes.success) setReps(repsRes.reps || []);
+      if (prodRes.success) setProducts(prodRes.products || []);
+      if (custRes.success) setCustomers(custRes.customers || []);
+      if (cfgRes?.success && cfgRes.mapboxToken) setMapboxToken(cfgRes.mapboxToken);
+    } catch (err) {
+      console.error('Error loading work plan data:', err);
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  };
+
+  useEffect(() => {
+    loadAllData();
+
+    function onSocketUpdate() { loadAllData(true); }
+
+    function onAttendanceChange(data) {
+      loadAllData(true);
+      if (data && data.type === 'clock_out') {
+        const timeFormatted = data.time ? `الساعة ${data.time}` : '';
+        setAttendanceNotice(`🔴 تنبيه انصراف: قام المندوب (${data.user_name || 'مندوب'}) بتسجيل الانصراف ${timeFormatted} وأصبح غير متاح لإسناد أوامر شغل جديدة.`);
+        setTimeout(() => setAttendanceNotice(null), 12000);
+      } else if (data && data.type === 'clock_in') {
+        setAttendanceNotice(`🟢 المندوب (${data.user_name || 'مندوب'}) سجل حضوره بالعمل الآن وأصبح متاحاً.`);
+        setTimeout(() => setAttendanceNotice(null), 6000);
+      }
+    }
+
+    socket.on('trip-dispatched', onSocketUpdate);
+    socket.on('trip-settled', onSocketUpdate);
+    socket.on('new-invoice', onSocketUpdate);
+    socket.on('rep-returned-to-base', onSocketUpdate);
+    socket.on('attendance_updated', onAttendanceChange);
+    socket.on('rep_clocked_out', onAttendanceChange);
+
+    return () => {
+      socket.off('trip-dispatched', onSocketUpdate);
+      socket.off('trip-settled', onSocketUpdate);
+      socket.off('new-invoice', onSocketUpdate);
+      socket.off('rep-returned-to-base', onSocketUpdate);
+      socket.off('attendance_updated', onAttendanceChange);
+      socket.off('rep_clocked_out', onAttendanceChange);
+    };
+  }, []);
+
+  // Filtered Services vs Products from products list
+  const availableServices = products.filter(p => p.item_type === 'service');
+  const availablePhysicalProducts = products.filter(p => p.item_type !== 'service');
+
+  // Estimated Total for New Work Order (Service fee + products)
+  const estimatedTotalAmount = (Number(serviceFee || 0)) + newPlanItems.reduce((acc, it) => {
+    const p = products.find(prod => prod.id === it.product_id);
+    return acc + ((p?.unit_price || 0) * (it.quantity || 1));
+  }, 0);
+
+  // Open New Work Order Modal
+  const openNewWorkOrderModal = () => {
+    setOrderCustomer(null);
+    setOrderCustomerLocationId('');
+    setCustSearchTerm('');
+    setWorkOrderCategory('maintenance');
+    setAssignedRepsList([]);
+    setOrderType('service');
+    setMaintenanceNotes('');
+    setServiceFee('');
+    setSelectedServiceId('');
+    setDeviceModel('');
+    setSerialNumber('');
+    setMaintenanceStatus('received');
+    setDeviceSerialHistoryInfo(null);
+    setNewPlanItems([]);
+    setInStockSerialsMap({});
+    setNewPlanRepId('');
+    setRepSearchTerm('');
+    setNewPlanNotes('');
+    setPlanError('');
+    setPlanSuccess('');
+    setIsNewPlanOpen(true);
+  };
+
+  // Handlers for Multi-Rep Assignment & Commission in New Work Order
+  const handleAddRepToOrder = (repId) => {
+    if (!repId) return;
+    const repObj = reps.find(r => r.id === Number(repId));
+    if (!repObj) return;
+    if (assignedRepsList.some(r => r.rep_id === repObj.id)) {
+      alert('هذا المندوب مضاف بالفعل في أمر الشغل');
+      return;
+    }
+    const isFirst = assignedRepsList.length === 0;
+    const isPiece = repObj.employment_type === 'piece_rate';
+    const cType = isPiece ? (repObj.default_commission_type || 'fixed') : 'fixed';
+    const cVal = isPiece ? Number(repObj.default_commission_value || 0) : 0;
+
+    setAssignedRepsList(prev => [...prev, {
+      rep_id: repObj.id,
+      name: repObj.name,
+      phone: repObj.phone || '',
+      employment_type: repObj.employment_type || 'salary',
+      commission_type: cType,
+      commission_value: cVal,
+      is_primary: isFirst ? 1 : 0
+    }]);
+  };
+
+  const handleRemoveRepFromOrder = (repId) => {
+    setAssignedRepsList(prev => {
+      const updated = prev.filter(r => r.rep_id !== repId);
+      if (updated.length > 0 && !updated.some(r => r.is_primary)) {
+        updated[0].is_primary = 1;
+      }
+      return updated;
+    });
+  };
+
+  const handleSetPrimaryRep = (repId) => {
+    setAssignedRepsList(prev => prev.map(r => ({
+      ...r,
+      is_primary: r.rep_id === repId ? 1 : 0
+    })));
+  };
+
+  const handleUpdateRepCommission = (repId, field, val) => {
+    setAssignedRepsList(prev => prev.map(r => {
+      if (r.rep_id === repId) {
+        return { ...r, [field]: val };
+      }
+      return r;
+    }));
+  };
+
+  // Manager Confirms the Prepared Order
+  const handleConfirmTrip = async (trip) => {
+    if (!window.confirm(`هل أنت متأكد من اعتماد وتأكيد أمر الشغل #${trip.id}؟\nسيتم احتساب عمولات المناديب وصرف عمولة مناديب القطعة فورياً.`)) return;
+    try {
+      const res = await api.confirmTrip(trip.id);
+      if (res.success) {
+        alert(res.message);
+        loadAllData(true);
+      }
+    } catch (err) {
+      alert(err.message || 'حدث خطأ أثناء اعتماد وتأكيد أمر الشغل');
+    }
+  };
+
+  // Prepare Order (Convert to prepared)
+  const handlePrepareTrip = async (trip) => {
+    try {
+      const res = await api.prepareTrip(trip.id);
+      if (res.success) {
+        alert(res.message);
+        loadAllData(true);
+      }
+    } catch (err) {
+      alert(err.message || 'حدث خطأ أثناء تجهيز أمر الشغل');
+    }
+  };
+
+  // --------------------------------------------------------------------------
+  // Mapbox Interactive Picker in New Customer Modal
+  // --------------------------------------------------------------------------
+  const handleNewCustMapLocationPicked = async (lat, lng) => {
+    setNewCustData(prev => ({
+      ...prev,
+      latitude: Number(lat.toFixed(6)),
+      longitude: Number(lng.toFixed(6))
+    }));
+
+    try {
+      const res = await reverseGeocodeCoordinates(lat, lng);
+      if (res && res.address) {
+        setNewCustData(prev => ({
+          ...prev,
+          address: res.address,
+          business_name: prev.business_name || res.placeName
+        }));
+        setPlaceQuery(res.address);
+      }
+    } catch (err) {
+      console.warn('Reverse geocode error:', err);
+    }
+  };
+
+  useEffect(() => {
+    if (!isAddCustomerOpen) {
+      if (mapRef.current) {
+        mapRef.current.remove();
+        mapRef.current = null;
+        markerRef.current = null;
+      }
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      if (!mapContainerRef.current) return;
+
+      const token = mapboxToken?.trim().startsWith('pk.') ? mapboxToken.trim() : DEFAULT_MAPBOX_TOKEN;
+      mapboxgl.accessToken = token;
+
+      const initialLng = Number(newCustData.longitude) || 31.2357;
+      const initialLat = Number(newCustData.latitude) || 30.0444;
+
+      const map = new mapboxgl.Map({
+        container: mapContainerRef.current,
+        style: 'mapbox://styles/mapbox/streets-v12',
+        center: [initialLng, initialLat],
+        zoom: 14
+      });
+
+      map.addControl(new mapboxgl.NavigationControl({ showCompass: false }), 'top-left');
+
+      const marker = new mapboxgl.Marker({ draggable: true, color: '#2563eb' })
+        .setLngLat([initialLng, initialLat])
+        .addTo(map);
+
+      marker.on('dragend', () => {
+        const lngLat = marker.getLngLat();
+        handleNewCustMapLocationPicked(lngLat.lat, lngLat.lng);
+      });
+
+      map.on('click', (e) => {
+        marker.setLngLat(e.lngLat);
+        handleNewCustMapLocationPicked(e.lngLat.lat, e.lngLat.lng);
+      });
+
+      mapRef.current = map;
+      markerRef.current = marker;
+    }, 150);
+
+    return () => clearTimeout(timer);
+  }, [isAddCustomerOpen, mapboxToken]);
+
+  // Place Autocomplete Search for New Customer
+  useEffect(() => {
+    if (!placeQuery.trim() || placeQuery.trim().length < 2) {
+      setPlaceResults([]);
+      return;
+    }
+
+    const timer = setTimeout(async () => {
+      setIsSearchingPlace(true);
+      try {
+        const token = mapboxToken?.trim().startsWith('pk.') ? mapboxToken.trim() : DEFAULT_MAPBOX_TOKEN;
+        const mapboxUrl = `https://api.mapbox.com/geocoding/v5/mapbox.places/${encodeURIComponent(placeQuery.trim())}.json?country=eg&language=ar&access_token=${token}`;
+        const res = await fetch(mapboxUrl);
+        if (res.ok) {
+          const data = await res.json();
+          if (data.features && data.features.length > 0) {
+            setPlaceResults(data.features.map(f => ({
+              id: f.id,
+              place_name: f.place_name_ar || f.place_name,
+              center: f.center
+            })));
+            setIsSearchingPlace(false);
+            return;
+          }
+        }
+
+        // Fallback to OpenStreetMap
+        const osmRes = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(placeQuery.trim())}&countrycodes=eg&limit=5`);
+        if (osmRes.ok) {
+          const osmData = await osmRes.json();
+          setPlaceResults(osmData.map((item, idx) => ({
+            id: `osm-${idx}`,
+            place_name: item.display_name,
+            center: [Number(item.lon), Number(item.lat)]
+          })));
+        }
+      } catch (e) {
+        console.error('Geocoding error:', e);
+      } finally {
+        setIsSearchingPlace(false);
+      }
+    }, 350);
+
+    return () => clearTimeout(timer);
+  }, [placeQuery, mapboxToken]);
+
+  const handleSelectPlaceResult = (result) => {
+    const [lng, lat] = result.center;
+    setNewCustData(prev => ({
+      ...prev,
+      address: prev.address ? prev.address : result.place_name.split(',')[0],
+      longitude: Number(lng.toFixed(6)),
+      latitude: Number(lat.toFixed(6))
+    }));
+    setPlaceResults([]);
+    setPlaceQuery('');
+
+    if (mapRef.current && markerRef.current) {
+      mapRef.current.flyTo({ center: [lng, lat], zoom: 15, duration: 1500 });
+      markerRef.current.setLngLat([lng, lat]);
+    }
+  };
+
+  const handleGetDeviceLocation = () => {
+    if (!navigator.geolocation) return alert('الـ GPS غير مدعوم في متصفحك');
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const { latitude, longitude } = pos.coords;
+        if (mapRef.current && markerRef.current) {
+          mapRef.current.flyTo({ center: [longitude, latitude], zoom: 16, duration: 1200 });
+          markerRef.current.setLngLat([longitude, latitude]);
+        }
+        handleNewCustMapLocationPicked(latitude, longitude);
+      },
+      () => alert('تعذر جلب موقعك الحالي، يرجى تفعيل إذن الموقع.')
+    );
+  };
+
+  // Submit New Customer and auto-select
+  const handleSaveNewCustomer = async (e) => {
+    e.preventDefault();
+    setCustError('');
+    if (!newCustData.name || !newCustData.phone) {
+      setCustError('اسم العميل ورقم الهاتف حقول مطلوبة');
+      return;
+    }
+
+    setSubmittingCust(true);
+    try {
+      const res = await api.createCustomer(newCustData);
+      if (res.success && res.customer) {
+        setCustomers(prev => [...prev, res.customer]);
+        setOrderCustomer(res.customer); // Auto-select for work order!
+        setIsAddCustomerOpen(false);
+        setNewCustData({
+          name: '',
+          business_name: '',
+          phone: '',
+          address: '',
+          latitude: 30.0444,
+          longitude: 31.2357,
+          notes: ''
+        });
+      } else {
+        setCustError(res.message || 'فشل في حفظ العميل');
+      }
+    } catch (err) {
+      setCustError(err.message || 'خطأ في إنشاء العميل');
+    } finally {
+      setSubmittingCust(false);
+    }
+  };
+
+  // In-stock serials cache: { [productId]: string[] }
+  const [inStockSerialsMap, setInStockSerialsMap] = useState({});
+  const [loadingSerialsFor, setLoadingSerialsFor] = useState({});
+
+  const loadSerialsForProduct = async (productId) => {
+    if (inStockSerialsMap[productId] || loadingSerialsFor[productId]) return;
+    setLoadingSerialsFor(prev => ({ ...prev, [productId]: true }));
+    try {
+      const res = await api.getInStockSerials(productId, 'main');
+      if (res && res.success) {
+        setInStockSerialsMap(prev => ({ ...prev, [productId]: res.serials || [] }));
+      }
+    } catch (e) {
+      console.error('Error loading serials for product:', e);
+    } finally {
+      setLoadingSerialsFor(prev => ({ ...prev, [productId]: false }));
+    }
+  };
+
+  const handleAddProductToPlan = (productId) => {
+    const pId = Number(productId);
+    const prod = products.find(p => p.id === pId);
+    if (!prod) return;
+
+    if (prod.has_serial === 1) {
+      loadSerialsForProduct(pId);
+    }
+
+    setNewPlanItems(prev => {
+      const exists = prev.find(i => i.product_id === pId);
+      if (exists) {
+        const nextQty = Math.min(prod.stock_quantity, exists.quantity + 1);
+        return prev.map(i => i.product_id === pId ? { ...i, quantity: nextQty } : i);
+      }
+      return [...prev, { product_id: pId, quantity: 1, serial_numbers: [] }];
+    });
+  };
+
+  const handleRemoveProductFromPlan = (productId) => {
+    setNewPlanItems(prev => prev.filter(i => i.product_id !== productId));
+  };
+
+  const handleUpdateItemQty = (productId, newQty) => {
+    const prod = products.find(p => p.id === productId);
+    const maxQty = prod ? prod.stock_quantity : 9999;
+    const clampedQty = Math.max(1, Math.min(maxQty, Number(newQty) || 1));
+    setNewPlanItems(prev => prev.map(i => {
+      if (i.product_id === productId) {
+        const curSerials = i.serial_numbers || [];
+        const nextSerials = curSerials.length > clampedQty ? curSerials.slice(0, clampedQty) : curSerials;
+        return { ...i, quantity: clampedQty, serial_numbers: nextSerials };
+      }
+      return i;
+    }));
+  };
+
+  const handleToggleSerialSelection = (productId, serialNumber) => {
+    setNewPlanItems(prev => prev.map(item => {
+      if (item.product_id !== productId) return item;
+      const cur = item.serial_numbers || [];
+      const exists = cur.includes(serialNumber);
+      if (exists) {
+        return { ...item, serial_numbers: cur.filter(s => s !== serialNumber) };
+      } else {
+        if (cur.length >= item.quantity) {
+          alert(`تم تحديد الحد الأقصى من السيريالات (${item.quantity}) لهذا الصنف. قم بزيادة الكمية إذا أردت اختيار المزيد.`);
+          return item;
+        }
+        return { ...item, serial_numbers: [...cur, serialNumber] };
+      }
+    }));
+  };
+
+  const handleAutoSelectSerials = (productId) => {
+    const available = inStockSerialsMap[productId] || [];
+    setNewPlanItems(prev => prev.map(item => {
+      if (item.product_id !== productId) return item;
+      const needed = item.quantity;
+      const chosen = available.slice(0, needed);
+      return { ...item, serial_numbers: chosen };
+    }));
+  };
+
+  const handleClearSerials = (productId) => {
+    setNewPlanItems(prev => prev.map(item => {
+      if (item.product_id !== productId) return item;
+      return { ...item, serial_numbers: [] };
+    }));
+  };
+
+  const handleAddManualSerial = (productId, inputSerial) => {
+    const clean = (inputSerial || '').trim();
+    if (!clean) return;
+    const available = inStockSerialsMap[productId] || [];
+    if (!available.includes(clean)) {
+      alert(`السيريال (${clean}) غير متاح في رصيد المخزن الرئيسي الحالي لهذا الصنف`);
+      return;
+    }
+    handleToggleSerialSelection(productId, clean);
+  };
+
+  // Dynamic lookup on serial number to check prior device maintenance
+  const handleSerialChange = (val) => {
+    setSerialNumber(val);
+    const clean = val ? val.trim() : '';
+    if (clean.length >= 3) {
+      setCheckingSerial(true);
+      api.getDeviceHistory(clean)
+        .then(res => {
+          if (res.success && res.total_orders_count > 0) {
+            setDeviceSerialHistoryInfo(res);
+            if (!deviceModel && res.device_model) {
+              setDeviceModel(res.device_model);
+            }
+          } else {
+            setDeviceSerialHistoryInfo(null);
+          }
+        })
+        .catch(() => setDeviceSerialHistoryInfo(null))
+        .finally(() => setCheckingSerial(false));
+    } else {
+      setDeviceSerialHistoryInfo(null);
+    }
+  };
+
+  // Submit New Work Order (أمر الشغل الجديد)
+  const handleCreateWorkOrder = async (e) => {
+    e.preventDefault();
+    setPlanError('');
+    setPlanSuccess('');
+
+    if (!orderCustomer) {
+      setPlanError('يرجى تحديد العميل المستهدف لأمر الشغل أولاً');
+      return;
+    }
+
+    if (orderType === 'service' && !maintenanceNotes.trim()) {
+      setPlanError('يرجى كتابة تفاصيل ووصف عطل الصيانة المطلوب تنفيذه');
+      return;
+    }
+
+    if (orderType === 'products' && newPlanItems.length === 0) {
+      setPlanError('يرجى تسليم صنف أو قطعة غيار واحدة على الأقل للمندوب');
+      return;
+    }
+
+    if (orderType === 'both') {
+      if (!maintenanceNotes.trim()) {
+        setPlanError('يرجى كتابة تفاصيل ووصف الصيانة');
+        return;
+      }
+      if (newPlanItems.length === 0) {
+        setPlanError('يرجى تحديد الأصناف المسلمة مع الصيانة');
+        return;
+      }
+    }
+
+    // Validate that serialized items have all serials assigned
+    if (orderType === 'products' || orderType === 'both') {
+      for (const item of newPlanItems) {
+        const prod = products.find(p => p.id === item.product_id);
+        if (prod && prod.has_serial === 1) {
+          const serials = item.serial_numbers || [];
+          if (serials.length !== item.quantity) {
+            setPlanError(`يرجى تحديد كافة السيريالات المطلوبة (${item.quantity}) للصنف (${prod.name}) - تم تحديد ${serials.length} فقط`);
+            return;
+          }
+        }
+      }
+    }
+
+    if (assignedRepsList.length === 0) {
+      setPlanError('يرجى اختيار مندوب أو فني واحد على الأقل لإسناد أمر الشغل');
+      return;
+    }
+
+    // Check availability for salary reps
+    for (const ar of assignedRepsList) {
+      const chosenRep = reps.find(r => r.id === ar.rep_id);
+      if (chosenRep && chosenRep.employment_type !== 'piece_rate') {
+        if (chosenRep.is_clocked_out === 1) {
+          setPlanError(`❌ لا يمكن إسناد أمر الشغل للمندوب (${chosenRep.name}) لأنه قام بتسجيل الانصراف لهذا اليوم.`);
+          return;
+        }
+        if (chosenRep.is_on_leave === 1) {
+          setPlanError(`❌ لا يمكن إسناد أمر الشغل للمندوب (${chosenRep.name}) لوجود إجازة رسمية معتمدة له اليوم.`);
+          return;
+        }
+      }
+    }
+
+    setSubmittingPlan(true);
+    try {
+      const customerIds = [orderCustomer.id];
+      const itemsPayload = orderType === 'service' ? [] : newPlanItems.map(i => ({
+        product_id: i.product_id,
+        quantity: i.quantity,
+        serial_numbers: i.serial_numbers || []
+      }));
+
+      const selectedLoc = orderCustomer?.locations?.find(l => String(l.id) === String(orderCustomerLocationId));
+      const locId = selectedLoc?.id || (orderCustomerLocationId ? Number(orderCustomerLocationId) : null);
+      const locName = selectedLoc?.name || 'المقر الرئيسي';
+      const locAddress = selectedLoc?.address || orderCustomer?.address || '';
+
+      const primaryRep = assignedRepsList.find(r => r.is_primary) || assignedRepsList[0];
+
+      const res = await api.dispatchTrip({
+        rep_id: Number(primaryRep.rep_id),
+        assigned_reps: assignedRepsList,
+        category: workOrderCategory,
+        items: itemsPayload,
+        customer_ids: customerIds,
+        notes: newPlanNotes,
+        order_type: orderType,
+        maintenance_notes: maintenanceNotes,
+        service_fee: Number(serviceFee || 0),
+        device_model: deviceModel.trim(),
+        serial_number: serialNumber.trim(),
+        maintenance_status: maintenanceStatus,
+        customer_location_id: locId,
+        customer_location_name: locName,
+        customer_location_address: locAddress
+      });
+
+      if (res.success) {
+        setPlanSuccess('🚀 تم اعتماد أمر الشغل بنجاح وإرساله للمناديب وإشعارهم في الميدان!');
+        await loadAllData(true);
+        setTimeout(() => {
+          setIsNewPlanOpen(false);
+        }, 1200);
+      } else {
+        setPlanError(res.message || 'فشل في اعتماد أمر الشغل');
+      }
+    } catch (err) {
+      setPlanError(err.message || 'حدث خطأ في الخادم أثناء اعتماد أمر الشغل');
+    } finally {
+      setSubmittingPlan(false);
+    }
+  };
+
+  // Quick Add Rep Handler
+  const handleQuickAddRep = async (e) => {
+    e.preventDefault();
+    if (!newRepName || !newRepUsername || !newRepPassword) {
+      alert('الاسم واسم المستخدم وكلمة المرور مطلوبة');
+      return;
+    }
+    setSubmittingRep(true);
+    try {
+      const res = await api.createRep({
+        name: newRepName,
+        username: newRepUsername,
+        password: newRepPassword,
+        phone: newRepPhone
+      });
+      if (res.success) {
+        alert('✅ تم تسجيل المندوب بنجاح!');
+        const updatedReps = await api.getReps();
+        if (updatedReps.success) {
+          setReps(updatedReps.reps || []);
+          if (res.repId) setNewPlanRepId(res.repId.toString());
+        }
+        setIsQuickAddRepOpen(false);
+        setNewRepName('');
+        setNewRepUsername('');
+        setNewRepPassword('');
+        setNewRepPhone('');
+      } else {
+        alert(res.message || 'فشل في تسجيل المندوب');
+      }
+    } catch (err) {
+      alert(err.message || 'خطأ في إنشاء المندوب');
+    } finally {
+      setSubmittingRep(false);
+    }
+  };
+
+  // --------------------------------------------------------------------------
+  // Settlement Handlers
+  // --------------------------------------------------------------------------
+  const openSettlementModal = (trip) => {
+    setSettleTripModal(trip);
+    setSettleNotes('');
+    setSettleError('');
+
+    const initReturns = {};
+    (trip.items || []).forEach(item => {
+      const expected = Math.max(0, item.quantity_given - item.quantity_sold);
+      initReturns[item.product_id] = expected;
+    });
+    setSettleReturns(initReturns);
+
+    const initialCash = getTripRequiredAmount(trip);
+    setSettleCash(initialCash.toString());
+  };
+
+  const handleConfirmSettlement = async (e) => {
+    e.preventDefault();
+    if (!settleTripModal) return;
+
+    setSettleError('');
+    setSubmittingSettle(true);
+
+    const returnsArray = (settleTripModal.items || []).map(item => ({
+      product_id: item.product_id,
+      quantity_returned: Number(settleReturns[item.product_id] || 0)
+    }));
+
+    try {
+      const res = await api.settleTrip(
+        settleTripModal.id,
+        returnsArray,
+        Number(settleCash || 0),
+        settleNotes
+      );
+
+      if (res.success) {
+        alert('🎉 تم تقفيل أمر الشغل والرحلة بنجاح، وتم إرجاع البضاعة المتبقية للمخزن!');
+        setSettleTripModal(null);
+        await loadAllData(true);
+      } else {
+        setSettleError(res.message || 'فشل في تقفيل الرحلة');
+      }
+    } catch (err) {
+      setSettleError(err.message || 'خطأ في عملية التقفيل');
+    } finally {
+      setSubmittingSettle(false);
+    }
+  };
+
+  // Helper for Order Type Badge
+  const getOrderTypeBadge = (type) => {
+    switch (type) {
+      case 'service':
+        return (
+          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
+            <Wrench className="w-3 h-3" />
+            <span>خدمة صيانة</span>
+          </span>
+        );
+      case 'both':
+        return (
+          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-purple-50 text-purple-700 border border-purple-200">
+            <Sparkles className="w-3 h-3" />
+            <span>صيانة + أصناف</span>
+          </span>
+        );
+      default:
+        return (
+          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-blue-50 text-blue-700 border border-blue-200">
+            <Package className="w-3 h-3" />
+            <span>أصناف / بضاعة</span>
+          </span>
+        );
+    }
+  };
+
+  // Helper for Status Badge
+  const getStatusBadge = (status) => {
+    switch (status) {
+      case 'in_progress':
+        return (
+          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-blue-100 text-blue-800 border border-blue-200">
+            <span className="w-2 h-2 rounded-full bg-blue-600 animate-ping"></span>
+            في الميدان
+          </span>
+        );
+      case 'prepared':
+        return (
+          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-black bg-purple-100 text-purple-900 border border-purple-300 shadow-2xs animate-pulse">
+            <span className="w-2 h-2 rounded-full bg-purple-600"></span>
+            <span>✨ مجهز (بانتظار التأكيد)</span>
+          </span>
+        );
+      case 'confirmed':
+        return (
+          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-black bg-emerald-100 text-emerald-900 border border-emerald-300 shadow-2xs">
+            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+            <span>✅ مؤكد ومعتمد</span>
+          </span>
+        );
+      case 'returned':
+        return (
+          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-amber-100 text-amber-800 border border-amber-300 animate-pulse">
+            🚩 عاد للمقر (جاهز للتقفيل)
+          </span>
+        );
+      case 'pending_start':
+        return (
+          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-slate-100 text-slate-700 border border-slate-200">
+            ⏳ بانتظار الانطلاق
+          </span>
+        );
+      case 'settled':
+        return (
+          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-slate-200 text-slate-800 border border-slate-300">
+            <CheckCircle2 className="w-3.5 h-3.5 text-slate-600" />
+            تم التقفيل والتسوية
+          </span>
+        );
+      default:
+        return <span className="text-xs text-slate-500">{status}</span>;
+    }
+  };
+
+  // All Trips & Filtering
+  const allTrips = [...activeTrips, ...historyTrips];
+  const filteredTrips = allTrips.filter((t) => {
+    const matchesStatus = statusFilter === 'all' ? true : t.status === statusFilter;
+    const matchesCategory = categoryFilter === 'all' ? true : (t.category || 'maintenance') === categoryFilter;
+    const q = (debouncedSearchQuery || '').trim().toLowerCase();
+    const matchesSearch = 
+      !q ||
+      t.rep_name?.toLowerCase().includes(q) ||
+      t.rep_phone?.includes(q) ||
+      t.id.toString().includes(q) ||
+      t.serial_number?.toLowerCase().includes(q) ||
+      t.device_model?.toLowerCase().includes(q) ||
+      t.maintenance_notes?.toLowerCase().includes(q) ||
+      t.assigned_reps?.some(r => r.rep_name?.toLowerCase().includes(q) || r.rep_phone?.includes(q)) ||
+      t.assigned_customers?.some(c => 
+        c.customer_name?.toLowerCase().includes(q) ||
+        c.business_name?.toLowerCase().includes(q)
+      );
+    return matchesStatus && matchesCategory && matchesSearch;
+  });
+
+  // KPI Calculations
+  const activeRepsCount = activeTrips.filter(t => t.status === 'in_progress' || t.status === 'returned').length;
+  const totalAssignedOrders = allTrips.reduce((acc, t) => acc + (t.assigned_customers?.length || 0), 0);
+  const deliveredOrdersCount = allTrips.reduce((acc, t) => {
+    const delivered = (t.assigned_customers || []).filter(c => c.delivery_status === 'delivered').length;
+    return acc + delivered;
+  }, 0);
+  const totalSalesVolume = allTrips.reduce((acc, t) => acc + getTripRequiredAmount(t), 0);
+  const totalCashCollected = allTrips.reduce((acc, t) => acc + Number(t.cash_collected || 0), 0);
+  const deliveryRate = totalAssignedOrders > 0 ? Math.round((deliveredOrdersCount / totalAssignedOrders) * 100) : 0;
+
+  return (
+    <div className="space-y-6">
+      {/* 1. TOP HEADER & NEW WORK ORDER BUTTON */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-black text-slate-900 tracking-tight flex items-center gap-2">
+            <ClipboardList className="w-7 h-7 text-blue-600" />
+            <span>خطة العمل وأوامر الشغل</span>
+          </h1>
+          <p className="text-xs sm:text-sm text-slate-500 mt-1">
+            إصدار ومتابعة أوامر الشغل للمناديب (صيانة / أصناف)، تتبع خطوط السير، وتقفيل الفواتير.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => loadAllData(true)}
+            disabled={refreshing}
+            className="p-2.5 bg-white border border-slate-200 hover:bg-slate-50 text-slate-600 rounded-2xl shadow-xs transition-colors cursor-pointer"
+            title="تحديث البيانات"
+          >
+            <RefreshCw className={`w-4 h-4 ${refreshing ? 'animate-spin text-blue-600' : ''}`} />
+          </button>
+
+          {/* RENAME TO: أمر شغل جديد */}
+          {/* Quick Scan Barcode Button */}
+          <button
+            type="button"
+            onClick={() => setIsSearchScannerOpen(true)}
+            className="px-4 py-2.5 bg-slate-100 hover:bg-blue-50 text-slate-700 hover:text-blue-700 border border-slate-200 hover:border-blue-300 font-bold text-xs sm:text-sm rounded-2xl shadow-xs transition-all flex items-center gap-2 cursor-pointer"
+            title="مسح باركود جهاز والبحث الفوري عنه"
+          >
+            <Camera className="w-4 h-4 text-blue-600" />
+            <span>مسح باركود جهاز</span>
+          </button>
+
+          <button
+            onClick={openNewWorkOrderModal}
+            className="px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs sm:text-sm rounded-2xl shadow-md shadow-blue-500/25 transition-all flex items-center gap-2 cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            <span>أمر شغل جديد</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Real-time Socket Attendance Alert Banner */}
+      {attendanceNotice && (
+        <div className="p-3.5 bg-gradient-to-r from-rose-600 via-rose-700 to-red-700 text-white rounded-2xl shadow-lg border border-rose-400 flex items-center justify-between gap-3 animate-in fade-in slide-in-from-top-2 duration-300">
+          <div className="flex items-center gap-2.5 font-bold text-xs sm:text-sm">
+            <LogOut className="w-5 h-5 shrink-0 animate-bounce" />
+            <span>{attendanceNotice}</span>
+          </div>
+          <button 
+            type="button" 
+            onClick={() => setAttendanceNotice(null)}
+            className="p-1 hover:bg-white/20 rounded-lg text-white/80 hover:text-white transition-colors cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Quick Summary of Clocked-out / Unavailable Reps Today */}
+      {reps.some(r => r.is_clocked_out === 1) && (
+        <div className="p-3 bg-rose-50/80 border border-rose-200 rounded-2xl flex items-center justify-between gap-3 flex-wrap text-xs">
+          <div className="flex items-center gap-2 font-bold text-rose-900">
+            <div className="w-2.5 h-2.5 rounded-full bg-rose-600 animate-ping"></div>
+            <LogOut className="w-4 h-4 text-rose-600" />
+            <span>مناديب سجلوا انصرافهم اليوم (غير متاحين لإسناد أوامر شغل جديدة):</span>
+          </div>
+          <div className="flex items-center gap-2 flex-wrap">
+            {reps.filter(r => r.is_clocked_out === 1).map(r => {
+              const outTime = r.today_clock_out ? (r.today_clock_out.includes(' ') ? r.today_clock_out.split(' ')[1] : r.today_clock_out) : '';
+              return (
+                <span key={r.id} className="bg-white px-2.5 py-1 rounded-xl border border-rose-200 text-rose-700 font-bold flex items-center gap-1.5 shadow-2xs">
+                  <span>🚗 {r.name}</span>
+                  {outTime && (
+                    <span className="text-[10px] bg-rose-100 text-rose-800 px-1.5 py-0.2 rounded font-mono font-medium">
+                      انصراف: {outTime}
+                    </span>
+                  )}
+                </span>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* KPI DASHBOARD CARDS */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+        <div className="bg-white p-4 rounded-3xl border border-slate-200 shadow-xs">
+          <div className="flex items-center justify-between text-slate-400 mb-2">
+            <span className="text-xs font-semibold">مناديب في الميدان</span>
+            <div className="w-8 h-8 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center">
+              <Truck className="w-4 h-4" />
+            </div>
+          </div>
+          <div className="text-2xl font-black text-slate-900">{activeRepsCount} <span className="text-xs font-normal text-slate-400">مندوب</span></div>
+          <div className="text-[11px] text-blue-600 font-medium mt-1">أوامر شغل قيد التنفيذ</div>
+        </div>
+
+        <div className="bg-white p-4 rounded-3xl border border-slate-200 shadow-xs">
+          <div className="flex items-center justify-between text-slate-400 mb-2">
+            <span className="text-xs font-semibold">نسبة إنجاز الأوردرات</span>
+            <div className="w-8 h-8 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center">
+              <CheckCircle2 className="w-4 h-4" />
+            </div>
+          </div>
+          <div className="text-2xl font-black text-emerald-600">{deliveryRate}%</div>
+          <div className="text-[11px] text-slate-500 mt-1">
+            تم تنفيذ <b>{deliveredOrdersCount}</b> من أصل <b>{totalAssignedOrders}</b> أمر شغل
+          </div>
+        </div>
+
+        <div className="bg-white p-4 rounded-3xl border border-slate-200 shadow-xs">
+          <div className="flex items-center justify-between text-slate-400 mb-2">
+            <span className="text-xs font-semibold">إجمالي المبيعات والخدمات</span>
+            <div className="w-8 h-8 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
+              <DollarSign className="w-4 h-4" />
+            </div>
+          </div>
+          <div className="text-2xl font-black text-slate-900">{totalSalesVolume.toLocaleString()} <span className="text-xs font-normal text-slate-400">ج.م</span></div>
+          <div className="text-[11px] text-indigo-600 font-medium mt-1">فواتير مبيعات + رسوم صيانة</div>
+        </div>
+
+        <div className="bg-white p-4 rounded-3xl border border-slate-200 shadow-xs">
+          <div className="flex items-center justify-between text-slate-400 mb-2">
+            <span className="text-xs font-semibold">النقدية المحصلة فعلياً</span>
+            <div className="w-8 h-8 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center">
+              <FileCheck className="w-4 h-4" />
+            </div>
+          </div>
+          <div className="text-2xl font-black text-amber-700">{totalCashCollected.toLocaleString()} <span className="text-xs font-normal text-slate-400">ج.م</span></div>
+          <div className="text-[11px] text-amber-600 font-medium mt-1">المستلم والمورد بالخزينة</div>
+        </div>
+      </div>
+
+      {/* FILTER & SEARCH BAR */}
+      <div className="bg-white p-4 rounded-3xl border border-slate-200 shadow-xs space-y-3">
+        {/* Row 1: Category Filter Pills */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-2.5 border-b border-slate-100">
+          <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700 shrink-0">
+            <Layers className="w-4 h-4 text-blue-600" />
+            <span>تصنيف أمر الشغل:</span>
+          </div>
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0 scrollbar-none flex-wrap">
+            <button
+              type="button"
+              onClick={() => setCategoryFilter('all')}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
+                categoryFilter === 'all'
+                  ? 'bg-slate-900 text-white shadow-xs'
+                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+              }`}
+            >
+              الكل (جميع الأقسام)
+            </button>
+            {WORK_ORDER_CATEGORIES.map((cat) => (
+              <button
+                key={cat.id}
+                type="button"
+                onClick={() => setCategoryFilter(cat.id)}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
+                  categoryFilter === cat.id
+                    ? 'bg-blue-600 text-white shadow-xs ring-2 ring-blue-300'
+                    : 'bg-slate-50 text-slate-700 hover:bg-slate-100 border border-slate-200'
+                }`}
+              >
+                <span>{cat.icon}</span>
+                <span>{cat.label}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Row 2: Status Tabs & Search Box */}
+        <div className="flex flex-col md:flex-row items-center justify-between gap-3">
+          <div className="flex items-center gap-1 overflow-x-auto w-full md:w-auto pb-1 md:pb-0 scrollbar-none">
+            {[
+              { id: 'all', label: 'الكل' },
+              { id: 'prepared', label: '✨ مجهز (بانتظار التأكيد)' },
+              { id: 'confirmed', label: '✅ مؤكد ومعتمد' },
+              { id: 'in_progress', label: 'في الميدان' },
+              { id: 'returned', label: 'عاد للمقر' },
+              { id: 'pending_start', label: 'بانتظار الانطلاق' },
+              { id: 'settled', label: 'مقفلة / منتهية' }
+            ].map((tab) => (
+              <button
+                key={tab.id}
+                onClick={() => setStatusFilter(tab.id)}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
+                  statusFilter === tab.id
+                    ? 'bg-blue-600 text-white shadow-xs'
+                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-2 w-full md:w-auto">
+            <div className="relative flex-1 md:w-64">
+              <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                placeholder="بحث بالمندوب، العميل، السيريال، أو العطل..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                className="w-full pr-9 pl-3 py-2 bg-slate-50 border border-slate-200 rounded-2xl text-xs focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:bg-white font-medium"
+              />
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setIsSearchScannerOpen(true)}
+              className="px-3.5 py-2 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded-2xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shadow-xs shrink-0"
+              title="مسح باركود / QR جهاز للبحث الفوري"
+            >
+              <Camera className="w-4 h-4 text-blue-600" />
+              <span>مسح كود</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* WORK ORDERS LIST */}
+      {loading ? (
+        <div className="bg-white rounded-3xl border border-slate-200 p-12 text-center text-slate-500 space-y-3">
+          <div className="animate-spin w-8 h-8 border-3 border-blue-600 border-t-transparent rounded-full mx-auto"></div>
+          <p className="text-xs">جاري تحميل أوامر الشغل...</p>
+        </div>
+      ) : filteredTrips.length === 0 ? (
+        <div className="bg-white rounded-3xl border border-slate-200 p-12 text-center text-slate-400 space-y-3 shadow-xs">
+          <ClipboardList className="w-12 h-12 text-slate-300 mx-auto" />
+          <h3 className="font-bold text-slate-700 text-sm">لا توجد أوامر شغل مطابقة للبحث أو الفلتر</h3>
+          <p className="text-xs max-w-sm mx-auto">
+            يمكنك تسجيل أمر شغل جديد وتحديد العميل ونوع العمل (صيانة / أصناف) بالضغط على زر "أمر شغل جديد" أعلاه.
+          </p>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-4">
+          {filteredTrips.map((trip) => {
+            const stopsCount = trip.assigned_customers?.length || 0;
+            const deliveredCount = (trip.assigned_customers || []).filter(c => c.delivery_status === 'delivered').length;
+            const progressPct = stopsCount > 0 ? Math.round((deliveredCount / stopsCount) * 100) : 0;
+            const isSettled = trip.status === 'settled';
+            const customerObj = trip.assigned_customers?.[0] || null;
+
+            return (
+              <div 
+                key={trip.id}
+                className={`bg-white rounded-3xl border p-5 sm:p-6 transition-all shadow-xs hover:shadow-md space-y-4 ${
+                  trip.status === 'returned'
+                    ? 'border-amber-300 bg-amber-50/15'
+                    : isSettled
+                    ? 'border-slate-200 bg-slate-50/40 opacity-95'
+                    : 'border-slate-200'
+                }`}
+              >
+                {/* 1. TOP HEADER: Rep Info, Order #, Badges & Action Buttons */}
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100">
+                  <div className="flex items-center gap-3">
+                    <div className={`w-11 h-11 rounded-2xl flex items-center justify-center font-bold text-sm shadow-xs shrink-0 ${
+                      trip.order_type === 'service' ? 'bg-indigo-600 text-white' :
+                      trip.order_type === 'both' ? 'bg-purple-600 text-white' :
+                      isSettled ? 'bg-slate-200 text-slate-700' : 'bg-blue-600 text-white'
+                    }`}>
+                      {trip.order_type === 'service' ? <Wrench className="w-5 h-5" /> : <Truck className="w-5 h-5" />}
+                    </div>
+
+                    <div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-black text-slate-900 text-base">{trip.rep_name}</span>
+                        <span className="text-xs font-mono font-bold text-slate-400">#أمر-{trip.id}</span>
+                        {getCategoryBadge(trip.category)}
+                        {getOrderTypeBadge(trip.order_type)}
+                        {getStatusBadge(trip.status)}
+
+                        {/* Rep Attendance & Clock-out Availability Badge */}
+                        {(() => {
+                          const repInfo = reps.find(r => r.id === trip.rep_id);
+                          const isClockedOut = trip.rep_is_clocked_out === 1 || repInfo?.is_clocked_out === 1;
+                          const isOnLeave = trip.rep_is_on_leave === 1 || repInfo?.is_on_leave === 1;
+
+                          if (isClockedOut) {
+                            const rawTime = repInfo?.today_clock_out || trip.rep_clock_out || '';
+                            const outTime = rawTime.includes(' ') ? rawTime.split(' ')[1] : rawTime;
+                            return (
+                              <span 
+                                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 text-rose-800 border border-rose-300 shadow-2xs animate-pulse"
+                                title={`المندوب مسجل انصرافه لليوم ${outTime ? `الساعة ${outTime}` : ''} وغير متاح`}
+                              >
+                                <LogOut className="w-3 h-3 text-rose-600" />
+                                <span>غير متاح (تم تسجيل الانصراف {outTime ? `الساعة ${outTime}` : ''})</span>
+                              </span>
+                            );
+                          }
+                          if (isOnLeave) {
+                            return (
+                              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800 border border-amber-300 shadow-2xs">
+                                <span>🏖️ غير متاح (إجازة رسمية)</span>
+                              </span>
+                            );
+                          }
+                          return null;
+                        })()}
+                      </div>
+
+                      {/* Multi-Rep Team Badges */}
+                      {trip.assigned_reps && trip.assigned_reps.length > 0 && (
+                        <div className="flex items-center gap-1.5 flex-wrap mt-1.5">
+                          <span className="text-[11px] font-bold text-slate-500 flex items-center gap-1">
+                            <Users className="w-3.5 h-3.5 text-blue-600" />
+                            <span>فريق العمل ({trip.assigned_reps.length}):</span>
+                          </span>
+                          {trip.assigned_reps.map((ar) => (
+                            <span 
+                              key={ar.rep_id} 
+                              className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-[10px] font-bold border ${
+                                ar.is_primary ? 'bg-blue-50 text-blue-900 border-blue-200 shadow-2xs' : 'bg-slate-50 text-slate-700 border-slate-200'
+                              }`}
+                            >
+                              <span>{ar.rep_name || ar.name}</span>
+                              {ar.is_primary ? <span className="text-[9px] bg-blue-600 text-white px-1 rounded font-bold">مسئول رئيسي</span> : null}
+                              {ar.employment_type === 'piece_rate' && (
+                                <span className="text-[9px] bg-amber-100 text-amber-800 px-1 rounded font-bold">بالقطعة</span>
+                              )}
+                              <span className="text-[9px] text-slate-500 font-mono">
+                                {ar.commission_type === 'percent' ? `${ar.commission_value}%` : `${ar.commission_value} ج.م`}
+                              </span>
+                              {ar.is_settled ? (
+                                <span className="text-[9px] text-emerald-700 font-bold">✓ تم الصرف</span>
+                              ) : null}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="text-xs text-slate-400 mt-0.5 flex items-center gap-3 flex-wrap font-medium">
+                        {trip.rep_phone && (
+                          <a href={`tel:${trip.rep_phone}`} className="hover:text-blue-600 flex items-center gap-1 font-mono">
+                            <Phone className="w-3 h-3 text-slate-400" />
+                            <span>{trip.rep_phone}</span>
+                          </a>
+                        )}
+                        <span className="flex items-center gap-1">
+                          <Clock className="w-3 h-3 text-slate-400" />
+                          <span>خروج: {new Date(trip.start_time || trip.created_at).toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' })}</span>
+                        </span>
+                        <span className="flex items-center gap-1">
+                          <Calendar className="w-3 h-3 text-slate-400" />
+                          <span>{new Date(trip.created_at).toLocaleDateString('ar-EG')}</span>
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Prominent Action Buttons Bar */}
+                  <div className="flex items-center gap-2 flex-wrap shrink-0">
+                    {/* Manager Approval & Confirmation Button */}
+                    {trip.status === 'prepared' && (
+                      <button
+                        onClick={() => handleConfirmTrip(trip)}
+                        className="px-3.5 py-2 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 active:scale-95 text-white text-xs font-black rounded-xl shadow-md transition-all flex items-center gap-1.5 cursor-pointer ring-2 ring-emerald-300 animate-pulse"
+                        title="اعتماد وتأكيد أمر الشغل وصرف عمولات المناديب بالقطعة فورياً"
+                      >
+                        <CheckCircle2 className="w-4 h-4" />
+                        <span>اعتماد وتأكيد أمر الشغل ✅</span>
+                      </button>
+                    )}
+
+                    {/* Quick Prepare Button if in_progress or returned */}
+                    {(trip.status === 'in_progress' || trip.status === 'returned') && (
+                      <button
+                        onClick={() => handlePrepareTrip(trip)}
+                        className="px-3 py-2 bg-purple-50 hover:bg-purple-100 active:scale-95 text-purple-800 text-xs font-bold rounded-xl transition-all flex items-center gap-1.5 cursor-pointer border border-purple-200 shadow-xs"
+                        title="تحويل أمر الشغل لحالة (مجهز) للمراجعة والتعديل قبل التأكيد النهائي"
+                      >
+                        <Sparkles className="w-3.5 h-3.5 text-purple-600" />
+                        <span>إتمام وتجهيز</span>
+                      </button>
+                    )}
+
+                    {/* Barcode & Device History Modal Button */}
+                    <button
+                      onClick={() => setBarcodeTripModal(trip)}
+                      className="px-3.5 py-2 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 active:scale-95 text-white text-xs font-bold rounded-xl shadow-xs transition-all flex items-center gap-1.5 cursor-pointer"
+                      title="توليد وطباعة الباركود وسجل صيانة الجهاز"
+                    >
+                      <QrCode className="w-4 h-4" />
+                      <span>الباركود والكارت</span>
+                    </button>
+
+                    {/* Edit Work Order Button */}
+                    <button
+                      onClick={() => setEditTripModal(trip)}
+                      className="px-3 py-2 bg-amber-50 hover:bg-amber-100 active:scale-95 text-amber-800 text-xs font-bold rounded-xl transition-all flex items-center gap-1.5 cursor-pointer border border-amber-200 shadow-xs"
+                      title="تعديل أمر الشغل وبيانات الصيانة"
+                    >
+                      <Wrench className="w-3.5 h-3.5 text-amber-600" />
+                      <span>تعديل</span>
+                    </button>
+
+                    {/* Details Button */}
+                    <button
+                      onClick={() => setDetailsTrip(trip)}
+                      className="px-3 py-2 bg-slate-100 hover:bg-slate-200 active:scale-95 text-slate-700 text-xs font-bold rounded-xl transition-all flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Eye className="w-3.5 h-3.5" />
+                      <span>التفاصيل</span>
+                    </button>
+
+                    {/* Settlement Button */}
+                    {!isSettled && (
+                      <button
+                        onClick={() => openSettlementModal(trip)}
+                        className={`px-3 py-2 text-white text-xs font-bold rounded-xl shadow-xs transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 ${
+                          trip.status === 'returned'
+                            ? 'bg-amber-500 hover:bg-amber-600 ring-2 ring-amber-300'
+                            : 'bg-emerald-600 hover:bg-emerald-700'
+                        }`}
+                      >
+                        <Lock className="w-3.5 h-3.5" />
+                        <span>تقفيل وتسوية</span>
+                      </button>
+                    )}
+
+                    {/* Live Tracking Icon */}
+                    {!isSettled && setActiveTab && (
+                      <button
+                        onClick={() => setActiveTab('mapbox-tracking')}
+                        className="p-2 bg-blue-50 hover:bg-blue-100 text-blue-700 rounded-xl transition-colors cursor-pointer"
+                        title="تتبع مباشر على الخريطة"
+                      >
+                        <Radio className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* 2. MIDDLE GRID: Structured 3-Column Info Cards */}
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
+                  
+                  {/* Customer Card */}
+                  <div className="bg-slate-50/80 rounded-2xl p-3.5 border border-slate-200/80 space-y-1.5 text-xs">
+                    <span className="text-slate-400 font-bold text-[11px] flex items-center gap-1">
+                      <User className="w-3.5 h-3.5 text-blue-600" />
+                      بيانات العميل المستهدف
+                    </span>
+                    {customerObj ? (
+                      <div>
+                        <div className="font-bold text-slate-900 text-sm">
+                          {customerObj.business_name || customerObj.customer_name}
+                        </div>
+                        <div className="text-slate-600 mt-0.5 flex items-center gap-1">
+                          <span className="font-semibold">{customerObj.customer_name}</span>
+                          {customerObj.phone && (
+                            <span className="font-mono text-slate-500" dir="ltr">({customerObj.phone})</span>
+                          )}
+                        </div>
+                        {Boolean(trip.customer_location_name || customerObj.customer_location_name) && (
+                          <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-100/80 text-blue-900 border border-blue-200 text-[10px] font-bold mt-1">
+                            <MapPin className="w-3 h-3 text-blue-600 shrink-0" />
+                            <span>الموقع: {trip.customer_location_name || customerObj.customer_location_name}</span>
+                          </div>
+                        )}
+                        {(trip.customer_location_address || customerObj.customer_location_address || customerObj.address) && (
+                          <div className="text-slate-500 mt-1 flex items-start gap-1 text-[11px] leading-relaxed">
+                            <MapPin className="w-3 h-3 text-slate-400 shrink-0 mt-0.5" />
+                            <span>{trip.customer_location_address || customerObj.customer_location_address || customerObj.address}</span>
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="text-slate-400 italic py-1">عميل غير محدد بأمر الشغل</div>
+                    )}
+                  </div>
+
+                  {/* Device & Serial Specs Card */}
+                  <div className="bg-indigo-50/50 rounded-2xl p-3.5 border border-indigo-100 space-y-1.5 text-xs">
+                    <span className="text-indigo-900 font-bold text-[11px] flex items-center justify-between">
+                      <span className="flex items-center gap-1">
+                        <Smartphone className="w-3.5 h-3.5 text-indigo-600" />
+                        مواصفات الجهاز والسيريال
+                      </span>
+                      {trip.maintenance_status && (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 border border-indigo-200">
+                          {trip.maintenance_status === 'received' ? 'استلام' :
+                           trip.maintenance_status === 'under_inspection' ? 'فحص وتشخيص' :
+                           trip.maintenance_status === 'in_progress' ? 'جاري الإصلاح' :
+                           trip.maintenance_status === 'waiting_parts' ? 'بانتظار قطع غيار' :
+                           trip.maintenance_status === 'repaired' ? 'تم الإصلاح' :
+                           trip.maintenance_status === 'delivered' ? 'تم التسليم' : trip.maintenance_status}
+                        </span>
+                      )}
+                    </span>
+
+                    <div>
+                      <div className="font-bold text-slate-900">
+                        {trip.device_model || (trip.order_type === 'service' ? 'جهاز صيانة' : 'أمر بضاعة')}
+                      </div>
+
+                      {trip.serial_number ? (
+                        <div className="mt-1 flex items-center gap-2 flex-wrap">
+                          <span className="text-[11px] font-mono font-bold text-blue-700 bg-white px-2 py-0.5 rounded border border-blue-200">
+                            S/N: {trip.serial_number}
+                          </span>
+                          {trip.device_orders_count > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setBarcodeTripModal(trip)}
+                              className="text-[10px] font-bold text-purple-700 bg-purple-100/70 hover:bg-purple-200/70 px-2 py-0.5 rounded-full border border-purple-200 transition-colors cursor-pointer"
+                              title="اضغط لعرض السجل التاريخي"
+                            >
+                              {trip.device_orders_count} صيانة مسجلة
+                            </button>
+                          )}
+                        </div>
+                      ) : (
+                        <span className="text-[11px] text-slate-400">بدون سيريال مسجل</span>
+                      )}
+                    </div>
+
+                    {trip.service_fee > 0 && (
+                      <div className="pt-1 text-[11px] text-emerald-700 font-bold">
+                        رسوم الكشف والمصنعية: {trip.service_fee} ج.م
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Financials & Delivery Progress Card */}
+                  <div className="bg-slate-50/80 rounded-2xl p-3.5 border border-slate-200/80 flex flex-col justify-between text-xs space-y-2">
+                    <span className="text-slate-400 font-bold text-[11px] flex items-center gap-1">
+                      <DollarSign className="w-3.5 h-3.5 text-emerald-600" />
+                      الماليات ونسبة الإنجاز
+                    </span>
+
+                    <div className="grid grid-cols-2 gap-2 text-xs">
+                      <div className="bg-white p-2 rounded-xl border border-slate-200">
+                        <span className="text-[10px] text-slate-400 block">إجمالي المستحق:</span>
+                        <span className="font-black text-slate-900 font-mono text-sm">
+                          {getTripRequiredAmount(trip).toLocaleString()} ج.م
+                        </span>
+                      </div>
+                      <div className="bg-white p-2 rounded-xl border border-slate-200">
+                        <span className="text-[10px] text-slate-400 block">المحصل فعلياً:</span>
+                        <span className="font-black text-emerald-700 font-mono text-sm">
+                          {Number(trip.cash_collected || 0).toLocaleString()} ج.م
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Progress Bar */}
+                    <div className="space-y-1">
+                      <div className="flex justify-between items-center text-[11px]">
+                        <span className="text-slate-500 font-medium">حالة التوصيل</span>
+                        <span className="font-bold text-slate-800 font-mono">{deliveredCount} / {stopsCount} ({progressPct}%)</span>
+                      </div>
+                      <div className="w-full h-2 bg-slate-200 rounded-full overflow-hidden">
+                        <div 
+                          className={`h-full transition-all duration-500 ${progressPct === 100 ? 'bg-emerald-500' : 'bg-blue-600'}`}
+                          style={{ width: `${progressPct}%` }}
+                        ></div>
+                      </div>
+                    </div>
+                  </div>
+
+                </div>
+
+                {/* 3. Maintenance Notes (Full width without truncation) */}
+                {trip.maintenance_notes && (
+                  <div className="bg-amber-50/60 rounded-2xl p-3.5 border border-amber-200/80 text-xs">
+                    <span className="font-bold text-amber-900 block mb-1 flex items-center gap-1.5">
+                      <Wrench className="w-3.5 h-3.5 text-amber-700" />
+                      تفاصيل وتشخيص الصيانة وملاحظات الفني:
+                    </span>
+                    <p className="text-slate-700 bg-white/80 p-2.5 rounded-xl border border-amber-100/80 whitespace-pre-wrap leading-relaxed">
+                      {trip.maintenance_notes}
+                    </p>
+                  </div>
+                )}
+
+                {/* 4. Attached Products / Spare Parts Badges */}
+                {trip.items && trip.items.length > 0 && (
+                  <div className="flex items-center gap-2 flex-wrap text-xs pt-1">
+                    <span className="text-slate-500 font-semibold flex items-center gap-1">
+                      <Package className="w-3.5 h-3.5 text-slate-400" />
+                      الأصناف وقطع الغيار:
+                    </span>
+                    {trip.items.map((it, idx) => (
+                      <span key={idx} className="bg-slate-100 text-slate-800 px-2.5 py-1 rounded-lg border border-slate-200 font-medium flex items-center gap-1">
+                        <span>{it.product_name || it.name}</span>
+                        <span className="bg-blue-100 text-blue-800 font-mono text-[10px] px-1.5 py-0.2 rounded font-bold">
+                          ×{it.quantity_given || it.quantity} {it.unit || 'قطعة'}
+                        </span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* 2. MODAL: أمر شغل جديد (NEW WORK ORDER MODAL)                           */}
+      {/* ===================================================================== */}
+      {isNewPlanOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+          <div className="bg-white rounded-3xl max-w-3xl w-full p-5 sm:p-6 shadow-2xl border border-slate-100 max-h-[92vh] flex flex-col my-auto">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100 shrink-0">
+              <div className="flex items-center gap-2">
+                <div className="w-10 h-10 rounded-2xl bg-blue-600 text-white flex items-center justify-center shadow-xs">
+                  <ClipboardList className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-slate-900 text-base">إصدار أمر شغل جديد</h3>
+                  <p className="text-xs text-slate-500">حدد العميل، نوع العملية (صيانة / أصناف)، وأسند العمل للمندوب</p>
+                </div>
+              </div>
+              <button onClick={() => setIsNewPlanOpen(false)} className="p-1.5 text-slate-400 hover:text-slate-600 rounded-lg">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleCreateWorkOrder} className="space-y-5 overflow-y-auto py-4 flex-1">
+              {planError && (
+                <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 text-xs rounded-xl font-bold">
+                  {planError}
+                </div>
+              )}
+              {planSuccess && (
+                <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs rounded-xl font-bold">
+                  {planSuccess}
+                </div>
+              )}
+
+              {/* ------------------------------------------------------------- */}
+              {/* STEP 1: البحث عن العميل أولاً مع زر إضافة عميل جديد              */}
+              {/* ------------------------------------------------------------- */}
+              <div className="bg-slate-50 p-4 rounded-2xl border border-slate-200 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                    <MapPin className="w-4 h-4 text-blue-600" />
+                    <span>1. تحديد العميل المستهدف *</span>
+                  </label>
+
+                  {/* زر إضافة عميل جديد */}
+                  <button
+                    type="button"
+                    onClick={() => setIsAddCustomerOpen(true)}
+                    className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold rounded-xl flex items-center gap-1 shadow-xs transition-colors cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>إضافة عميل جديد باللوكيشن</span>
+                  </button>
+                </div>
+
+                {!orderCustomer ? (
+                  /* Customer Search Box & Live Dropdown */
+                  <div className="relative">
+                    <div className="relative">
+                      <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        placeholder="ابحث بالاسم أو اسم المحل أو رقم الهاتف..."
+                        value={custSearchTerm}
+                        onChange={(e) => {
+                          setCustSearchTerm(e.target.value);
+                          setIsSearchingCustDropdown(true);
+                        }}
+                        onFocus={() => setIsSearchingCustDropdown(true)}
+                        className="w-full pr-9 pl-3 py-2.5 bg-white border border-slate-300 rounded-xl text-xs focus:ring-2 focus:ring-blue-500 focus:outline-hidden font-medium"
+                      />
+                    </div>
+
+                    {isSearchingCustDropdown && (
+                      <div className="absolute top-full right-0 left-0 mt-1 bg-white border border-slate-200 rounded-2xl shadow-xl max-h-52 overflow-y-auto z-30 p-1.5 divide-y divide-slate-100">
+                        {customers
+                          .filter(c => 
+                            !custSearchTerm.trim() ||
+                            c.name?.toLowerCase().includes(custSearchTerm.toLowerCase()) ||
+                            c.business_name?.toLowerCase().includes(custSearchTerm.toLowerCase()) ||
+                            c.phone?.includes(custSearchTerm) ||
+                            c.address?.toLowerCase().includes(custSearchTerm.toLowerCase())
+                          )
+                          .slice(0, 15)
+                          .map(c => (
+                            <div
+                              key={c.id}
+                              onClick={() => {
+                                setOrderCustomer(c);
+                                setIsSearchingCustDropdown(false);
+                                setCustSearchTerm('');
+                              }}
+                              className="p-2.5 hover:bg-blue-50/80 rounded-xl cursor-pointer transition-colors flex items-center justify-between text-xs"
+                            >
+                              <div>
+                                <div className="font-bold text-slate-900">{c.business_name || c.name}</div>
+                                <div className="text-[11px] text-slate-500 mt-0.5">{c.name} • {c.address || 'موقع مسجل بالخريطة'}</div>
+                              </div>
+                              <div className="text-left font-mono text-[11px] text-slate-400">
+                                {c.phone}
+                              </div>
+                            </div>
+                          ))}
+
+                        {customers.filter(c => 
+                          !custSearchTerm.trim() ||
+                          c.name?.toLowerCase().includes(custSearchTerm.toLowerCase()) ||
+                          c.business_name?.toLowerCase().includes(custSearchTerm.toLowerCase()) ||
+                          c.phone?.includes(custSearchTerm)
+                        ).length === 0 && (
+                          <div className="p-4 text-center text-slate-400 text-xs">
+                            لم يتم العثور على هذا العميل، يمكنك الضغط على "إضافة عميل جديد" أعلاه.
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  /* Selected Customer Card */
+                  <div className="p-3 bg-white border-2 border-blue-500/80 rounded-2xl shadow-xs space-y-3">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-3">
+                        <div className="w-10 h-10 rounded-xl bg-blue-100 text-blue-700 flex items-center justify-center font-bold text-sm shrink-0">
+                          🏢
+                        </div>
+                        <div>
+                          <div className="font-bold text-sm text-slate-900">
+                            {orderCustomer.business_name || orderCustomer.name}
+                          </div>
+                          <div className="text-xs text-slate-500 mt-0.5 flex items-center gap-2">
+                            <span>{orderCustomer.name}</span>
+                            <span>•</span>
+                            <span className="font-mono">{orderCustomer.phone}</span>
+                            <span>•</span>
+                            <span className="truncate max-w-xs">{orderCustomer.address || 'العنوان محدد بالإحداثيات'}</span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOrderCustomer(null);
+                          setOrderCustomerLocationId('');
+                        }}
+                        className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition-colors cursor-pointer shrink-0"
+                      >
+                        تغيير العميل
+                      </button>
+                    </div>
+
+                    {/* Customer Location Selector */}
+                    {orderCustomer.locations && orderCustomer.locations.length > 0 && (
+                      <div className="pt-2.5 border-t border-slate-100 space-y-1.5">
+                        <div className="flex items-center justify-between text-xs font-bold text-slate-800">
+                          <span className="flex items-center gap-1.5 text-blue-900">
+                            <MapPin className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                            <span>موقع أو فرع العميل لتنفيذ أمر الشغل:</span>
+                          </span>
+                          {orderCustomer.locations.length > 1 && (
+                            <span className="text-[10px] bg-blue-100 text-blue-800 px-2 py-0.5 rounded-full font-bold">
+                              {orderCustomer.locations.length} مواقع وفروع مسجلة
+                            </span>
+                          )}
+                        </div>
+
+                        <SearchableSelect
+                          options={orderCustomer.locations.map(l => ({
+                            value: l.id !== undefined && l.id !== null ? String(l.id) : '',
+                            label: l.name || 'المقر الرئيسي',
+                            sublabel: l.address || orderCustomer.address || '',
+                            badge: l.is_default ? 'الموقع الافتراضي' : null,
+                            icon: <MapPin className="w-3.5 h-3.5 text-blue-600" />
+                          }))}
+                          value={orderCustomerLocationId}
+                          onChange={(val) => setOrderCustomerLocationId(val ? String(val) : '')}
+                          placeholder="-- اختر موقع أو فرع العميل --"
+                          searchPlaceholder="ابحث في فروع ومواقع العميل..."
+                          clearable={false}
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* ------------------------------------------------------------- */}
+              {/* تصنيف وقسم أمر الشغل (صيانة / تركيب / تجهيزات / معاينات)     */}
+              {/* ------------------------------------------------------------- */}
+              <div className="bg-slate-50 p-3.5 rounded-2xl border border-slate-200 space-y-2">
+                <label className="block text-xs font-bold text-slate-800">
+                  قسم وتصنيف أمر الشغل *
+                </label>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {WORK_ORDER_CATEGORIES.map((cat) => {
+                    const isSelected = workOrderCategory === cat.id;
+                    return (
+                      <button
+                        key={cat.id}
+                        type="button"
+                        onClick={() => setWorkOrderCategory(cat.id)}
+                        className={`p-2.5 rounded-xl border text-xs font-bold transition-all flex items-center justify-center gap-2 cursor-pointer ${
+                          isSelected
+                            ? 'bg-blue-600 text-white border-blue-600 shadow-md shadow-blue-600/20 ring-2 ring-blue-400'
+                            : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        <span className="text-sm">{cat.icon}</span>
+                        <span>{cat.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* ------------------------------------------------------------- */}
+              {/* STEP 2: اختيار نوع أمر الشغل (صيانة ولا أصناف ولا الاثنين)       */}
+              {/* ------------------------------------------------------------- */}
+              <div>
+                <label className="text-xs font-bold text-slate-800 block mb-2">
+                  2. نوع أمر الشغل المطلوب تنفيذه *
+                </label>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setOrderType('service')}
+                    className={`p-3 rounded-2xl border text-right transition-all cursor-pointer ${
+                      orderType === 'service'
+                        ? 'border-indigo-600 bg-indigo-50/80 text-indigo-900 ring-2 ring-indigo-300 shadow-xs'
+                        : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 font-bold text-xs mb-1">
+                      <Wrench className="w-4 h-4 text-indigo-600" />
+                      <span>خدمة صيانة فقط</span>
+                    </div>
+                    <p className="text-[10px] text-slate-500 leading-relaxed">
+                      إصلاح عطل، فحص دوري، أو تركيب مصنعية بدون بضاعة مادية.
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setOrderType('products')}
+                    className={`p-3 rounded-2xl border text-right transition-all cursor-pointer ${
+                      orderType === 'products'
+                        ? 'border-blue-600 bg-blue-50/80 text-blue-900 ring-2 ring-blue-300 shadow-xs'
+                        : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 font-bold text-xs mb-1">
+                      <Package className="w-4 h-4 text-blue-600" />
+                      <span>أصناف / بضاعة فقط</span>
+                    </div>
+                    <p className="text-[10px] text-slate-500 leading-relaxed">
+                      تسليم كراتين ومنتجات من المخزن أو توريد قطع غيار بدون صيانة.
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setOrderType('both')}
+                    className={`p-3 rounded-2xl border text-right transition-all cursor-pointer ${
+                      orderType === 'both'
+                        ? 'border-purple-600 bg-purple-50/80 text-purple-900 ring-2 ring-purple-300 shadow-xs'
+                        : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 font-bold text-xs mb-1">
+                      <Sparkles className="w-4 h-4 text-purple-600" />
+                      <span>صيانة + أصناف معاً</span>
+                    </div>
+                    <p className="text-[10px] text-slate-500 leading-relaxed">
+                      صيانة وتركيب مع تسليم قطع غيار أو بضاعة مرافقة للأمر.
+                    </p>
+                  </button>
+                </div>
+              </div>
+
+              {/* Maintenance Fields (when orderType is 'service' or 'both') */}
+              {(orderType === 'service' || orderType === 'both') && (
+                <div className="bg-indigo-50/60 p-4 rounded-2xl border border-indigo-200 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-indigo-900 flex items-center gap-1.5">
+                      <Wrench className="w-4 h-4 text-indigo-600" />
+                      <span>تفاصيل خدمة الصيانة والمصنعية</span>
+                    </span>
+                    {availableServices.length > 0 && (
+                      <span className="text-[10px] text-indigo-600">
+                        ({availableServices.length} خدمات مسجلة متاحة)
+                      </span>
+                    )}
+                  </div>
+
+                  {availableServices.length > 0 && (
+                    <div>
+                      <label className="text-[11px] font-bold text-slate-700 block mb-1">اختر من الخدمات المسجلة مسبقاً (اختياري)</label>
+                      <select
+                        value={selectedServiceId}
+                        onChange={(e) => {
+                          const sId = e.target.value;
+                          setSelectedServiceId(sId);
+                          const s = availableServices.find(item => item.id.toString() === sId);
+                          if (s) {
+                            setMaintenanceNotes(s.name);
+                            setServiceFee(s.unit_price.toString());
+                          }
+                        }}
+                        className="w-full p-2 bg-white border border-slate-300 rounded-xl text-xs font-medium"
+                      >
+                        <option value="">-- اختر خدمة لتعبئة السعر والوصف تلقائياً --</option>
+                        {availableServices.map(s => (
+                          <option key={s.id} value={s.id}>
+                            {s.name} ({s.unit_price} ج.م)
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  {/* Device Specs & Serial Number Inputs */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                    <div>
+                      <label className="text-[11px] font-bold text-slate-700 block mb-1">
+                        مواصفات وموديل الجهاز
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="مثال: لابتوب Dell G15 / مكيف شارب 1.5 حصان"
+                        value={deviceModel}
+                        onChange={(e) => setDeviceModel(e.target.value)}
+                        className="w-full p-2 bg-white border border-slate-300 rounded-xl text-xs focus:ring-2 focus:ring-indigo-500"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="text-[11px] font-bold text-slate-700 block mb-1">
+                        الرقم التسلسلي (السيريال S/N) *
+                      </label>
+                      <div className="relative">
+                        <input
+                          type="text"
+                          placeholder="مثال: SN-2024-8899"
+                          value={serialNumber}
+                          onChange={(e) => handleSerialChange(e.target.value)}
+                          className="w-full p-2 bg-white border border-slate-300 rounded-xl text-xs font-mono font-bold focus:ring-2 focus:ring-indigo-500 text-left"
+                          dir="ltr"
+                        />
+                        {checkingSerial && (
+                          <div className="absolute left-2.5 top-1/2 -translate-y-1/2">
+                            <div className="w-3.5 h-3.5 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin"></div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Smart Device History Alert if found */}
+                  {deviceSerialHistoryInfo && (
+                    <div className="p-3 bg-gradient-to-r from-blue-100 to-indigo-100 border border-blue-300 text-blue-900 rounded-2xl text-xs flex items-center justify-between gap-2 shadow-xs">
+                      <div className="flex items-center gap-2">
+                        <div className="w-7 h-7 rounded-xl bg-blue-600 text-white flex items-center justify-center shrink-0 font-bold">
+                          <History className="w-4 h-4" />
+                        </div>
+                        <div>
+                          <div className="font-bold text-blue-950">
+                            جهاز مسجل مسبقاً! (تمت له {deviceSerialHistoryInfo.total_orders_count} عمليات صيانة سابقة)
+                          </div>
+                          <div className="text-[11px] text-blue-800">
+                            العميل السابق: {deviceSerialHistoryInfo.customer?.customer_name || 'مسجل'} • الموديل: {deviceSerialHistoryInfo.device_model || 'غير محدد'}
+                          </div>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => setBarcodeTripModal(deviceSerialHistoryInfo.history[0])}
+                        className="px-3 py-1.5 bg-blue-700 hover:bg-blue-800 text-white font-bold rounded-xl text-[11px] shrink-0 transition-colors shadow-xs cursor-pointer flex items-center gap-1"
+                      >
+                        <QrCode className="w-3.5 h-3.5" />
+                        <span>عرض كارت وسجل الجهاز</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Maintenance Initial Status */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="text-[11px] font-bold text-slate-700 block mb-1">حالة استلام الصيانة</label>
+                      <select
+                        value={maintenanceStatus}
+                        onChange={(e) => setMaintenanceStatus(e.target.value)}
+                        className="w-full p-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-indigo-900"
+                      >
+                        <option value="received">📥 استلام الجهاز من العميل</option>
+                        <option value="under_inspection">🔍 قيد الفحص والتشخيص</option>
+                        <option value="in_progress">⚙️ جاري الإصلاح</option>
+                        <option value="waiting_parts">⏳ بانتظار قطع غيار</option>
+                        <option value="repaired">✅ تم الإصلاح بنجاح</option>
+                        <option value="delivered">🚚 تم التسليم للعميل</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="text-[11px] font-bold text-slate-700 block mb-1">تكلفة خدمة الصيانة / المصنعية المقدرة (ج.م)</label>
+                      <input
+                        type="number"
+                        step="any"
+                        min="0"
+                        placeholder="0.00"
+                        value={serviceFee}
+                        onChange={(e) => setServiceFee(e.target.value)}
+                        className="w-full p-2 bg-white border border-slate-300 rounded-xl font-bold font-mono text-emerald-600 text-xs focus:ring-2 focus:ring-indigo-500"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="text-[11px] font-bold text-slate-700 block mb-1">وصف العطل أو الخدمة المطلوبة بالتفصيل *</label>
+                    <textarea
+                      required
+                      value={maintenanceNotes}
+                      onChange={(e) => setMaintenanceNotes(e.target.value)}
+                      placeholder="اكتب العطل أو الصيانة المطلوبة (مثال: صيانة دورية، فحص تسريب، تغيير طلمبة...)"
+                      rows="2"
+                      className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
+                    ></textarea>
+                  </div>
+
+                  <div>
+                    <label className="text-[11px] font-bold text-slate-700 block mb-1">تكلفة خدمة الصيانة / المصنعية المقدرة (ج.م)</label>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0"
+                      placeholder="0.00"
+                      value={serviceFee}
+                      onChange={(e) => setServiceFee(e.target.value)}
+                      className="w-48 p-2 bg-white border border-slate-300 rounded-xl font-bold font-mono text-emerald-600 text-xs focus:ring-2 focus:ring-indigo-500"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* Physical Products Selection with SearchableSelect & Serials (when orderType is 'products' or 'both') */}
+              {(orderType === 'products' || orderType === 'both') && (
+                <div className="bg-slate-50 p-4 rounded-2xl border border-slate-200 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                      <Package className="w-4 h-4 text-blue-600" />
+                      <span>2. الأصناف وقطع الغيار المسلّمة للعهدة *</span>
+                    </label>
+                    <span className="text-[11px] text-slate-500 font-mono bg-white px-2.5 py-0.5 rounded-full border border-slate-200">
+                      {newPlanItems.length} أصناف مختارة
+                    </span>
+                  </div>
+
+                  {/* Dropdown with search at top for choosing products */}
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-bold text-slate-600 block">
+                      اختر صنفاً أو قطعة غيار من المخزن لإضافتها لأمر الشغل:
+                    </label>
+                    <SearchableSelect
+                      options={availablePhysicalProducts.map(p => ({
+                        value: p.id,
+                        label: p.name,
+                        sublabel: `كود: ${p.code} • المتاح بالمخزن: ${p.stock_quantity} ${p.unit} • السعر: ${p.unit_price} ج.م`,
+                        badge: p.has_serial ? 'مسلسل (سيريال)' : null,
+                        disabled: p.stock_quantity <= 0
+                      }))}
+                      value=""
+                      onChange={(productId) => {
+                        if (productId) handleAddProductToPlan(productId);
+                      }}
+                      placeholder="-- اضغط للبحث واختيار صنف من المخزن --"
+                      searchPlaceholder="🔍 ابحث بالاسم، الكود، الباركود..."
+                    />
+                  </div>
+
+                  {/* Selected Items List */}
+                  {newPlanItems.length === 0 ? (
+                    <div className="p-4 bg-white border border-dashed border-slate-300 rounded-xl text-center text-xs text-slate-400">
+                      لم يتم إضافة أي أصناف بعد. اختر صنفاً من القائمة المنسدلة أعلاه لتسليمه في العهدة.
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {newPlanItems.map(item => {
+                        const prod = products.find(p => p.id === item.product_id);
+                        if (!prod) return null;
+                        const isSerialized = prod.has_serial === 1;
+                        const selectedSerials = item.serial_numbers || [];
+                        const serialsInStock = inStockSerialsMap[item.product_id] || [];
+                        const isLoadingSerials = loadingSerialsFor[item.product_id];
+                        const serialsComplete = selectedSerials.length === item.quantity;
+
+                        return (
+                          <div key={item.product_id} className="bg-white border border-slate-200 rounded-xl p-3 shadow-xs space-y-2">
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <div className="flex items-center gap-2">
+                                <div className="w-8 h-8 rounded-lg bg-blue-50 text-blue-600 flex items-center justify-center font-bold text-xs shrink-0">
+                                  <Package className="w-4 h-4" />
+                                </div>
+                                <div>
+                                  <div className="font-bold text-slate-900 text-xs flex items-center gap-1.5">
+                                    <span>{prod.name}</span>
+                                    {isSerialized && (
+                                      <span className="text-[10px] bg-amber-50 text-amber-700 px-1.5 py-0.5 rounded-md font-mono border border-amber-200 font-bold">
+                                        🔢 تتبع سيريال
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="text-[10px] text-slate-400 font-mono">
+                                    كود: {prod.code} • المتاح: {prod.stock_quantity} {prod.unit} • السعر: {prod.unit_price} ج.م
+                                  </div>
+                                </div>
+                              </div>
+
+                              {/* Quantity Controls & Delete */}
+                              <div className="flex items-center gap-2">
+                                <div className="flex items-center border border-slate-200 rounded-lg overflow-hidden bg-slate-50">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleUpdateItemQty(item.product_id, item.quantity - 1)}
+                                    className="px-2 py-1 text-slate-600 hover:bg-slate-200 font-bold text-xs cursor-pointer"
+                                    disabled={item.quantity <= 1}
+                                  >
+                                    -
+                                  </button>
+                                  <input
+                                    type="number"
+                                    min="1"
+                                    max={prod.stock_quantity}
+                                    value={item.quantity}
+                                    onChange={(e) => handleUpdateItemQty(item.product_id, e.target.value)}
+                                    className="w-12 text-center py-1 bg-white text-xs font-bold font-mono focus:outline-hidden"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => handleUpdateItemQty(item.product_id, item.quantity + 1)}
+                                    className="px-2 py-1 text-slate-600 hover:bg-slate-200 font-bold text-xs cursor-pointer"
+                                    disabled={item.quantity >= prod.stock_quantity}
+                                  >
+                                    +
+                                  </button>
+                                </div>
+
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveProductFromPlan(item.product_id)}
+                                  className="p-1.5 text-rose-500 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
+                                  title="حذف الصنف"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </div>
+                            </div>
+
+                            {/* Serial Numbers Selection Box (If Serialized) */}
+                            {isSerialized && (
+                              <div className="pt-2 border-t border-slate-100 bg-amber-50/40 rounded-xl p-2.5 space-y-2">
+                                <div className="flex items-center justify-between text-xs">
+                                  <div className="flex items-center gap-1.5 font-bold text-slate-700">
+                                    <span>أرقام السيريال للعهدة:</span>
+                                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold ${
+                                      serialsComplete 
+                                        ? 'bg-emerald-100 text-emerald-800 border border-emerald-300' 
+                                        : 'bg-amber-100 text-amber-800 border border-amber-300'
+                                    }`}>
+                                      محدد {selectedSerials.length} من {item.quantity} مطلوب
+                                    </span>
+                                  </div>
+
+                                  <div className="flex items-center gap-1.5 text-[11px]">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleAutoSelectSerials(item.product_id)}
+                                      className="px-2 py-0.5 bg-blue-600 hover:bg-blue-700 text-white rounded-md font-semibold text-[10px] cursor-pointer"
+                                    >
+                                      تحديد تلقائي
+                                    </button>
+                                    {selectedSerials.length > 0 && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleClearSerials(item.product_id)}
+                                        className="px-2 py-0.5 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-md text-[10px] cursor-pointer"
+                                      >
+                                        مسح
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+
+                                {/* Serial Quick Scan Barcode Input */}
+                                <div className="flex items-center gap-1.5">
+                                  <input
+                                    type="text"
+                                    placeholder="امسح الباركود أو اكتب السيريال ثم اضغط Enter..."
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') {
+                                        e.preventDefault();
+                                        handleAddManualSerial(item.product_id, e.target.value);
+                                        e.target.value = '';
+                                      }
+                                    }}
+                                    className="flex-1 px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-mono focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
+                                  />
+                                </div>
+
+                                {/* Available Serials Pills */}
+                                {isLoadingSerials ? (
+                                  <div className="text-[11px] text-slate-400 py-1">جاري تحميل السيريالات المتاحة بالمخزن...</div>
+                                ) : serialsInStock.length === 0 ? (
+                                  <div className="text-[11px] text-rose-600 font-semibold py-1">
+                                    ⚠️ لا توجد سيريالات متاحة في المخزن الرئيسي لهذا الصنف!
+                                  </div>
+                                ) : (
+                                  <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto p-1 bg-white rounded-lg border border-slate-200">
+                                    {serialsInStock.map(sn => {
+                                      const isPicked = selectedSerials.includes(sn);
+                                      return (
+                                        <button
+                                          key={sn}
+                                          type="button"
+                                          onClick={() => handleToggleSerialSelection(item.product_id, sn)}
+                                          className={`px-2 py-1 rounded-md text-xs font-mono font-bold transition-all cursor-pointer flex items-center gap-1 ${
+                                            isPicked
+                                              ? 'bg-emerald-600 text-white shadow-xs'
+                                              : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200'
+                                          }`}
+                                        >
+                                          {isPicked && <Check className="w-3 h-3" />}
+                                          <span>{sn}</span>
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* ------------------------------------------------------------- */}
+              {/* STEP 3: إسناد المناديب والفنيين وتوزيع العمولات               */}
+              {/* ------------------------------------------------------------- */}
+              <div className="bg-slate-50 p-4 rounded-2xl border border-slate-200 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-200 pb-2">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                    <Users className="w-4 h-4 text-blue-600" />
+                    <span>3. إسناد أمر الشغل للمناديب / الفنيين وتحديد العمولات ({assignedRepsList.length}) *</span>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <span className="text-[11px] text-slate-500">
+                      إجمالي أمر الشغل المقدر: <b className="text-emerald-700 font-mono">{estimatedTotalAmount.toFixed(2)} ج.م</b>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setIsQuickAddRepOpen(true)}
+                      className="text-[11px] text-blue-600 hover:underline flex items-center gap-1 font-semibold"
+                    >
+                      <UserPlus className="w-3.5 h-3.5" />
+                      <span>تسجيل مندوب جديد</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Dropdown to add rep to assignedRepsList */}
+                <div className="flex items-center gap-2">
+                  <div className="flex-1">
+                    <SearchableSelect
+                      options={reps
+                        .filter(r => !assignedRepsList.some(ar => ar.rep_id === r.id))
+                        .map(r => {
+                          const isBusy = r.is_on_trip === 1 || r.active_trip_id != null;
+                          const isClockedOut = r.is_clocked_out === 1 || r.availability_status === 'clocked_out';
+                          const isOnLeave = r.is_on_leave === 1 || r.availability_status === 'on_leave';
+                          const isPiece = r.employment_type === 'piece_rate';
+
+                          let badgeText = isPiece ? 'بالقطعة (حر)' : 'براتب شهري';
+                          if (isClockedOut && !isPiece) badgeText += ' • مسجل انصراف';
+                          if (isOnLeave && !isPiece) badgeText += ' • إجازة';
+                          if (isBusy) badgeText += ' • مشغول حالياً';
+
+                          return {
+                            value: r.id,
+                            label: `${r.name} (${r.phone || 'بدون هاتف'})`,
+                            sublabel: badgeText,
+                            badge: isPiece ? 'بالقطعة' : null
+                          };
+                        })}
+                      value=""
+                      onChange={(val) => { if (val) handleAddRepToOrder(val); }}
+                      placeholder="➕ اختر لإضافة مندوب أو فني لأمر الشغل..."
+                      searchPlaceholder="ابحث باسم المندوب أو هاتفه..."
+                      clearable={false}
+                    />
+                  </div>
+                </div>
+
+                {/* Empty state alert */}
+                {assignedRepsList.length === 0 && (
+                  <div className="p-3 bg-amber-50 border border-amber-200 text-amber-800 text-xs rounded-xl flex items-center gap-2 font-bold">
+                    <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600" />
+                    <span>يجب اختيار مندوب أو فني واحد على الأقل لتنفيذ أمر الشغل. يمكن إضافة أكثر من مندوب معاً.</span>
+                  </div>
+                )}
+
+                {/* Assigned Reps List with Commission Controls */}
+                <div className="space-y-2.5">
+                  {assignedRepsList.map((rep) => {
+                    const isPiece = rep.employment_type === 'piece_rate';
+                    const calculatedComm = rep.commission_type === 'percent'
+                      ? ((estimatedTotalAmount * Number(rep.commission_value || 0)) / 100)
+                      : Number(rep.commission_value || 0);
+
+                    return (
+                      <div
+                        key={rep.rep_id}
+                        className={`p-3 rounded-2xl border transition-all space-y-2.5 ${
+                          rep.is_primary
+                            ? 'bg-blue-50/60 border-blue-300 ring-1 ring-blue-300 shadow-xs'
+                            : 'bg-white border-slate-200 hover:border-slate-300'
+                        }`}
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <div className="flex items-center gap-2.5">
+                            <div className={`w-8 h-8 rounded-xl flex items-center justify-center font-bold text-xs shrink-0 ${
+                              rep.is_primary ? 'bg-blue-600 text-white' : 'bg-slate-200 text-slate-700'
+                            }`}>
+                              <User className="w-4 h-4" />
+                            </div>
+                            <div>
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="font-bold text-slate-900 text-xs">{rep.name}</span>
+                                {rep.is_primary ? (
+                                  <span className="text-[10px] bg-blue-600 text-white px-2 py-0.5 rounded-full font-bold flex items-center gap-1">
+                                    <Star className="w-3 h-3 fill-current" />
+                                    <span>المندوب الرئيسي</span>
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSetPrimaryRep(rep.rep_id)}
+                                    className="text-[10px] text-blue-600 hover:underline font-bold cursor-pointer"
+                                  >
+                                    تعيين كرئيسي
+                                  </button>
+                                )}
+                                <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${
+                                  isPiece
+                                    ? 'bg-amber-100 text-amber-800 border border-amber-300'
+                                    : 'bg-slate-100 text-slate-700'
+                                }`}>
+                                  {isPiece ? '⚡ مندوب بالقطعة' : '🏢 براتب شهري'}
+                                </span>
+                              </div>
+                              {rep.phone && (
+                                <div className="text-[11px] text-slate-400 font-mono">{rep.phone}</div>
+                              )}
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveRepFromOrder(rep.rep_id)}
+                            className="p-1.5 text-rose-500 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer self-end sm:self-center"
+                            title="إزالة المندوب من هذا الأمر"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+
+                        {/* Commission Settings per Rep */}
+                        <div className="bg-slate-100/80 p-2.5 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
+                          <div className="flex items-center gap-2">
+                            <Percent className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                            <span className="font-bold text-slate-700 text-[11px]">عمولة المندوب من أمر الشغل:</span>
+                          </div>
+
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <select
+                              value={rep.commission_type || 'fixed'}
+                              onChange={(e) => handleUpdateRepCommission(rep.rep_id, 'commission_type', e.target.value)}
+                              className="px-2 py-1 bg-white border border-slate-300 rounded-lg text-xs font-bold"
+                            >
+                              <option value="fixed">مبلغ ثابت (ج.م)</option>
+                              <option value="percent">نسبة مئوية (%)</option>
+                            </select>
+
+                            <input
+                              type="number"
+                              min="0"
+                              step="any"
+                              value={rep.commission_value ?? 0}
+                              onChange={(e) => handleUpdateRepCommission(rep.rep_id, 'commission_value', e.target.value)}
+                              className="w-20 px-2 py-1 bg-white border border-slate-300 rounded-lg text-xs font-bold font-mono text-center"
+                              placeholder="القيمة"
+                            />
+
+                            <div className="text-[11px] font-bold text-emerald-800 bg-emerald-50 px-2 py-1 rounded-lg border border-emerald-200">
+                              العمولة: <span className="font-mono">{calculatedComm.toFixed(2)}</span> ج.م
+                            </div>
+                          </div>
+                        </div>
+
+                        {isPiece && (
+                          <div className="text-[10px] text-amber-800 bg-amber-50/80 p-1.5 rounded-lg border border-amber-200 font-medium">
+                            💡 مندوب بالقطعة: يُصرف هذا المبلغ فورياً لمحفظة المندوب عند اعتماد وتأكيد أمر الشغل، ولا يخضع للحضور والانصراف.
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* ------------------------------------------------------------- */}
+              {/* STEP 4: تعليمات وملاحظات إضافية                                */}
+              {/* ------------------------------------------------------------- */}
+              <div>
+                <label className="text-xs font-bold text-slate-800 block mb-1">
+                  4. تعليمات وملاحظات إضافية للمندوب
+                </label>
+                <textarea
+                  value={newPlanNotes}
+                  onChange={(e) => setNewPlanNotes(e.target.value)}
+                  placeholder="أي تعليمات بشأن موعد العميل أو الاتصال قبل الوصول..."
+                  rows="2"
+                  className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs focus:ring-2 focus:ring-blue-500"
+                ></textarea>
+              </div>
+
+              {/* Modal Footer Actions */}
+              <div className="pt-3 border-t border-slate-100 flex items-center justify-end gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setIsNewPlanOpen(false)}
+                  className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl cursor-pointer"
+                >
+                  إلغاء
+                </button>
+                <button
+                  type="submit"
+                  disabled={submittingPlan}
+                  className="px-6 py-2.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-xl shadow-md transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  {submittingPlan ? 'جاري الاعتماد...' : 'اعتماد أمر الشغل وإرساله للمندوب 🚀'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* 3. MODAL: إضافة عميل جديد باللوكيشن والخريطة (SUB-MODAL)               */}
+      {/* ===================================================================== */}
+      {isAddCustomerOpen && (
+        <div className="fixed inset-0 z-60 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+          <div className="bg-white rounded-3xl max-w-xl w-full p-5 sm:p-6 shadow-2xl border border-slate-100 max-h-[90vh] flex flex-col my-auto">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100 shrink-0">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-xl bg-blue-600 text-white flex items-center justify-center shadow-xs">
+                  <MapPin className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-slate-900 text-sm sm:text-base">إضافة عميل جديد وتحديد اللوكيشن</h3>
+                  <p className="text-[11px] text-slate-400">سيتم حفظ العميل وتحديده تلقائياً لأمر الشغل الجاري</p>
+                </div>
+              </div>
+              <button onClick={() => setIsAddCustomerOpen(false)} className="p-1.5 text-slate-400 hover:text-slate-600 rounded-lg">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveNewCustomer} className="space-y-3.5 overflow-y-auto py-3 text-xs flex-1">
+              {custError && (
+                <div className="p-2.5 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl font-bold">
+                  {custError}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">اسم العميل الشخصي *</label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="مثال: محمد السيد"
+                    value={newCustData.name}
+                    onChange={(e) => setNewCustData({ ...newCustData, name: e.target.value })}
+                    className="w-full p-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">اسم المحل أو النشاط التجاري</label>
+                  <input
+                    type="text"
+                    placeholder="مثال: صيدلية النور / كافيه الهدى"
+                    value={newCustData.business_name}
+                    onChange={(e) => setNewCustData({ ...newCustData, business_name: e.target.value })}
+                    className="w-full p-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">رقم الهاتف *</label>
+                  <input
+                    type="tel"
+                    required
+                    placeholder="01XXXXXXXXX"
+                    value={newCustData.phone}
+                    onChange={(e) => setNewCustData({ ...newCustData, phone: e.target.value })}
+                    className="w-full p-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">العنوان بالتفصيل</label>
+                  <input
+                    type="text"
+                    placeholder="الشارع، رقم العمارة، علامة مميزة"
+                    value={newCustData.address}
+                    onChange={(e) => setNewCustData({ ...newCustData, address: e.target.value })}
+                    className="w-full p-2 bg-slate-50 border border-slate-200 rounded-xl text-xs"
+                  />
+                </div>
+              </div>
+
+              {/* Geocoding Search & Map Picker */}
+              <div className="space-y-1.5 pt-1">
+                <div className="flex items-center justify-between">
+                  <label className="text-[11px] font-bold text-slate-700 flex items-center gap-1">
+                    <Crosshair className="w-3.5 h-3.5 text-blue-600" />
+                    <span>تثبيت موقع العميل بدقة على الخريطة</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={handleGetDeviceLocation}
+                    className="text-[10px] text-blue-600 font-bold hover:underline flex items-center gap-1"
+                  >
+                    <span>موقعي الحالي (GPS)</span>
+                  </button>
+                </div>
+
+                {/* Autocomplete Search input */}
+                <div className="relative">
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      placeholder="ابحث عن مكان أو منطقة (مثال: المعادي، الدقي...)"
+                      value={placeQuery}
+                      onChange={(e) => setPlaceQuery(e.target.value)}
+                      className="w-full pr-8 pl-8 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-[11px] focus:ring-2 focus:ring-blue-500"
+                    />
+                    {isSearchingPlace && (
+                      <Loader2 className="w-3.5 h-3.5 text-blue-600 animate-spin absolute left-2.5 top-1/2 -translate-y-1/2" />
+                    )}
+                  </div>
+
+                  {placeResults.length > 0 && (
+                    <div className="absolute top-full right-0 left-0 mt-1 bg-white border border-slate-200 rounded-xl shadow-lg max-h-40 overflow-y-auto z-40 p-1 divide-y divide-slate-100">
+                      {placeResults.map((res) => (
+                        <div
+                          key={res.id}
+                          onClick={() => handleSelectPlaceResult(res)}
+                          className="p-1.5 text-[11px] hover:bg-blue-50 rounded-lg cursor-pointer flex items-center gap-2"
+                        >
+                          <MapPin className="w-3 h-3 text-blue-600 shrink-0" />
+                          <span className="truncate">{res.place_name}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Mapbox Canvas */}
+                <div 
+                  ref={mapContainerRef} 
+                  className="w-full h-44 rounded-2xl border border-slate-200 overflow-hidden shadow-inner relative"
+                />
+                <div className="flex items-center justify-between text-[10px] text-slate-400 font-mono">
+                  <span>خط العرض: {newCustData.latitude}</span>
+                  <span>خط الطول: {newCustData.longitude}</span>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">ملاحظات إضافية عن العميل</label>
+                <input
+                  type="text"
+                  placeholder="أي معلومات هامة للتوصيل أو التعامل..."
+                  value={newCustData.notes}
+                  onChange={(e) => setNewCustData({ ...newCustData, notes: e.target.value })}
+                  className="w-full p-2 bg-slate-50 border border-slate-200 rounded-xl text-xs"
+                />
+              </div>
+
+              <div className="pt-2 flex justify-end gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setIsAddCustomerOpen(false)}
+                  className="px-3.5 py-2 bg-slate-100 text-slate-600 rounded-xl font-bold"
+                >
+                  إلغاء
+                </button>
+                <button
+                  type="submit"
+                  disabled={submittingCust}
+                  className="px-5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-bold shadow-xs"
+                >
+                  {submittingCust ? 'جاري الحفظ...' : 'حفظ واختيار العميل ✅'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* 4. MODAL: QUICK ADD REPRESENTATIVE                                   */}
+      {/* ===================================================================== */}
+      {isQuickAddRepOpen && (
+        <div className="fixed inset-0 z-60 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-100 space-y-4">
+            <div className="flex items-center justify-between pb-2 border-b border-slate-100">
+              <h3 className="font-bold text-slate-900 text-sm flex items-center gap-1.5">
+                <UserPlus className="w-4 h-4 text-blue-600" />
+                <span>تسجيل مندوب أو فني جديد</span>
+              </h3>
+              <button onClick={() => setIsQuickAddRepOpen(false)} className="text-slate-400 hover:text-slate-600">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleQuickAddRep} className="space-y-3 text-xs">
+              <div>
+                <label className="text-[11px] font-bold text-slate-700 block mb-1">الاسم الكامل *</label>
+                <input
+                  type="text"
+                  required
+                  placeholder="مثال: حسام الدين"
+                  value={newRepName}
+                  onChange={(e) => setNewRepName(e.target.value)}
+                  className="w-full p-2 bg-slate-50 border border-slate-200 rounded-xl"
+                />
+              </div>
+
+              <div>
+                <label className="text-[11px] font-bold text-slate-700 block mb-1">اسم المستخدم للدخول (Username) *</label>
+                <input
+                  type="text"
+                  required
+                  placeholder="مثال: rep3"
+                  value={newRepUsername}
+                  onChange={(e) => setNewRepUsername(e.target.value)}
+                  className="w-full p-2 bg-slate-50 border border-slate-200 rounded-xl font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="text-[11px] font-bold text-slate-700 block mb-1">كلمة المرور *</label>
+                <input
+                  type="password"
+                  required
+                  placeholder="••••••"
+                  value={newRepPassword}
+                  onChange={(e) => setNewRepPassword(e.target.value)}
+                  className="w-full p-2 bg-slate-50 border border-slate-200 rounded-xl"
+                />
+              </div>
+
+              <div>
+                <label className="text-[11px] font-bold text-slate-700 block mb-1">رقم الهاتف</label>
+                <input
+                  type="tel"
+                  placeholder="01XXXXXXXXX"
+                  value={newRepPhone}
+                  onChange={(e) => setNewRepPhone(e.target.value)}
+                  className="w-full p-2 bg-slate-50 border border-slate-200 rounded-xl"
+                />
+              </div>
+
+              <div className="pt-2 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setIsQuickAddRepOpen(false)}
+                  className="px-3 py-2 bg-slate-100 text-slate-600 rounded-xl font-bold"
+                >
+                  إلغاء
+                </button>
+                <button
+                  type="submit"
+                  disabled={submittingRep}
+                  className="px-4 py-2 bg-blue-600 text-white rounded-xl font-bold shadow-xs"
+                >
+                  {submittingRep ? 'جاري الحفظ...' : 'حفظ المندوب'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* 5. MODAL: DETAILED WORK ORDER BREAKDOWN                               */}
+      {/* ===================================================================== */}
+      {detailsTrip && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+          <div className="bg-white rounded-3xl max-w-4xl w-full p-5 sm:p-6 shadow-2xl border border-slate-100 max-h-[92vh] flex flex-col my-auto">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100 shrink-0">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-2xl bg-indigo-50 text-indigo-700 flex items-center justify-center">
+                  <Eye className="w-5 h-5" />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2">
+                    <h3 className="font-bold text-slate-900 text-base">تفاصيل أمر الشغل</h3>
+                    <span className="text-xs font-mono text-slate-400">#أمر-{detailsTrip.id}</span>
+                    {getOrderTypeBadge(detailsTrip.order_type)}
+                  </div>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    المندوب: <b className="text-slate-800">{detailsTrip.rep_name}</b> ({detailsTrip.rep_phone}) • {getStatusBadge(detailsTrip.status)}
+                  </p>
+                </div>
+              </div>
+              <button onClick={() => setDetailsTrip(null)} className="p-1.5 text-slate-400 hover:text-slate-600 rounded-lg">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-5 overflow-y-auto py-4 flex-1 text-xs">
+              {/* Maintenance Details if present */}
+              {detailsTrip.maintenance_notes && (
+                <div className="bg-indigo-50/80 p-4 rounded-2xl border border-indigo-200">
+                  <div className="flex items-center justify-between mb-1.5">
+                    <span className="font-bold text-indigo-900 flex items-center gap-1.5 text-sm">
+                      <Wrench className="w-4 h-4 text-indigo-600" />
+                      <span>بيانات وتفاصيل الصيانة</span>
+                    </span>
+                    {detailsTrip.service_fee > 0 && (
+                      <span className="font-mono font-black text-indigo-900 text-sm">
+                        قيمة المصنعية: {detailsTrip.service_fee} ج.م
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-slate-800 text-xs leading-relaxed bg-white p-3 rounded-xl border border-indigo-100">
+                    {detailsTrip.maintenance_notes}
+                  </p>
+                </div>
+              )}
+
+              {/* Customer Stops */}
+              <div>
+                <h4 className="font-bold text-slate-900 text-sm flex items-center gap-1.5 mb-2.5">
+                  <MapPin className="w-4 h-4 text-blue-600" />
+                  <span>محطات وأوردرات العملاء المسندة ({detailsTrip.assigned_customers?.length || 0})</span>
+                </h4>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {(detailsTrip.assigned_customers || []).map((stop, idx) => {
+                    const isDelivered = stop.delivery_status === 'delivered';
+                    return (
+                      <div 
+                        key={stop.trip_customer_id || idx}
+                        className={`p-3 rounded-2xl border transition-all text-xs ${
+                          isDelivered ? 'bg-emerald-50/60 border-emerald-200' : 'bg-slate-50 border-slate-200'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="font-bold text-slate-900 truncate">
+                              <span className="font-mono text-slate-400 ml-1">#{idx + 1}</span>
+                              {stop.business_name || stop.customer_name}
+                            </div>
+                            <div className="text-[11px] text-slate-500 truncate mt-0.5">{stop.address || 'موقع مسجل بالـ GPS'}</div>
+                          </div>
+
+                          <span className={`px-2 py-0.5 rounded-full font-bold text-[10px] shrink-0 ${
+                            isDelivered ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-700'
+                          }`}>
+                            {isDelivered ? 'تم التنفيذ والتسليم' : 'قيد التنفيذ'}
+                          </span>
+                        </div>
+
+                        {stop.phone && (
+                          <div className="mt-2 pt-2 border-t border-slate-200/60 flex items-center justify-between text-[11px]">
+                            <a href={`tel:${stop.phone}`} className="text-blue-600 hover:underline flex items-center gap-1 font-mono">
+                              <Phone className="w-3 h-3" />
+                              <span>{stop.phone}</span>
+                            </a>
+                            {stop.invoice_id && (
+                              <span className="text-emerald-700 font-mono text-[10px]">فاتورة #{stop.invoice_id}</span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Custody Inventory Breakdown */}
+              {detailsTrip.items && detailsTrip.items.length > 0 && (
+                <div>
+                  <h4 className="font-bold text-slate-900 text-sm flex items-center gap-1.5 mb-2.5">
+                    <Package className="w-4 h-4 text-indigo-600" />
+                    <span>أصناف وقطع غيار العهدة المسلمة</span>
+                  </h4>
+
+                  <div className="border border-slate-200 rounded-2xl overflow-hidden">
+                    <table className="w-full text-right text-xs">
+                      <thead className="bg-slate-100 text-slate-600 text-[11px]">
+                        <tr>
+                          <th className="p-2.5">الصنف</th>
+                          <th className="p-2.5 text-center">المسلّم بالسيارة</th>
+                          <th className="p-2.5 text-center">المباع فعلياً</th>
+                          <th className="p-2.5 text-center">المتبقي بالسيارة</th>
+                          <th className="p-2.5 text-center">المرتجع للمخزن</th>
+                          <th className="p-2.5 text-center">سعر الوحدة</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 font-mono">
+                        {detailsTrip.items.map((item) => {
+                          const remaining = Math.max(0, item.quantity_given - item.quantity_sold);
+                          return (
+                            <tr key={item.id || item.product_id} className="hover:bg-slate-50/70">
+                              <td className="p-2.5 font-sans font-bold text-slate-900">
+                                {item.product_name}
+                              </td>
+                              <td className="p-2.5 text-center text-blue-700 font-bold">
+                                {item.quantity_given} {item.unit}
+                              </td>
+                              <td className="p-2.5 text-center text-emerald-700 font-bold">
+                                {item.quantity_sold} {item.unit}
+                              </td>
+                              <td className="p-2.5 text-center text-amber-700 font-bold">
+                                {remaining} {item.unit}
+                              </td>
+                              <td className="p-2.5 text-center text-slate-600">
+                                {item.quantity_returned != null ? `${item.quantity_returned} ${item.unit}` : '-'}
+                              </td>
+                              <td className="p-2.5 text-center text-slate-700 font-sans">
+                                {item.unit_price} ج.م
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {/* Invoices List */}
+              {detailsTrip.invoices && detailsTrip.invoices.length > 0 && (
+                <div>
+                  <h4 className="font-bold text-slate-900 text-sm flex items-center gap-1.5 mb-2.5">
+                    <FileCheck className="w-4 h-4 text-emerald-600" />
+                    <span>فواتير أمر الشغل المسجلة ({detailsTrip.invoices.length})</span>
+                  </h4>
+                  <div className="space-y-2">
+                    {detailsTrip.invoices.map((inv) => (
+                      <div key={inv.id} className="p-3 rounded-2xl bg-slate-50 border border-slate-200 flex items-center justify-between text-xs">
+                        <div>
+                          <div className="font-bold text-slate-900 flex items-center gap-2">
+                            <span>فاتورة #{inv.invoice_number}</span>
+                            <span className="text-slate-400 font-normal">({inv.customer_name})</span>
+                          </div>
+                          <div className="text-[11px] text-slate-400 mt-0.5">
+                            {new Date(inv.created_at).toLocaleString('ar-EG')}
+                          </div>
+                        </div>
+
+                        <div className="text-left font-mono">
+                          <div className="font-black text-emerald-700 text-sm">{inv.total_amount} ج.م</div>
+                          <span className="text-[10px] text-slate-500">{inv.payment_status === 'paid' ? 'كاش مدفوع' : 'آجل'}</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="pt-3 border-t border-slate-100 flex items-center justify-between shrink-0">
+              <div className="text-xs text-slate-600 font-medium">
+                الإجمالي الكلي لأمر الشغل: <b className="text-slate-900 font-mono">{getTripRequiredAmount(detailsTrip).toLocaleString()} ج.م</b>
+              </div>
+              <button
+                onClick={() => setDetailsTrip(null)}
+                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl cursor-pointer"
+              >
+                إغلاق
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* 6. MODAL: TRIP SETTLEMENT & CLOSING                                   */}
+      {/* ===================================================================== */}
+      {settleTripModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+          <div className="bg-white rounded-3xl max-w-2xl w-full p-5 sm:p-6 shadow-2xl border border-slate-100 max-h-[90vh] flex flex-col my-auto">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100 shrink-0">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-2xl bg-amber-500 text-white flex items-center justify-center shadow-xs">
+                  <Lock className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-slate-900 text-base">تقفيل أمر الشغل وتسوية الحساب</h3>
+                  <p className="text-xs text-slate-500">
+                    المندوب: <b className="text-slate-800">{settleTripModal.rep_name}</b> • #أمر-{settleTripModal.id}
+                  </p>
+                </div>
+              </div>
+              <button onClick={() => setSettleTripModal(null)} className="p-1.5 text-slate-400 hover:text-slate-600 rounded-lg">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmSettlement} className="space-y-4 overflow-y-auto py-4 flex-1">
+              {settleError && (
+                <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 text-xs rounded-xl font-bold">
+                  {settleError}
+                </div>
+              )}
+
+              {/* Maintenance summary in settlement if present */}
+              {settleTripModal.service_fee > 0 && (
+                <div className="p-3 bg-indigo-50/70 border border-indigo-200 rounded-2xl flex items-center justify-between text-xs">
+                  <span className="font-bold text-indigo-900">رسوم خدمة الصيانة المستحقة:</span>
+                  <span className="font-mono font-black text-indigo-900 text-sm">{settleTripModal.service_fee} ج.م</span>
+                </div>
+              )}
+
+              {/* Inventory Returns (if products were given) */}
+              {settleTripModal.items && settleTripModal.items.length > 0 && (
+                <div>
+                  <label className="text-xs font-bold text-slate-800 block mb-1.5">
+                    1. مطابقة مرتجعات قطع الغيار والبضاعة للمخزن
+                  </label>
+
+                  <div className="border border-slate-200 rounded-2xl overflow-hidden">
+                    <table className="w-full text-right text-xs">
+                      <thead className="bg-slate-100 text-slate-600 text-[11px]">
+                        <tr>
+                          <th className="p-2">الصنف</th>
+                          <th className="p-2 text-center">المسلّم</th>
+                          <th className="p-2 text-center">المباع</th>
+                          <th className="p-2 text-center">المتوقع إرجاعه</th>
+                          <th className="p-2 text-center">المرتجع الفعلي *</th>
+                          <th className="p-2 text-center">الفارق</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 font-mono text-xs">
+                        {settleTripModal.items.map((item) => {
+                          const expected = Math.max(0, item.quantity_given - item.quantity_sold);
+                          const actualReturned = Number(settleReturns[item.product_id] || 0);
+                          const diff = actualReturned - expected;
+
+                          return (
+                            <tr key={item.product_id} className="hover:bg-slate-50/50">
+                              <td className="p-2 font-sans font-bold text-slate-900">{item.product_name}</td>
+                              <td className="p-2 text-center text-slate-600">{item.quantity_given}</td>
+                              <td className="p-2 text-center text-emerald-600 font-bold">{item.quantity_sold}</td>
+                              <td className="p-2 text-center text-blue-600 font-bold">{expected}</td>
+                              <td className="p-2 text-center">
+                                <input
+                                  type="number"
+                                  min="0"
+                                  max={item.quantity_given}
+                                  value={settleReturns[item.product_id] ?? expected}
+                                  onChange={(e) => setSettleReturns({
+                                    ...settleReturns,
+                                    [item.product_id]: parseInt(e.target.value, 10) || 0
+                                  })}
+                                  className="w-16 p-1 text-center bg-white border border-slate-300 rounded-lg font-bold text-slate-900 focus:ring-2 focus:ring-blue-500"
+                                />
+                              </td>
+                              <td className="p-2 text-center">
+                                {diff === 0 ? (
+                                  <span className="text-emerald-600 font-bold">مطابق ✅</span>
+                                ) : diff < 0 ? (
+                                  <span className="text-rose-600 font-bold">عجز ({Math.abs(diff)}) ❌</span>
+                                ) : (
+                                  <span className="text-blue-600 font-bold">زيادة (+{diff}) ⚠️</span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {/* Cash Reconciliation */}
+              <div className="bg-slate-50 p-3.5 rounded-2xl border border-slate-200 space-y-2">
+                <label className="text-xs font-bold text-slate-800 block">
+                  مطابقة النقدية المحصلة من أمر الشغل
+                </label>
+
+                <div className="grid grid-cols-2 gap-3 text-xs">
+                  <div className="bg-white p-2.5 rounded-xl border border-slate-200">
+                    <span className="text-[11px] text-slate-400 block">إجمالي المستحق (فواتير + صيانة):</span>
+                    <span className="text-base font-black text-slate-900 font-mono">
+                      {getTripRequiredAmount(settleTripModal).toLocaleString()} ج.م
+                    </span>
+                  </div>
+
+                  <div>
+                    <span className="text-[11px] text-slate-500 block mb-1 font-bold">النقدية المستلمة فعلياً *:</span>
+                    <input
+                      type="number"
+                      step="any"
+                      required
+                      value={settleCash}
+                      onChange={(e) => setSettleCash(e.target.value)}
+                      placeholder="0.00"
+                      className="w-full p-2 bg-white border border-slate-300 rounded-xl text-sm font-black text-emerald-700 font-mono focus:ring-2 focus:ring-emerald-500"
+                    />
+                  </div>
+                </div>
+
+                {(() => {
+                  const expectedTotal = getTripRequiredAmount(settleTripModal);
+                  const collected = Number(settleCash || 0);
+                  const diff = collected - expectedTotal;
+
+                  if (diff === 0) {
+                    return (
+                      <div className="p-2 bg-emerald-100 text-emerald-800 rounded-xl text-[11px] font-bold text-center">
+                        ✅ التحصيل النقدي مطابق تماماً للمبلغ المستحق!
+                      </div>
+                    );
+                  } else if (diff < 0) {
+                    return (
+                      <div className="p-2 bg-rose-100 text-rose-800 rounded-xl text-[11px] font-bold text-center">
+                        ⚠️ يوجد عجز نقدي بمقدار {Math.abs(diff)} ج.م عن المستحق!
+                      </div>
+                    );
+                  } else {
+                    return (
+                      <div className="p-2 bg-blue-100 text-blue-800 rounded-xl text-[11px] font-bold text-center">
+                        ℹ️ تم استلام مبلغ فائض قدره +{diff} ج.م عن المستحق.
+                      </div>
+                    );
+                  }
+                })()}
+              </div>
+
+              <div>
+                <label className="text-xs font-bold text-slate-800 block mb-1">ملاحظات التقفيل والتسوية</label>
+                <textarea
+                  value={settleNotes}
+                  onChange={(e) => setSettleNotes(e.target.value)}
+                  placeholder="أي ملاحظات حول العجز أو التسوية أو حالة الصيانة..."
+                  rows="2"
+                  className="w-full p-2 bg-slate-50 border border-slate-200 rounded-xl text-xs"
+                ></textarea>
+              </div>
+
+              <div className="pt-2 border-t border-slate-100 flex justify-end gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setSettleTripModal(null)}
+                  className="px-4 py-2 bg-slate-100 text-slate-700 text-xs font-bold rounded-xl"
+                >
+                  إلغاء
+                </button>
+                <button
+                  type="submit"
+                  disabled={submittingSettle}
+                  className="px-6 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl shadow-xs"
+                >
+                  {submittingSettle ? 'جاري التقفيل...' : 'اعتماد التقفيل وإغلاق أمر الشغل 🔒'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Maintenance Barcode & Device History Modal */}
+      {barcodeTripModal && (
+        <ErrorBoundary>
+          <MaintenanceBarcodeModal
+            trip={barcodeTripModal}
+            onClose={() => setBarcodeTripModal(null)}
+          />
+        </ErrorBoundary>
+      )}
+
+      {/* Edit Previous Work Order Modal */}
+      {editTripModal && (
+        <ErrorBoundary>
+          <EditWorkOrderModal
+            trip={editTripModal}
+            reps={reps}
+            customers={customers}
+            products={products}
+            onClose={() => setEditTripModal(null)}
+            onUpdated={() => loadAllData(true)}
+          />
+        </ErrorBoundary>
+      )}
+
+      <QRScannerModal
+        isOpen={isSearchScannerOpen}
+        onClose={() => setIsSearchScannerOpen(false)}
+        onScan={(serial) => {
+          setIsSearchScannerOpen(false);
+          setSearchQuery(serial);
+        }}
+        title="مسح باركود جهاز للبحث في أوامر الشغل"
+      />
+    </div>
+  );
+}

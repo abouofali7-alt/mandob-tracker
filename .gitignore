@@ -3,3 +3,9 @@
 client/dist/
 .system_generated/
 *.log
+deployment/cloudflared.exe
+server/backups/
+*.backup*
+server/data.db-shm
+server/data.db-wal
+scratch/

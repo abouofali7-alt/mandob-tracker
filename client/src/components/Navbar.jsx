@@ -3,7 +3,7 @@ import { useAuth } from '../context/AuthContext';
 import { socket } from '../services/api';
 import { 
   Truck, Package, Users, MapPin, Navigation, FileCheck, 
-  LogOut, ShieldAlert, CheckCircle, Bell, RefreshCw, BarChart3, ReceiptText
+  LogOut, ShieldAlert, CheckCircle, Bell, RefreshCw, BarChart3, ReceiptText, Radio, Settings, ClipboardList
 } from 'lucide-react';
 
 export default function Navbar({ activeTab, setActiveTab }) {
@@ -44,12 +44,15 @@ export default function Navbar({ activeTab, setActiveTab }) {
 
   const adminTabs = [
     { id: 'dashboard', label: 'الرئيسية', icon: BarChart3 },
-    { id: 'active-trips', label: 'الرحلات الجارية', icon: Navigation, highlight: true },
+    { id: 'work-plan', label: 'خطة العمل والأوردرات', icon: ClipboardList, highlight: true },
+    { id: 'mapbox-tracking', label: 'تتبع Mapbox & Make', icon: Radio },
+    { id: 'active-trips', label: 'الرحلات الجارية', icon: Navigation },
     { id: 'dispatch', label: 'تسليم عهدة', icon: Truck },
     { id: 'settlement', label: 'تسوية العهدة', icon: FileCheck },
-    { id: 'products', label: 'المخزن والمنتجات', icon: Package },
+    { id: 'products', label: 'المنتجات والخدمات', icon: Package },
     { id: 'customers', label: 'العملاء والمواقع', icon: MapPin },
     { id: 'reps', label: 'المناديب', icon: Users },
+    { id: 'settings', label: 'إعدادات المقر', icon: Settings },
   ];
 
   const repTabs = [

@@ -188,6 +188,96 @@ async function initDB() {
     );
   `);
 
+
+  // -------------------------------------------------------------
+  // Suppliers & Purchasing Subsystem
+  // -------------------------------------------------------------
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS suppliers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      company_name TEXT,
+      phone TEXT,
+      phone2 TEXT,
+      address TEXT,
+      balance REAL DEFAULT 0,
+      notes TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+  `);
+
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS purchases (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      purchase_number TEXT UNIQUE NOT NULL,
+      supplier_id INTEGER NOT NULL,
+      total_amount REAL NOT NULL,
+      paid_amount REAL DEFAULT 0,
+      remaining_amount REAL DEFAULT 0,
+      payment_method TEXT DEFAULT 'cash',
+      payment_status TEXT DEFAULT 'paid',
+      notes TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (supplier_id) REFERENCES suppliers(id)
+    );
+  `);
+
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS purchase_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      purchase_id INTEGER NOT NULL,
+      product_id INTEGER NOT NULL,
+      quantity INTEGER NOT NULL,
+      unit_cost REAL NOT NULL,
+      total_cost REAL NOT NULL,
+      FOREIGN KEY (purchase_id) REFERENCES purchases(id),
+      FOREIGN KEY (product_id) REFERENCES products(id)
+    );
+  `);
+
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS product_serials (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      product_id INTEGER NOT NULL,
+      serial_number TEXT UNIQUE NOT NULL,
+      purchase_id INTEGER,
+      status TEXT DEFAULT 'in_stock',
+      sold_invoice_id INTEGER,
+      used_trip_id INTEGER,
+      notes TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (product_id) REFERENCES products(id),
+      FOREIGN KEY (purchase_id) REFERENCES purchases(id)
+    );
+  `);
+
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS supplier_payments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      supplier_id INTEGER NOT NULL,
+      purchase_id INTEGER,
+      amount REAL NOT NULL,
+      payment_method TEXT DEFAULT 'cash',
+      notes TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (supplier_id) REFERENCES suppliers(id)
+    );
+  `);
+
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS customer_payments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      customer_id INTEGER NOT NULL,
+      invoice_id INTEGER,
+      amount REAL NOT NULL,
+      payment_method TEXT DEFAULT 'cash',
+      notes TEXT,
+      collected_by_user_id INTEGER,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (customer_id) REFERENCES customers(id)
+    );
+  `);
+
   // Seed default Admin & Rep if users empty
   const userCount = await db.getAsync("SELECT COUNT(*) as count FROM users");
   if (userCount.count === 0) {
@@ -206,6 +296,1368 @@ async function initDB() {
 
     console.log('✅ تم إنشاء حساب الأدمن (admin / admin123) والمندوب (rep1 / rep123)');
   }
+
+  // Automatic migrations for item_type & order_type
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN item_type TEXT DEFAULT 'product'");
+  } catch (e) {}
+
+  try {
+    await db.runAsync("ALTER TABLE trips ADD COLUMN order_type TEXT DEFAULT 'products'");
+  } catch (e) {}
+
+  try {
+    await db.runAsync("ALTER TABLE trips ADD COLUMN maintenance_notes TEXT");
+  } catch (e) {}
+
+  try {
+    await db.runAsync("ALTER TABLE trips ADD COLUMN service_fee REAL DEFAULT 0");
+  } catch (e) {}
+
+  try {
+    await db.runAsync("ALTER TABLE trips ADD COLUMN device_model TEXT");
+  } catch (e) {}
+
+  try {
+    await db.runAsync("ALTER TABLE trips ADD COLUMN serial_number TEXT");
+  } catch (e) {}
+
+  try {
+    await db.runAsync("ALTER TABLE trips ADD COLUMN maintenance_status TEXT DEFAULT 'received'");
+  } catch (e) {}
+
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_trips_serial ON trips(serial_number)");
+  } catch (e) {}
+
+  // Migrations for Purchases & Customers Balances
+  try {
+    await db.runAsync("ALTER TABLE customers ADD COLUMN balance REAL DEFAULT 0");
+  } catch (e) {}
+
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN purchase_price REAL DEFAULT 0");
+  } catch (e) {}
+
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN paid_amount REAL DEFAULT 0");
+  } catch (e) {}
+
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN remaining_amount REAL DEFAULT 0");
+  } catch (e) {}
+
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN payment_method TEXT DEFAULT 'cash'");
+  } catch (e) {}
+
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN due_date DATE");
+  } catch (e) {}
+
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_prod_serials_num ON product_serials(serial_number)");
+  } catch (e) {}
+
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_prod_serials_prod ON product_serials(product_id)");
+  } catch (e) {}
+
+  // Discount Requests & Approval Schema
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS discount_requests (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      rep_id INTEGER NOT NULL,
+      customer_id INTEGER NOT NULL,
+      trip_id INTEGER,
+      subtotal REAL NOT NULL,
+      requested_discount REAL NOT NULL,
+      approved_discount REAL DEFAULT 0,
+      status TEXT DEFAULT 'pending',
+      reason TEXT,
+      admin_id INTEGER,
+      admin_notes TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (rep_id) REFERENCES users(id),
+      FOREIGN KEY (customer_id) REFERENCES customers(id),
+      FOREIGN KEY (admin_id) REFERENCES users(id)
+    );
+  `);
+
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN subtotal REAL DEFAULT 0");
+  } catch (e) {}
+
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN discount_amount REAL DEFAULT 0");
+  } catch (e) {}
+
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN discount_request_id INTEGER");
+  } catch (e) {}
+
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN discount_notes TEXT");
+  } catch (e) {}
+
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_disc_rep_status ON discount_requests(rep_id, status)");
+  } catch (e) {}
+
+  // Migrations for Technician & Maintenance Approval
+  try {
+    await db.runAsync("ALTER TABLE discount_requests ADD COLUMN request_type TEXT DEFAULT 'discount'");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE discount_requests ADD COLUMN old_value REAL DEFAULT 0");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE discount_requests ADD COLUMN requested_value REAL DEFAULT 0");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE discount_requests ADD COLUMN approved_value REAL DEFAULT 0");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE discount_requests ADD COLUMN device_model TEXT");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE discount_requests ADD COLUMN serial_number TEXT");
+  } catch (e) {}
+
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN service_fee REAL DEFAULT 0");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN device_model TEXT");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN serial_number TEXT");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN maintenance_notes TEXT");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE trips ADD COLUMN technician_notes TEXT");
+  } catch (e) {}
+
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN is_direct_sale INTEGER DEFAULT 0");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN barcode TEXT");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE invoice_items ADD COLUMN serial_numbers TEXT");
+  } catch (e) {}
+
+  // System trip 0 for Direct POS Sales
+  try {
+    await db.runAsync("INSERT OR IGNORE INTO trips (id, rep_id, status, notes) VALUES (0, 1, 'completed', 'مبيعات الكاشير المباشرة')");
+  } catch (e) {}
+
+  // Returns Tables
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS returns (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      return_number TEXT UNIQUE NOT NULL,
+      customer_id INTEGER,
+      invoice_id INTEGER,
+      total_refund_amount REAL NOT NULL,
+      refund_method TEXT NOT NULL DEFAULT 'cash',
+      notes TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (customer_id) REFERENCES customers(id)
+    );
+  `);
+
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS return_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      return_id INTEGER NOT NULL,
+      product_id INTEGER NOT NULL,
+      quantity INTEGER NOT NULL,
+      unit_price REAL NOT NULL,
+      total_refund REAL NOT NULL,
+      serial_numbers TEXT,
+      FOREIGN KEY (return_id) REFERENCES returns(id),
+      FOREIGN KEY (product_id) REFERENCES products(id)
+    );
+  `);
+
+  // Categories & Departments Table
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS categories (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      parent_id INTEGER DEFAULT NULL,
+      type TEXT DEFAULT 'category',
+      description TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+  `);
+
+  // Product New Columns (has_serial & temporary discount)
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN has_serial INTEGER DEFAULT 0");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN discount_type TEXT DEFAULT NULL");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN discount_value REAL DEFAULT 0");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN discount_end_date DATETIME DEFAULT NULL");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN department TEXT");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN subcategory TEXT");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN wholesale_price REAL DEFAULT 0");
+    await db.runAsync("UPDATE products SET wholesale_price = unit_price WHERE wholesale_price IS NULL OR wholesale_price = 0");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN sale_type TEXT DEFAULT 'retail'");
+  } catch (e) {}
+
+  // Multi-Warehouse & Side Warehouse Migrations
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN side_stock_quantity INTEGER DEFAULT 0");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN min_stock INTEGER DEFAULT 5");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE product_serials ADD COLUMN warehouse TEXT DEFAULT 'main'");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE purchase_items ADD COLUMN main_quantity INTEGER DEFAULT 0");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE purchase_items ADD COLUMN side_quantity INTEGER DEFAULT 0");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE trip_items ADD COLUMN serial_numbers TEXT");
+  } catch (e) {}
+
+  // Inventory Transfers & Movements Table
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS inventory_transfers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      transfer_number TEXT UNIQUE NOT NULL,
+      product_id INTEGER NOT NULL,
+      from_warehouse TEXT NOT NULL,
+      to_warehouse TEXT NOT NULL,
+      quantity INTEGER NOT NULL,
+      transfer_type TEXT NOT NULL DEFAULT 'transfer',
+      notes TEXT,
+      user_id INTEGER,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (product_id) REFERENCES products(id),
+      FOREIGN KEY (user_id) REFERENCES users(id)
+    );
+  `);
+
+  // Inventory Audits & Settlements
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS inventory_audits (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      audit_number TEXT UNIQUE NOT NULL,
+      warehouse TEXT NOT NULL DEFAULT 'all',
+      total_items INTEGER DEFAULT 0,
+      total_discrepancy INTEGER DEFAULT 0,
+      status TEXT DEFAULT 'completed',
+      notes TEXT,
+      audited_by_user_id INTEGER,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (audited_by_user_id) REFERENCES users(id)
+    );
+  `);
+
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS inventory_audit_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      audit_id INTEGER NOT NULL,
+      product_id INTEGER NOT NULL,
+      warehouse TEXT NOT NULL DEFAULT 'main',
+      system_stock INTEGER NOT NULL,
+      actual_stock INTEGER NOT NULL,
+      difference INTEGER NOT NULL DEFAULT 0,
+      notes TEXT,
+      FOREIGN KEY (audit_id) REFERENCES inventory_audits(id),
+      FOREIGN KEY (product_id) REFERENCES products(id)
+    );
+  `);
+
+  // Users Permissions & Job Title Migrations
+  try {
+    await db.runAsync("ALTER TABLE users ADD COLUMN permissions TEXT DEFAULT '[]'");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE users ADD COLUMN job_title TEXT DEFAULT ''");
+  } catch (e) {}
+
+  // Partners table
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS partners (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      phone TEXT,
+      share_percentage REAL NOT NULL DEFAULT 0,
+      initial_capital REAL NOT NULL DEFAULT 0,
+      current_balance REAL NOT NULL DEFAULT 0,
+      notes TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+  `);
+
+  // Partner Transactions table
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS partner_transactions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      partner_id INTEGER NOT NULL,
+      type TEXT NOT NULL,
+      amount REAL NOT NULL,
+      payment_method TEXT DEFAULT 'cash',
+      notes TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (partner_id) REFERENCES partners(id)
+    );
+  `);
+
+  // Stock Requests (Storekeeper Approval Workflow)
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS stock_requests (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      request_number TEXT UNIQUE NOT NULL,
+      product_id INTEGER NOT NULL,
+      from_warehouse TEXT NOT NULL DEFAULT 'side',
+      to_warehouse TEXT NOT NULL DEFAULT 'main',
+      quantity INTEGER NOT NULL,
+      notes TEXT,
+      requested_by_user_id INTEGER,
+      status TEXT NOT NULL DEFAULT 'pending',
+      storekeeper_id INTEGER,
+      storekeeper_notes TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      resolved_at DATETIME,
+      FOREIGN KEY (product_id) REFERENCES products(id),
+      FOREIGN KEY (requested_by_user_id) REFERENCES users(id),
+      FOREIGN KEY (storekeeper_id) REFERENCES users(id)
+    );
+  `);
+
+  // Manager Action Requests (Universal Edit/Delete Authorization Guard)
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS manager_action_requests (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      user_name TEXT,
+      user_role TEXT,
+      action_type TEXT NOT NULL,
+      resource_name TEXT NOT NULL,
+      resource_id TEXT,
+      resource_title TEXT,
+      reason TEXT,
+      status TEXT NOT NULL DEFAULT 'pending',
+      admin_id INTEGER,
+      token TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      resolved_at DATETIME,
+      FOREIGN KEY (user_id) REFERENCES users(id),
+      FOREIGN KEY (admin_id) REFERENCES users(id)
+    );
+  `);
+
+  // Extra audit columns for manager_action_requests
+  try { await db.runAsync("ALTER TABLE manager_action_requests ADD COLUMN admin_name TEXT;"); } catch (e) {}
+  try { await db.runAsync("ALTER TABLE manager_action_requests ADD COLUMN admin_notes TEXT;"); } catch (e) {}
+  try { await db.runAsync("ALTER TABLE manager_action_requests ADD COLUMN modifications TEXT;"); } catch (e) {}
+  try { await db.runAsync("ALTER TABLE manager_action_requests ADD COLUMN old_values TEXT;"); } catch (e) {}
+  try { await db.runAsync("ALTER TABLE manager_action_requests ADD COLUMN new_values TEXT;"); } catch (e) {}
+
+  // Product Price History & Audit Log
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS product_price_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      product_id INTEGER NOT NULL,
+      old_retail_price REAL NOT NULL,
+      new_retail_price REAL NOT NULL,
+      old_wholesale_price REAL DEFAULT 0,
+      new_wholesale_price REAL DEFAULT 0,
+      change_type TEXT NOT NULL,
+      adjustment_method TEXT NOT NULL,
+      change_value REAL DEFAULT 0,
+      reason TEXT,
+      user_id INTEGER,
+      user_name TEXT,
+      batch_id TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (product_id) REFERENCES products(id),
+      FOREIGN KEY (user_id) REFERENCES users(id)
+    );
+  `);
+
+  // Purchase Returns to Suppliers (مرتجع المشتريات)
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS purchase_returns (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      return_number TEXT UNIQUE NOT NULL,
+      supplier_id INTEGER NOT NULL,
+      purchase_id INTEGER,
+      total_refund_amount REAL NOT NULL,
+      refund_method TEXT NOT NULL DEFAULT 'cash',
+      notes TEXT,
+      created_by_user_id INTEGER,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (supplier_id) REFERENCES suppliers(id),
+      FOREIGN KEY (purchase_id) REFERENCES purchases(id),
+      FOREIGN KEY (created_by_user_id) REFERENCES users(id)
+    );
+  `);
+
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS purchase_return_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      purchase_return_id INTEGER NOT NULL,
+      product_id INTEGER NOT NULL,
+      quantity INTEGER NOT NULL,
+      unit_cost REAL NOT NULL,
+      total_refund REAL NOT NULL,
+      warehouse TEXT DEFAULT 'main',
+      serial_numbers TEXT,
+      FOREIGN KEY (purchase_return_id) REFERENCES purchase_returns(id),
+      FOREIGN KEY (product_id) REFERENCES products(id)
+    );
+  `);
+
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_pret_supp ON purchase_returns(supplier_id)");
+  } catch (e) {}
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_pret_num ON purchase_returns(return_number)");
+  } catch (e) {}
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_prod_serials_sold ON product_serials(sold_invoice_id)");
+  } catch (e) {}
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_prod_serials_pur ON product_serials(purchase_id)");
+  } catch (e) {}
+
+  // -------------------------------------------------------------
+  // Employees & Multi-Account Payroll Subsystem
+  // -------------------------------------------------------------
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS employees (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      code TEXT UNIQUE NOT NULL,
+      name TEXT NOT NULL,
+      national_id TEXT UNIQUE NOT NULL,
+      national_id_image TEXT,
+      phone TEXT,
+      job_title TEXT,
+      salary_type TEXT NOT NULL DEFAULT 'fixed',
+      basic_salary REAL DEFAULT 0,
+      commission_target TEXT DEFAULT 'all_sales',
+      commission_calculation_base TEXT DEFAULT 'sales',
+      target_department TEXT DEFAULT '',
+      sales_commission_percentage REAL DEFAULT 0,
+      work_order_commission_type TEXT DEFAULT 'percentage',
+      work_order_commission_value REAL DEFAULT 0,
+      allowed_leave_days REAL DEFAULT 21,
+      status TEXT DEFAULT 'active',
+      notes TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+  `);
+
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS employee_commissions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      employee_id INTEGER NOT NULL,
+      user_id INTEGER,
+      transaction_type TEXT NOT NULL,
+      reference_id INTEGER,
+      reference_number TEXT,
+      customer_name TEXT,
+      transaction_amount REAL NOT NULL,
+      commission_rate REAL NOT NULL,
+      commission_amount REAL NOT NULL,
+      notes TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (employee_id) REFERENCES employees(id),
+      FOREIGN KEY (user_id) REFERENCES users(id)
+    );
+  `);
+
+  // Advances (السلف)
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS employee_advances (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      employee_id INTEGER NOT NULL,
+      advance_date DATE NOT NULL DEFAULT CURRENT_DATE,
+      amount REAL NOT NULL,
+      reason TEXT,
+      status TEXT DEFAULT 'deducted',
+      notes TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (employee_id) REFERENCES employees(id)
+    );
+  `);
+
+  // Deductions & Penalties (الخصومات والجزاءات)
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS employee_deductions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      employee_id INTEGER NOT NULL,
+      deduction_date DATE NOT NULL DEFAULT CURRENT_DATE,
+      deduction_type TEXT NOT NULL,
+      days_deducted REAL DEFAULT 0,
+      amount REAL NOT NULL,
+      reason TEXT NOT NULL,
+      notes TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (employee_id) REFERENCES employees(id)
+    );
+  `);
+
+  // Leaves & Vacations (الإجازات)
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS employee_leaves (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      employee_id INTEGER NOT NULL,
+      start_date DATE NOT NULL,
+      end_date DATE NOT NULL,
+      days_count REAL NOT NULL DEFAULT 1,
+      leave_type TEXT DEFAULT 'annual',
+      reason TEXT,
+      status TEXT DEFAULT 'approved',
+      notes TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (employee_id) REFERENCES employees(id)
+    );
+  `);
+
+  try {
+    await db.runAsync("ALTER TABLE employees ADD COLUMN allowed_leave_days REAL DEFAULT 21");
+  } catch (e) {}
+
+  try {
+    await db.runAsync("ALTER TABLE employees ADD COLUMN commission_calculation_base TEXT DEFAULT 'sales'");
+  } catch (e) {}
+
+  try {
+    await db.runAsync("ALTER TABLE users ADD COLUMN employee_id INTEGER REFERENCES employees(id)");
+  } catch (e) {}
+
+  try {
+    await db.runAsync("ALTER TABLE users ADD COLUMN sales_department TEXT DEFAULT NULL");
+  } catch (e) {}
+
+  try {
+    await db.runAsync("ALTER TABLE users ADD COLUMN sidebar_order TEXT DEFAULT NULL");
+  } catch (e) {}
+
+  try {
+    await db.runAsync("ALTER TABLE users ADD COLUMN sidebar_baskets TEXT DEFAULT NULL");
+  } catch (e) {}
+
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_emp_code ON employees(code)");
+  } catch (e) {}
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_emp_nid ON employees(national_id)");
+  } catch (e) {}
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_emp_comm_emp ON employee_commissions(employee_id)");
+  } catch (e) {}
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_users_emp ON users(employee_id)");
+  } catch (e) {}
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_emp_adv_emp ON employee_advances(employee_id)");
+  } catch (e) {}
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_emp_ded_emp ON employee_deductions(employee_id)");
+  } catch (e) {}
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_emp_leaves_emp ON employee_leaves(employee_id)");
+  } catch (e) {}
+
+  // Extra columns for employee_leaves
+  try {
+    await db.runAsync("ALTER TABLE employee_leaves ADD COLUMN user_id INTEGER REFERENCES users(id)");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE employee_leaves ADD COLUMN admin_notes TEXT");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE employee_leaves ADD COLUMN reviewed_at DATETIME");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE employee_leaves ADD COLUMN reviewed_by INTEGER REFERENCES users(id)");
+  } catch (e) {}
+
+  // -------------------------------------------------------------
+  // Attendance & Biometrics Subsystem (الحضور والانصراف البيومتري)
+  // -------------------------------------------------------------
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS employee_attendance (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      employee_id INTEGER,
+      user_id INTEGER NOT NULL,
+      attendance_date DATE NOT NULL,
+      clock_in DATETIME,
+      clock_out DATETIME,
+      clock_in_method TEXT DEFAULT 'manual',
+      clock_out_method TEXT DEFAULT 'manual',
+      clock_in_photo TEXT,
+      clock_out_photo TEXT,
+      clock_in_lat REAL,
+      clock_in_lng REAL,
+      clock_out_lat REAL,
+      clock_out_lng REAL,
+      late_minutes REAL DEFAULT 0,
+      late_deduction_amount REAL DEFAULT 0,
+      overtime_minutes REAL DEFAULT 0,
+      overtime_bonus_amount REAL DEFAULT 0,
+      status TEXT DEFAULT 'present',
+      notes TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (employee_id) REFERENCES employees(id),
+      FOREIGN KEY (user_id) REFERENCES users(id)
+    );
+  `);
+
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS user_biometrics (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      credential_id TEXT UNIQUE NOT NULL,
+      public_key TEXT NOT NULL,
+      biometric_type TEXT DEFAULT 'platform',
+      device_name TEXT,
+      counter INTEGER DEFAULT 0,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (user_id) REFERENCES users(id)
+    );
+  `);
+
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_emp_att_user_date ON employee_attendance(user_id, attendance_date)");
+  } catch (e) {}
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_emp_att_emp_date ON employee_attendance(employee_id, attendance_date)");
+  } catch (e) {}
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_user_biometrics_user ON user_biometrics(user_id)");
+  } catch (e) {}
+
+  // User Profile Biometrics & Custom Shift Times
+  try {
+    await db.runAsync("ALTER TABLE users ADD COLUMN face_photo TEXT DEFAULT NULL");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE users ADD COLUMN fingerprint_credential TEXT DEFAULT NULL");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE users ADD COLUMN work_start_time TEXT DEFAULT '09:00'");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE users ADD COLUMN work_end_time TEXT DEFAULT '17:00'");
+  } catch (e) {}
+
+  // Overtime Requests Subsystem (طلبات الوقت الإضافي من المدير)
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS overtime_requests (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      employee_id INTEGER,
+      request_date DATE NOT NULL,
+      reason TEXT,
+      status TEXT DEFAULT 'pending',
+      approved_hours REAL DEFAULT 0,
+      expires_at DATETIME,
+      reviewed_by INTEGER,
+      reviewed_at DATETIME,
+      admin_notes TEXT,
+      is_used INTEGER DEFAULT 0,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (user_id) REFERENCES users(id),
+      FOREIGN KEY (employee_id) REFERENCES employees(id),
+      FOREIGN KEY (reviewed_by) REFERENCES users(id)
+    );
+  `);
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_overtime_user_date ON overtime_requests(user_id, request_date)");
+  } catch (e) {}
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_overtime_status ON overtime_requests(status)");
+  } catch (e) {}
+
+  // Initialize default attendance & shift settings in system_settings
+  const defaultAttendanceSettings = [
+    { key: 'work_start_time', value: '09:00' },
+    { key: 'work_end_time', value: '17:00' },
+    { key: 'late_grace_minutes', value: '15' },
+    { key: 'late_hourly_rate_multiplier', value: '1.0' },
+    { key: 'overtime_hourly_multiplier', value: '1.5' },
+    { key: 'clock_out_lockout_enabled', value: '1' }
+  ];
+  for (const s of defaultAttendanceSettings) {
+    try {
+      const exists = await db.getAsync("SELECT key FROM system_settings WHERE key = ?", [s.key]);
+      if (!exists) {
+        await db.runAsync("INSERT INTO system_settings (key, value) VALUES (?, ?)", [s.key, s.value]);
+      }
+    } catch (e) {}
+  }
+
+  // -------------------------------------------------------------
+  // Customer & Supplier Multiple Locations Subsystem
+  // -------------------------------------------------------------
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS customer_locations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      customer_id INTEGER NOT NULL,
+      name TEXT NOT NULL,
+      address TEXT,
+      phone TEXT,
+      latitude REAL,
+      longitude REAL,
+      is_default INTEGER DEFAULT 0,
+      notes TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (customer_id) REFERENCES customers(id) ON DELETE CASCADE
+    );
+  `);
+
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS supplier_locations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      supplier_id INTEGER NOT NULL,
+      name TEXT NOT NULL,
+      address TEXT,
+      phone TEXT,
+      latitude REAL,
+      longitude REAL,
+      is_default INTEGER DEFAULT 0,
+      notes TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (supplier_id) REFERENCES suppliers(id) ON DELETE CASCADE
+    );
+  `);
+
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_cust_loc_cid ON customer_locations(customer_id)");
+  } catch (e) {}
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_supp_loc_sid ON supplier_locations(supplier_id)");
+  } catch (e) {}
+
+  // Add location columns to invoices table
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN customer_location_id INTEGER");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN customer_location_name TEXT");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN customer_location_address TEXT");
+  } catch (e) {}
+
+  // Add location columns to purchases table
+  try {
+    await db.runAsync("ALTER TABLE purchases ADD COLUMN supplier_location_id INTEGER");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE purchases ADD COLUMN supplier_location_name TEXT");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE purchases ADD COLUMN supplier_location_address TEXT");
+  } catch (e) {}
+
+  // Add location columns to trips table
+  try {
+    await db.runAsync("ALTER TABLE trips ADD COLUMN customer_location_id INTEGER");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE trips ADD COLUMN customer_location_name TEXT");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE trips ADD COLUMN customer_location_address TEXT");
+  } catch (e) {}
+
+  // Add location columns to trip_customers table
+  try {
+    await db.runAsync("ALTER TABLE trip_customers ADD COLUMN customer_location_id INTEGER");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE trip_customers ADD COLUMN customer_location_name TEXT");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE trip_customers ADD COLUMN customer_location_address TEXT");
+  } catch (e) {}
+
+  // Auto-seed default location for existing customers if none exist
+  try {
+    const existingCustomers = await db.allAsync("SELECT id, name, address, phone, latitude, longitude FROM customers");
+    for (const c of existingCustomers) {
+      const locCount = await db.getAsync("SELECT COUNT(*) as cnt FROM customer_locations WHERE customer_id = ?", [c.id]);
+      if (locCount && locCount.cnt === 0) {
+        await db.runAsync(
+          "INSERT INTO customer_locations (customer_id, name, address, phone, latitude, longitude, is_default) VALUES (?, ?, ?, ?, ?, ?, 1)",
+          [c.id, 'المقر الرئيسي', c.address || '', c.phone || '', c.latitude || null, c.longitude || null]
+        );
+      }
+    }
+  } catch (e) {}
+
+  // Auto-seed default location for existing suppliers if none exist
+  try {
+    const existingSuppliers = await db.allAsync("SELECT id, name, address, phone FROM suppliers");
+    for (const s of existingSuppliers) {
+      const locCount = await db.getAsync("SELECT COUNT(*) as cnt FROM supplier_locations WHERE supplier_id = ?", [s.id]);
+      if (locCount && locCount.cnt === 0) {
+        await db.runAsync(
+          "INSERT INTO supplier_locations (supplier_id, name, address, phone, is_default) VALUES (?, ?, ?, ?, 1)",
+          [s.id, 'المقر الرئيسي / المستودع', s.address || '', s.phone || '']
+        );
+      }
+    }
+  } catch (e) {}
+
+  // -------------------------------------------------------------
+  // Expenses & Rep Transportation Requests Tables
+  // -------------------------------------------------------------
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS expenses (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      expense_number TEXT UNIQUE NOT NULL,
+      main_category TEXT NOT NULL,
+      sub_category TEXT NOT NULL,
+      title TEXT NOT NULL,
+      amount REAL NOT NULL,
+      expense_date DATE NOT NULL,
+      beneficiary_name TEXT,
+      payment_method TEXT DEFAULT 'cash',
+      notes TEXT,
+      attachment_url TEXT,
+      rep_id INTEGER,
+      employee_id INTEGER,
+      trip_id INTEGER,
+      request_id INTEGER,
+      created_by INTEGER,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (rep_id) REFERENCES users(id),
+      FOREIGN KEY (employee_id) REFERENCES employees(id),
+      FOREIGN KEY (trip_id) REFERENCES trips(id),
+      FOREIGN KEY (created_by) REFERENCES users(id)
+    );
+  `);
+
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS rep_expense_requests (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      rep_id INTEGER NOT NULL,
+      trip_id INTEGER,
+      expense_type TEXT NOT NULL,
+      requested_amount REAL NOT NULL,
+      approved_amount REAL,
+      notes TEXT NOT NULL,
+      attachment_url TEXT,
+      odometer_reading INTEGER,
+      status TEXT DEFAULT 'pending',
+      admin_notes TEXT,
+      reviewed_by INTEGER,
+      reviewed_at DATETIME,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (rep_id) REFERENCES users(id),
+      FOREIGN KEY (trip_id) REFERENCES trips(id),
+      FOREIGN KEY (reviewed_by) REFERENCES users(id)
+    );
+  `);
+
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses(expense_date);");
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_expenses_main_cat ON expenses(main_category);");
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_rep_requests_status ON rep_expense_requests(status);");
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_rep_requests_rep ON rep_expense_requests(rep_id);");
+  } catch (e) {}
+
+  // -------------------------------------------------------------
+  // Customer Offers & Quotations Schema
+  // -------------------------------------------------------------
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS customer_offers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      offer_number TEXT UNIQUE NOT NULL,
+      customer_id INTEGER NOT NULL,
+      title TEXT,
+      status TEXT DEFAULT 'pending',
+      issue_date DATE DEFAULT (DATE('now')),
+      expiry_date DATE,
+      subtotal REAL NOT NULL DEFAULT 0,
+      discount_amount REAL DEFAULT 0,
+      total_amount REAL NOT NULL DEFAULT 0,
+      converted_invoice_id INTEGER,
+      deposit_amount REAL DEFAULT 0,
+      deposit_payment_method TEXT DEFAULT 'cash',
+      deposit_date DATETIME,
+      reserved_at DATETIME,
+      reserved_by_user_id INTEGER,
+      terms_conditions TEXT,
+      notes TEXT,
+      created_by_user_id INTEGER,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (customer_id) REFERENCES customers(id),
+      FOREIGN KEY (converted_invoice_id) REFERENCES invoices(id),
+      FOREIGN KEY (created_by_user_id) REFERENCES users(id),
+      FOREIGN KEY (reserved_by_user_id) REFERENCES users(id)
+    );
+  `);
+
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS customer_offer_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      offer_id INTEGER NOT NULL,
+      product_id INTEGER NOT NULL,
+      quantity INTEGER NOT NULL DEFAULT 1,
+      original_price REAL NOT NULL,
+      offer_price REAL NOT NULL,
+      discount_percent REAL DEFAULT 0,
+      total_price REAL NOT NULL,
+      notes TEXT,
+      FOREIGN KEY (offer_id) REFERENCES customer_offers(id) ON DELETE CASCADE,
+      FOREIGN KEY (product_id) REFERENCES products(id)
+    );
+  `);
+
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_customer_offers_customer ON customer_offers(customer_id);");
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_customer_offers_status ON customer_offers(status);");
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_customer_offers_expiry ON customer_offers(expiry_date);");
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_customer_offer_items_offer ON customer_offer_items(offer_id);");
+  } catch (e) {}
+
+  // Safe migrations for customer_offers reservation & deposit
+  try {
+    await db.runAsync("ALTER TABLE customer_offers ADD COLUMN deposit_amount REAL DEFAULT 0;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE customer_offers ADD COLUMN deposit_payment_method TEXT DEFAULT 'cash';");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE customer_offers ADD COLUMN deposit_date DATETIME;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE customer_offers ADD COLUMN reserved_at DATETIME;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE customer_offers ADD COLUMN reserved_by_user_id INTEGER;");
+  } catch (e) {}
+
+  // -------------------------------------------------------------
+  // Customer Promotions & Discounts Campaigns
+  // -------------------------------------------------------------
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS customer_promotions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      description TEXT,
+      target_type TEXT NOT NULL DEFAULT 'all', -- 'all' | 'specific'
+      customer_id INTEGER,
+      discount_type TEXT NOT NULL DEFAULT 'percentage', -- 'percentage' | 'fixed'
+      discount_value REAL NOT NULL,
+      min_invoice_total REAL DEFAULT 0,
+      max_discount_amount REAL,
+      promo_code TEXT,
+      start_date DATE,
+      end_date DATE,
+      usage_limit INTEGER,
+      used_count INTEGER DEFAULT 0,
+      is_active INTEGER DEFAULT 1,
+      created_by_user_id INTEGER,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (customer_id) REFERENCES customers(id),
+      FOREIGN KEY (created_by_user_id) REFERENCES users(id)
+    );
+  `);
+
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_promotions_target ON customer_promotions(target_type);");
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_promotions_cust ON customer_promotions(customer_id);");
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_promotions_active ON customer_promotions(is_active);");
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_promotions_code ON customer_promotions(promo_code);");
+  } catch (e) {}
+
+  // Safe migrations for customers target invoices count & milestone & multiple phones & target invoices amount
+  try {
+    await db.runAsync("ALTER TABLE customers ADD COLUMN target_invoices_count INTEGER DEFAULT 0;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE customers ADD COLUMN milestone_notified_at DATETIME;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE customers ADD COLUMN additional_phones TEXT;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE customers ADD COLUMN target_invoices_amount REAL DEFAULT 0;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE customers ADD COLUMN location_basket TEXT;");
+  } catch (e) {}
+
+  // Default Print, Font, and Theme System Settings
+  const defaultSettings = [
+    { key: 'default_invoice_printer', val: 'thermal_80' },
+    { key: 'default_barcode_printer', val: '38x25' },
+    { key: 'print_auto_print', val: '0' },
+    { key: 'print_show_barcode', val: '1' },
+    { key: 'print_receipt_footer', val: 'شكراً لتعاملكم معنا • البضاعة المباعة ترد خلال 14 يوماً مع أصل الفاتورة' },
+    { key: 'system_font', val: 'Cairo' },
+    { key: 'system_theme', val: 'light' }
+  ];
+
+  for (const s of defaultSettings) {
+    try {
+      await db.runAsync(`
+        INSERT OR IGNORE INTO system_settings (key, value, updated_at)
+        VALUES (?, ?, CURRENT_TIMESTAMP)
+      `, [s.key, s.val]);
+    } catch (e) {}
+  }
+
+  // -------------------------------------------------------------
+  // Cash Drawer & Main Safe System (دفتر يومية الدرج والخزنة الرئيسية)
+  // -------------------------------------------------------------
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS main_safe (
+      id INTEGER PRIMARY KEY DEFAULT 1,
+      balance REAL NOT NULL DEFAULT 0,
+      cash_balance REAL NOT NULL DEFAULT 0,
+      bank_balance REAL NOT NULL DEFAULT 0,
+      vodafone_cash_balance REAL NOT NULL DEFAULT 0,
+      instapay_balance REAL NOT NULL DEFAULT 0,
+      notes TEXT,
+      last_updated DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+  `);
+  try {
+    await db.runAsync("INSERT OR IGNORE INTO main_safe (id, balance, cash_balance) VALUES (1, 0, 0);");
+  } catch (e) {}
+
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS cash_drawer_settings (
+      id INTEGER PRIMARY KEY DEFAULT 1,
+      initial_cash REAL NOT NULL DEFAULT 0,
+      current_cash REAL NOT NULL DEFAULT 0,
+      last_reconciled DATETIME,
+      last_reconciled_by TEXT
+    );
+  `);
+  try {
+    await db.runAsync("INSERT OR IGNORE INTO cash_drawer_settings (id, initial_cash, current_cash) VALUES (1, 0, 0);");
+  } catch (e) {}
+
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS safe_transfers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      transfer_number TEXT UNIQUE NOT NULL,
+      transfer_direction TEXT NOT NULL, -- 'drawer_to_safe' | 'safe_to_drawer'
+      amount REAL NOT NULL,
+      payment_method TEXT NOT NULL DEFAULT 'cash',
+      requested_by_id INTEGER NOT NULL,
+      requested_by_name TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending', -- 'approved' | 'pending' | 'rejected' | 'modified'
+      approved_by_id INTEGER,
+      approved_by_name TEXT,
+      approved_amount REAL,
+      action_request_id INTEGER,
+      rejection_reason TEXT,
+      notes TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      resolved_at DATETIME
+    );
+  `);
+
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS cash_drawer_transactions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      transaction_number TEXT UNIQUE NOT NULL,
+      transaction_type TEXT NOT NULL, -- 'inflow' | 'outflow'
+      category TEXT NOT NULL,         -- 'sale', 'trip_settlement', 'customer_payment', 'safe_to_drawer', 'direct_deposit', 'expense', 'return', 'supplier_payment', 'drawer_to_safe', 'direct_withdrawal'
+      amount REAL NOT NULL,
+      payment_method TEXT NOT NULL DEFAULT 'cash', -- 'cash', 'instapay', 'vodafone_cash', 'bank'
+      drawer_balance_after REAL NOT NULL DEFAULT 0,
+      safe_balance_after REAL,
+      user_id INTEGER,
+      user_name TEXT,
+      reference_type TEXT, -- 'invoice', 'expense', 'return', 'transfer', 'manual', 'trip_settlement', 'customer_payment'
+      reference_id TEXT,
+      notes TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+  `);
+
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_safe_transfers_status ON safe_transfers(status);");
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_safe_transfers_dir ON safe_transfers(transfer_direction);");
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_cash_drawer_date ON cash_drawer_transactions(created_at);");
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_cash_drawer_cat ON cash_drawer_transactions(category);");
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_cash_drawer_method ON cash_drawer_transactions(payment_method);");
+  } catch (e) {}
+
+  // --------------------------------------------------------------------------
+  // EMPLOYEE ADVANCE REQUESTS & SALARY SETTLEMENTS
+  // --------------------------------------------------------------------------
+  try {
+    await db.runAsync("ALTER TABLE employee_advances ADD COLUMN payment_method TEXT DEFAULT 'cash';");
+  } catch (e) {}
+
+  try {
+    await db.runAsync("ALTER TABLE rep_expense_requests ADD COLUMN payment_method TEXT DEFAULT 'cash';");
+  } catch (e) {}
+
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS employee_advance_requests (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      employee_id INTEGER,
+      user_name TEXT,
+      requested_amount REAL NOT NULL,
+      approved_amount REAL,
+      reason TEXT,
+      preferred_payment_method TEXT DEFAULT 'cash',
+      payment_method TEXT DEFAULT 'cash',
+      status TEXT DEFAULT 'pending', -- 'pending' | 'approved' | 'modified' | 'rejected'
+      admin_id INTEGER,
+      admin_name TEXT,
+      admin_notes TEXT,
+      resolved_at DATETIME,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+  `);
+
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS employee_salary_settlements (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      employee_id INTEGER NOT NULL,
+      month TEXT NOT NULL,
+      basic_salary REAL DEFAULT 0,
+      total_commissions REAL DEFAULT 0,
+      total_advances REAL DEFAULT 0,
+      total_deductions REAL DEFAULT 0,
+      net_salary REAL NOT NULL,
+      paid_amount REAL NOT NULL,
+      payment_method TEXT DEFAULT 'cash', -- 'cash', 'safe', 'bank', 'vodafone_cash', 'instapay'
+      payment_date DATE DEFAULT CURRENT_DATE,
+      admin_id INTEGER,
+      admin_name TEXT,
+      notes TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+  `);
+
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_advance_requests_user ON employee_advance_requests(user_id);");
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_advance_requests_status ON employee_advance_requests(status);");
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_salary_settlements_emp ON employee_salary_settlements(employee_id);");
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_salary_settlements_month ON employee_salary_settlements(month);");
+  } catch (e) {}
+
+  // --------------------------------------------------------------------------
+  // ACTIVE / INACTIVE STATUS SYSTEM (العملاء، الموردين، والمنتجات مع سبب التغيير)
+  // --------------------------------------------------------------------------
+  try {
+    await db.runAsync("ALTER TABLE customers ADD COLUMN status TEXT DEFAULT 'active';");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE customers ADD COLUMN status_note TEXT;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE customers ADD COLUMN status_updated_at DATETIME;");
+  } catch (e) {}
+
+  try {
+    await db.runAsync("ALTER TABLE suppliers ADD COLUMN status TEXT DEFAULT 'active';");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE suppliers ADD COLUMN status_note TEXT;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE suppliers ADD COLUMN status_updated_at DATETIME;");
+  } catch (e) {}
+
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN status TEXT DEFAULT 'active';");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN status_note TEXT;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN status_updated_at DATETIME;");
+  } catch (e) {}
+
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS status_change_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      entity_type TEXT NOT NULL, -- 'customer' | 'supplier' | 'product'
+      entity_id INTEGER NOT NULL,
+      old_status TEXT,
+      new_status TEXT NOT NULL,
+      reason TEXT,
+      user_id INTEGER,
+      user_name TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+  `);
+
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_status_logs_entity ON status_change_logs(entity_type, entity_id);");
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_status_logs_created ON status_change_logs(created_at);");
+  } catch (e) {}
+
+  // ==========================================
+  // Product Bundles (Baskets) & Per-Item Discounts
+  // ==========================================
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS product_bundle_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      bundle_id INTEGER NOT NULL,
+      product_id INTEGER NOT NULL,
+      quantity REAL NOT NULL DEFAULT 1,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (bundle_id) REFERENCES products(id) ON DELETE CASCADE,
+      FOREIGN KEY (product_id) REFERENCES products(id)
+    );
+  `);
+
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_bundle_items_bundle ON product_bundle_items(bundle_id);");
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_bundle_items_prod ON product_bundle_items(product_id);");
+  } catch (e) {}
+
+  // Per-item discounts in Sales (invoice_items)
+  try {
+    await db.runAsync("ALTER TABLE invoice_items ADD COLUMN discount_type TEXT DEFAULT 'fixed';");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE invoice_items ADD COLUMN discount_percent REAL DEFAULT 0;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE invoice_items ADD COLUMN discount_amount REAL DEFAULT 0;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE invoice_items ADD COLUMN is_bundle INTEGER DEFAULT 0;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE invoice_items ADD COLUMN bundle_data TEXT;");
+  } catch (e) {}
+
+  // Per-item discounts in Purchases (purchase_items)
+  try {
+    await db.runAsync("ALTER TABLE purchase_items ADD COLUMN discount_type TEXT DEFAULT 'fixed';");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE purchase_items ADD COLUMN discount_percent REAL DEFAULT 0;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE purchase_items ADD COLUMN discount_amount REAL DEFAULT 0;");
+  } catch (e) {}
+
+  // ==========================================================================
+  // Work Orders Revamp: Categories, Multi-Reps, Prepared/Confirmed & Piece-Rate
+  // ==========================================================================
+  // 1. Users additions (Piece-rate / Freelance Reps)
+  try {
+    await db.runAsync("ALTER TABLE users ADD COLUMN employment_type TEXT DEFAULT 'salary';"); // 'salary' | 'piece_rate'
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE users ADD COLUMN default_commission_type TEXT DEFAULT 'fixed';"); // 'percent' | 'fixed'
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE users ADD COLUMN default_commission_value REAL DEFAULT 0;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE users ADD COLUMN piece_rate_balance REAL DEFAULT 0;");
+  } catch (e) {}
+
+  // 2. Trips additions (Category, Status, Confirmation, Total)
+  try {
+    await db.runAsync("ALTER TABLE trips ADD COLUMN category TEXT DEFAULT 'maintenance';"); // 'maintenance' | 'installation' | 'setup' | 'inspection'
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE trips ADD COLUMN work_order_status TEXT DEFAULT 'pending';");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE trips ADD COLUMN total_amount REAL DEFAULT 0;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE trips ADD COLUMN confirmed_at DATETIME;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE trips ADD COLUMN confirmed_by INTEGER;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE trips ADD COLUMN confirmed_by_name TEXT;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE trips ADD COLUMN assigned_reps_json TEXT;");
+  } catch (e) {}
+
+  // 3. Multi-Rep Junction Table with individual commission rules
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS trip_reps (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      trip_id INTEGER NOT NULL,
+      rep_id INTEGER NOT NULL,
+      commission_type TEXT DEFAULT 'fixed', -- 'percent' | 'fixed'
+      commission_value REAL DEFAULT 0,
+      commission_amount REAL DEFAULT 0,
+      is_primary INTEGER DEFAULT 0,
+      is_settled INTEGER DEFAULT 0,
+      settled_at DATETIME,
+      notes TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (trip_id) REFERENCES trips(id) ON DELETE CASCADE,
+      FOREIGN KEY (rep_id) REFERENCES users(id)
+    );
+  `);
+
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_trip_reps_trip ON trip_reps(trip_id);");
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_trip_reps_rep ON trip_reps(rep_id);");
+  } catch (e) {}
+
+  // 4. Piece-rate instant payouts log
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS piece_rate_payouts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      rep_id INTEGER NOT NULL,
+      trip_id INTEGER NOT NULL,
+      amount REAL NOT NULL,
+      commission_type TEXT,
+      commission_value REAL,
+      paid_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      paid_by INTEGER,
+      paid_by_name TEXT,
+      notes TEXT,
+      FOREIGN KEY (rep_id) REFERENCES users(id),
+      FOREIGN KEY (trip_id) REFERENCES trips(id)
+    );
+  `);
+
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_piece_payouts_rep ON piece_rate_payouts(rep_id);");
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_piece_payouts_trip ON piece_rate_payouts(trip_id);");
+  } catch (e) {}
 }
 
 module.exports = { db, initDB };
