@@ -12,7 +12,7 @@ router.get('/', verifyToken, async (req, res) => {
         COALESCE(p.status_note, '') as status_note,
         p.status_updated_at
       FROM products p
-      ORDER BY p.name ASC
+      ORDER BY p.id ASC
     `);
 
     // Fetch bundle items for bundle products

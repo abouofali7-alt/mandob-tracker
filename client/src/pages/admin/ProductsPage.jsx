@@ -74,6 +74,10 @@ export default function ProductsPage() {
   const [bundleProductAddQty, setBundleProductAddQty] = useState(1);
   const [stockAdjustment, setStockAdjustment] = useState('');
   const [error, setError] = useState('');
+  const [saveSuccessMsg, setSaveSuccessMsg] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [sortOrder, setSortOrder] = useState('addition_asc'); // 'addition_asc' | 'addition_desc' | 'name_asc'
+  const nameInputRef = useRef(null);
 
   // Category modal form state
   const [newCatName, setNewCatName] = useState('');
@@ -196,48 +200,36 @@ export default function ProductsPage() {
     return subcategories.filter(s => s.parent_id === dept.id);
   }, [formData.department, departments, subcategories]);
 
-  const handleOpenAdd = () => {
-    const defaultDept = departments.length > 0 ? departments[0].name : '';
-    const defaultSubs = departments.length > 0 ? (subcategoriesByDepartment[departments[0].id] || []) : [];
-    const defaultSub = defaultSubs.length > 0 ? defaultSubs[0].name : '';
-
-    setFormData({
-      code: `ITM-${Math.floor(100 + Math.random() * 900)}`,
-      name: '',
-      department: defaultDept,
-      subcategory: defaultSub,
-      category: defaultSub ? (defaultDept ? `${defaultDept} > ${defaultSub}` : defaultSub) : defaultDept,
-      item_type: 'product',
-      unit: 'قطعة',
-      unit_price: '',
-      wholesale_price: '',
-      price_change_reason: '',
-      stock_quantity: 0,
-      barcode: '',
-      has_serial: false,
-      status: 'active',
-      status_note: '',
-      bundle_items: [],
-      commission_type: 'percent',
-      commission_value: ''
-    });
-    setSelectedBundleProductToAdd('');
-    setBundleProductAddQty(1);
-    setError('');
-    setIsAddModalOpen(true);
+  const generateNextProductCode = (type = 'product', list = products) => {
+    const prefix = type === 'service' ? 'SRV' : (type === 'bundle' ? 'BND' : 'PRD');
+    const nums = (list || [])
+      .map(p => {
+        const match = (p.code || '').match(new RegExp(`^${prefix}[-_]?(\\d+)$`, 'i'));
+        return match ? parseInt(match[1], 10) : null;
+      })
+      .filter(n => n !== null);
+    
+    if (nums.length > 0) {
+      const maxNum = Math.max(...nums);
+      return `${prefix}-${maxNum + 1}`;
+    }
+    return `${prefix}-${type === 'product' ? '101' : '01'}`;
   };
 
-  const handleOpenEdit = (product) => {
+  const populateFormFromProduct = (product) => {
+    if (!product) return;
     setCurrentProduct(product);
+    setIsEditModalOpen(true);
+    setIsAddModalOpen(false);
     setFormData({
-      code: product.code,
-      name: product.name,
+      code: product.code || '',
+      name: product.name || '',
       department: product.department || '',
       subcategory: product.subcategory || '',
       category: product.category || '',
       item_type: product.item_type || 'product',
       unit: product.unit || (product.item_type === 'service' ? 'خدمة' : (product.item_type === 'bundle' ? 'سلة' : 'قطعة')),
-      unit_price: product.unit_price,
+      unit_price: product.unit_price !== undefined ? product.unit_price : '',
       wholesale_price: product.wholesale_price !== null && product.wholesale_price !== undefined ? product.wholesale_price : product.unit_price,
       price_change_reason: '',
       stock_quantity: product.stock_quantity || 0,
@@ -262,7 +254,89 @@ export default function ProductsPage() {
     setSelectedBundleProductToAdd('');
     setBundleProductAddQty(1);
     setError('');
-    setIsEditModalOpen(true);
+    setTimeout(() => {
+      nameInputRef.current?.focus();
+    }, 100);
+  };
+
+  const resetFormForNew = (keepCategory = true, list = products, explicitType = null) => {
+    setCurrentProduct(null);
+    setIsAddModalOpen(true);
+    setIsEditModalOpen(false);
+    const targetType = explicitType || formData.item_type || 'product';
+    const defaultDept = departments.length > 0 ? departments[0].name : '';
+    const defaultSubs = departments.length > 0 ? (subcategoriesByDepartment[departments[0].id] || []) : [];
+    const defaultSub = defaultSubs.length > 0 ? defaultSubs[0].name : '';
+
+    const nextCode = generateNextProductCode(targetType, list);
+
+    setFormData(prev => ({
+      code: nextCode,
+      name: '',
+      department: keepCategory && prev.department ? prev.department : defaultDept,
+      subcategory: keepCategory && prev.subcategory ? prev.subcategory : defaultSub,
+      category: keepCategory && prev.category ? prev.category : (defaultSub ? (defaultDept ? `${defaultDept} > ${defaultSub}` : defaultSub) : defaultDept),
+      item_type: targetType,
+      unit: targetType === 'service' ? 'خدمة' : (targetType === 'bundle' ? 'سلة' : 'قطعة'),
+      unit_price: '',
+      wholesale_price: '',
+      price_change_reason: '',
+      stock_quantity: 0,
+      barcode: '',
+      has_serial: false,
+      status: 'active',
+      status_note: '',
+      bundle_items: [],
+      commission_type: prev.commission_type || 'percent',
+      commission_value: prev.commission_value || ''
+    }));
+    setSelectedBundleProductToAdd('');
+    setBundleProductAddQty(1);
+    setError('');
+    setTimeout(() => {
+      nameInputRef.current?.focus();
+    }, 100);
+  };
+
+  const handleOpenAdd = () => {
+    setSaveSuccessMsg('');
+    resetFormForNew(false, products);
+  };
+
+  const handleOpenEdit = (product) => {
+    setSaveSuccessMsg('');
+    populateFormFromProduct(product);
+  };
+
+  const currentProdIndex = useMemo(() => {
+    if (!currentProduct) return -1;
+    return products.findIndex(p => p.id === currentProduct.id);
+  }, [currentProduct, products]);
+
+  const previousProductTarget = useMemo(() => {
+    if (!products || products.length === 0) return null;
+    if (!currentProduct) {
+      // On new product form: previous product is the last product added to DB!
+      return products[products.length - 1];
+    }
+    // On existing product: previous product is the one before it in products array
+    if (currentProdIndex > 0) {
+      return products[currentProdIndex - 1];
+    }
+    return null;
+  }, [products, currentProduct, currentProdIndex]);
+
+  const isPreviousDisabled = !previousProductTarget;
+
+  const handlePreviousProduct = () => {
+    if (!previousProductTarget) return;
+    setSaveSuccessMsg('');
+    populateFormFromProduct(previousProductTarget);
+  };
+
+  const handleSwitchToNew = () => {
+    setSaveSuccessMsg('');
+    resetFormForNew(true, products);
   };
 
   // Bundle Items Builder Handlers
@@ -427,54 +501,138 @@ export default function ProductsPage() {
     setIsDiscountModalOpen(true);
   };
 
-  const handleSaveProduct = async (e) => {
-    e.preventDefault();
-    setError('');
+  const buildProductPayload = () => {
+    const unitP = Number(formData.unit_price) || 0;
+    const wholesaleP = formData.wholesale_price !== '' && formData.wholesale_price !== null && formData.wholesale_price !== undefined
+      ? Number(formData.wholesale_price)
+      : unitP;
 
+    const commType = ['percent', 'fixed', 'none'].includes(formData.commission_type) ? formData.commission_type : 'percent';
+    const commValue = commType === 'none' ? 0 : (Number(formData.commission_value) || 0);
+
+    return {
+      ...formData,
+      has_serial: formData.item_type === 'bundle' 
+        ? (formData.bundle_items.some(bi => bi.has_serial) ? 1 : 0)
+        : (formData.has_serial ? 1 : 0),
+      stock_quantity: formData.item_type === 'service' || formData.item_type === 'bundle' ? 0 : Number(formData.stock_quantity || 0),
+      unit_price: unitP,
+      wholesale_price: wholesaleP,
+      commission_type: commType,
+      commission_value: commValue,
+      price_change_reason: formData.price_change_reason || (currentProduct ? 'تعديل بيانات المنتج' : 'إضافة منتج جديد')
+    };
+  };
+
+  const validateProductForm = () => {
+    if (!formData.code || !formData.code.trim()) {
+      setError('يرجى إدخال كود الصنف');
+      return false;
+    }
+    if (!formData.name || !formData.name.trim()) {
+      setError('يرجى إدخال اسم الصنف أو الخدمة');
+      return false;
+    }
+    if (formData.unit_price === '' || formData.unit_price === undefined || isNaN(Number(formData.unit_price))) {
+      setError('يرجى إدخال سعر بيع صحيح');
+      return false;
+    }
     if (formData.item_type === 'bundle' && (!formData.bundle_items || formData.bundle_items.length === 0)) {
       setError('يرجى إضافة صنف واحد على الأقل داخل سلة المنتجات (الباقة)');
-      return;
+      return false;
     }
+    return true;
+  };
+
+  const handleSaveAndNext = async (e) => {
+    if (e && e.preventDefault) e.preventDefault();
+    setError('');
+    setSaveSuccessMsg('');
+
+    if (!validateProductForm()) return;
 
     try {
-      const unitP = Number(formData.unit_price) || 0;
-      const wholesaleP = formData.wholesale_price !== '' && formData.wholesale_price !== null && formData.wholesale_price !== undefined
-        ? Number(formData.wholesale_price)
-        : unitP;
+      setIsSubmitting(true);
+      const payload = buildProductPayload();
 
-      const commType = ['percent', 'fixed', 'none'].includes(formData.commission_type) ? formData.commission_type : 'percent';
-      const commValue = commType === 'none' ? 0 : (Number(formData.commission_value) || 0);
-
-      const payload = {
-        ...formData,
-        has_serial: formData.item_type === 'bundle' 
-          ? (formData.bundle_items.some(bi => bi.has_serial) ? 1 : 0)
-          : (formData.has_serial ? 1 : 0),
-        stock_quantity: formData.item_type === 'service' || formData.item_type === 'bundle' ? 0 : Number(formData.stock_quantity || 0),
-        unit_price: unitP,
-        wholesale_price: wholesaleP,
-        commission_type: commType,
-        commission_value: commValue,
-        price_change_reason: formData.price_change_reason || (isEditModalOpen ? 'تعديل بيانات المنتج' : 'إضافة منتج جديد')
-      };
-
-      if (isEditModalOpen) {
+      if (currentProduct) {
+        // We are updating an existing/previous product!
         const res = await api.updateProduct(currentProduct.id, payload);
         if (res.success) {
+          const updatedName = formData.name;
+          const freshRes = await api.getProducts();
+          const freshList = freshRes.products || [];
+          setProducts(freshList);
+
+          const idx = freshList.findIndex(p => p.id === currentProduct.id);
+          if (idx !== -1 && idx < freshList.length - 1) {
+            // Move to the next product in history
+            const nextProd = freshList[idx + 1];
+            populateFormFromProduct(nextProd);
+            setSaveSuccessMsg(`تم تحديث بيانات الصنف (${updatedName}) بنجاح. انتقلت للصنف التالي في السجل.`);
+          } else {
+            // We were at the last product, so move to brand new product form!
+            resetFormForNew(true, freshList);
+            setSaveSuccessMsg(`تم تحديث الصنف (${updatedName}) بنجاح! جاهز الآن لإضافة صنف جديد.`);
+          }
+        }
+      } else {
+        // We are adding a brand new product!
+        const res = await api.createProduct(payload);
+        if (res.success) {
+          const savedName = formData.name;
+          const freshRes = await api.getProducts();
+          const freshList = freshRes.products || [];
+          setProducts(freshList);
+
+          // Prepare form for next product:
+          resetFormForNew(true, freshList, formData.item_type);
+          setSaveSuccessMsg(`✅ تم حفظ الصنف "${savedName}" بنجاح! تم تفريغ النموذج لإضافة الصنف التالي مباشرة.`);
+        }
+      }
+    } catch (err) {
+      setError(err.message || 'حدث خطأ أثناء حفظ البيانات');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleSaveAndClose = async (e) => {
+    if (e && e.preventDefault) e.preventDefault();
+    setError('');
+    setSaveSuccessMsg('');
+
+    if (!validateProductForm()) return;
+
+    try {
+      setIsSubmitting(true);
+      const payload = buildProductPayload();
+
+      if (currentProduct) {
+        const res = await api.updateProduct(currentProduct.id, payload);
+        if (res.success) {
+          setIsAddModalOpen(false);
           setIsEditModalOpen(false);
+          setCurrentProduct(null);
           loadData();
         }
       } else {
         const res = await api.createProduct(payload);
         if (res.success) {
           setIsAddModalOpen(false);
+          setIsEditModalOpen(false);
+          setCurrentProduct(null);
           loadData();
         }
       }
     } catch (err) {
       setError(err.message || 'حدث خطأ أثناء حفظ البيانات');
+    } finally {
+      setIsSubmitting(false);
     }
   };
+
+  const handleSaveProduct = handleSaveAndNext;
 
   const { guardModal, runGuardedAction, closeGuardModal } = useActionGuard();
 
@@ -657,7 +815,7 @@ export default function ProductsPage() {
   }, [products]);
 
   const filteredProducts = useMemo(() => {
-    return products.filter((p) => {
+    const list = products.filter((p) => {
       const q = (debouncedSearch || '').trim().toLowerCase();
       const matchesSearch = !q || 
         (p.name && p.name.toLowerCase().includes(q)) ||
@@ -684,7 +842,14 @@ export default function ProductsPage() {
 
       return matchesSearch && matchesType && matchesCategory && matchesStatus;
     });
-  }, [products, debouncedSearch, typeFilter, selectedCategoryFilter, statusFilter]);
+
+    return [...list].sort((a, b) => {
+      if (sortOrder === 'addition_asc') return (a.id || 0) - (b.id || 0);
+      if (sortOrder === 'addition_desc') return (b.id || 0) - (a.id || 0);
+      if (sortOrder === 'name_asc') return (a.name || '').localeCompare(b.name || '', 'ar');
+      return 0;
+    });
+  }, [products, debouncedSearch, typeFilter, selectedCategoryFilter, statusFilter, sortOrder]);
 
   // Serials Filtered
   const filteredSerials = useMemo(() => {
@@ -853,6 +1018,21 @@ export default function ProductsPage() {
               </optgroup>
             )}
           </select>
+
+          {/* Sort Order Selector */}
+          <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 px-3 py-1.5 rounded-2xl shadow-2xs">
+            <ArrowUpDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            <select
+              value={sortOrder}
+              onChange={(e) => setSortOrder(e.target.value)}
+              className="bg-transparent text-xs font-bold text-slate-700 outline-none cursor-pointer"
+              title="ترتيب عرض الأصناف"
+            >
+              <option value="addition_asc">ترتيب الإضافة (من الأقدم للأحدث ⏳)</option>
+              <option value="addition_desc">ترتيب الإضافة (من الأحدث للأقدم ⚡)</option>
+              <option value="name_asc">ترتيب أبجدي (أ - ي)</option>
+            </select>
+          </div>
         </div>
       </div>
 
@@ -913,6 +1093,7 @@ export default function ProductsPage() {
                       title="تحديد الكل"
                     />
                   </th>
+                  <th className="py-3 px-2 text-center w-8 text-slate-400">#</th>
                   <th className="py-3 px-4">الكود / الباركود</th>
                   <th className="py-3 px-4">الاسم والقسم والفئة المندرجة</th>
                   <th className="py-3 px-3 text-center">الحالة</th>
@@ -926,7 +1107,7 @@ export default function ProductsPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {filteredProducts.map((p) => {
+                {filteredProducts.map((p, index) => {
                   const isService = p.item_type === 'service';
                   const isLowStock = !isService && p.stock_quantity <= 5;
                   const isOutOfStock = !isService && p.stock_quantity === 0;
@@ -962,6 +1143,10 @@ export default function ProductsPage() {
                           }}
                           className="w-4 h-4 rounded text-blue-600 focus:ring-blue-500 cursor-pointer"
                         />
+                      </td>
+
+                      <td className="py-3 px-2 text-center text-slate-400 font-mono text-[11px] font-bold">
+                        {index + 1}
                       </td>
 
                       <td className="py-3 px-4 font-mono font-bold text-slate-600">
@@ -1216,14 +1401,55 @@ export default function ProductsPage() {
       {/* MODAL 1: ADD / EDIT PRODUCT */}
       <Modal
         isOpen={isAddModalOpen || isEditModalOpen}
-        onClose={() => { setIsAddModalOpen(false); setIsEditModalOpen(false); }}
-        title={isEditModalOpen ? 'تعديل بيانات الصنف أو الخدمة' : 'إضافة صنف أو خدمة جديدة'}
+        onClose={() => { setIsAddModalOpen(false); setIsEditModalOpen(false); setCurrentProduct(null); setSaveSuccessMsg(''); }}
+        title={currentProduct ? `تعديل صنف: ${currentProduct.code} - ${currentProduct.name}` : 'إضافة صنف أو خدمة جديدة (الوضع المتتابع)'}
         maxWidth="max-w-lg"
       >
-        <form onSubmit={handleSaveProduct} className="space-y-4 text-xs">
+        <form onSubmit={handleSaveAndNext} className="space-y-4 text-xs">
+          {/* Success Banner */}
+          {saveSuccessMsg && (
+            <div className="p-3 bg-emerald-50 border border-emerald-300 text-emerald-800 rounded-2xl flex items-center justify-between gap-2 text-xs font-bold shadow-xs animate-fadeIn">
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                <span>{saveSuccessMsg}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSaveSuccessMsg('')}
+                className="text-emerald-500 hover:text-emerald-700 text-xs cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+          )}
+
+          {/* Previous Product Mode Banner */}
+          {currentProduct && (
+            <div className="p-3 bg-amber-50 border border-amber-300 text-amber-900 rounded-2xl flex items-center justify-between gap-2 shadow-xs">
+              <div className="flex items-center gap-2">
+                <span className="text-base shrink-0">↩️</span>
+                <div className="text-[11px] leading-tight">
+                  <span className="font-bold">استعراض وتعديل الصنف السابق: </span>
+                  <strong className="font-mono underline text-amber-950">{currentProduct.code} - {currentProduct.name}</strong>
+                  {currentProdIndex !== -1 && (
+                    <span className="text-[10px] text-amber-700 mr-1.5 font-bold">({currentProdIndex + 1} من {products.length})</span>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleSwitchToNew}
+                className="px-2.5 py-1 bg-amber-200 hover:bg-amber-300 text-amber-950 rounded-xl font-bold text-[11px] shrink-0 cursor-pointer transition-colors shadow-2xs"
+              >
+                + صنف جديد ✨
+              </button>
+            </div>
+          )}
+
           {error && (
-            <div className="p-2.5 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl font-bold">
-              {error}
+            <div className="p-2.5 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl font-bold flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+              <span>{error}</span>
             </div>
           )}
 
@@ -1233,7 +1459,10 @@ export default function ProductsPage() {
             <div className="grid grid-cols-3 gap-2">
               <button
                 type="button"
-                onClick={() => setFormData({ ...formData, item_type: 'product', unit: formData.unit === 'خدمة' || formData.unit === 'سلة' ? 'قطعة' : formData.unit })}
+                onClick={() => {
+                  const nextCode = !currentProduct ? generateNextProductCode('product', products) : formData.code;
+                  setFormData({ ...formData, item_type: 'product', code: nextCode, unit: formData.unit === 'خدمة' || formData.unit === 'سلة' ? 'قطعة' : formData.unit });
+                }}
                 className={`p-2.5 rounded-xl border flex flex-col sm:flex-row items-center justify-center gap-1.5 font-bold transition-all cursor-pointer ${
                   formData.item_type === 'product'
                     ? 'border-blue-600 bg-blue-50 text-blue-800 ring-2 ring-blue-300'
@@ -1246,7 +1475,10 @@ export default function ProductsPage() {
 
               <button
                 type="button"
-                onClick={() => setFormData({ ...formData, item_type: 'service', unit: 'خدمة' })}
+                onClick={() => {
+                  const nextCode = !currentProduct ? generateNextProductCode('service', products) : formData.code;
+                  setFormData({ ...formData, item_type: 'service', code: nextCode, unit: 'خدمة' });
+                }}
                 className={`p-2.5 rounded-xl border flex flex-col sm:flex-row items-center justify-center gap-1.5 font-bold transition-all cursor-pointer ${
                   formData.item_type === 'service'
                     ? 'border-indigo-600 bg-indigo-50 text-indigo-800 ring-2 ring-indigo-300'
@@ -1259,7 +1491,10 @@ export default function ProductsPage() {
 
               <button
                 type="button"
-                onClick={() => setFormData({ ...formData, item_type: 'bundle', unit: 'سلة' })}
+                onClick={() => {
+                  const nextCode = !currentProduct ? generateNextProductCode('bundle', products) : formData.code;
+                  setFormData({ ...formData, item_type: 'bundle', code: nextCode, unit: 'سلة' });
+                }}
                 className={`p-2.5 rounded-xl border flex flex-col sm:flex-row items-center justify-center gap-1.5 font-bold transition-all cursor-pointer ${
                   formData.item_type === 'bundle'
                     ? 'border-purple-600 bg-purple-50 text-purple-800 ring-2 ring-purple-300'
@@ -1405,6 +1640,7 @@ export default function ProductsPage() {
           <div>
             <label className="block text-[11px] font-bold text-slate-700 mb-1">اسم الصنف أو الخدمة أو السلة *</label>
             <input
+              ref={nameInputRef}
               type="text"
               required
               value={formData.name}
@@ -1831,20 +2067,70 @@ export default function ProductsPage() {
             </div>
           )}
 
-          <div className="pt-2 flex justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => { setIsAddModalOpen(false); setIsEditModalOpen(false); }}
-              className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-xl font-bold"
-            >
-              إلغاء
-            </button>
-            <button
-              type="submit"
-              className="px-5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-bold shadow-xs cursor-pointer"
-            >
-              حفظ وتأكيد
-            </button>
+          <div className="pt-3 border-t border-slate-200 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5">
+            {/* Left: Previous Product Button */}
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handlePreviousProduct}
+                disabled={isPreviousDisabled}
+                className={`px-3.5 py-2 rounded-xl font-bold flex items-center justify-center gap-1.5 transition-all text-xs cursor-pointer ${
+                  isPreviousDisabled
+                    ? 'bg-slate-100 text-slate-400 cursor-not-allowed border border-slate-200'
+                    : 'bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 shadow-xs active:scale-95'
+                }`}
+                title={currentProduct ? 'الانتقال للصنف السابق في القائمة' : 'استعراض آخر صنف تمت إضافته'}
+              >
+                <span>⬅️ السابق</span>
+                {previousProductTarget && (
+                  <span className="hidden md:inline font-mono text-[10px] bg-amber-200/70 text-amber-900 px-1.5 py-0.5 rounded">
+                    ({previousProductTarget.code})
+                  </span>
+                )}
+              </button>
+
+              {currentProduct && (
+                <button
+                  type="button"
+                  onClick={handleSwitchToNew}
+                  className="px-3 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-xl font-bold text-xs flex items-center gap-1 cursor-pointer transition-colors"
+                  title="الخروج من الصنف السابق وبدء إضافة صنف جديد"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>جديد ✨</span>
+                </button>
+              )}
+            </div>
+
+            {/* Right: Next & Save & Close */}
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => { setIsAddModalOpen(false); setIsEditModalOpen(false); setCurrentProduct(null); setSaveSuccessMsg(''); }}
+                className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-xl font-bold text-xs cursor-pointer"
+              >
+                إغلاق
+              </button>
+
+              <button
+                type="button"
+                onClick={handleSaveAndClose}
+                disabled={isSubmitting}
+                className="px-3.5 py-2 bg-slate-800 hover:bg-slate-900 text-white rounded-xl font-bold text-xs shadow-xs cursor-pointer"
+                title="حفظ الصنف الحالي وإغلاق النافذة"
+              >
+                💾 حفظ وإنهاء
+              </button>
+
+              <button
+                type="submit"
+                disabled={isSubmitting}
+                className="px-4 py-2 bg-blue-600 hover:bg-blue-700 active:scale-95 text-white rounded-xl font-bold text-xs shadow-md flex items-center gap-1.5 cursor-pointer transition-all"
+                title={currentProduct ? 'حفظ التعديلات والانتقال للتالي' : 'حفظ الصنف الحالي وتفريغ النموذج لإضافة الصنف التالي مباشرة'}
+              >
+                <span>{isSubmitting ? 'جاري الحفظ...' : (currentProduct ? 'التالي (تحديث ومتابعة) ➡️' : 'التالي (حفظ وإضافة التالي) ➡️')}</span>
+              </button>
+            </div>
           </div>
         </form>
       </Modal>
