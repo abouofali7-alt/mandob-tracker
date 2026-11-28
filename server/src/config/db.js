@@ -1,41 +1,101 @@
+require('dotenv').config();
 const sqlite3 = require('sqlite3').verbose();
 const path = require('path');
 const bcrypt = require('bcryptjs');
 
-const dbPath = path.join(__dirname, '..', '..', 'data.db');
-const db = new sqlite3.Database(dbPath);
+let db;
+const tursoUrl = process.env.TURSO_DATABASE_URL;
+const tursoAuthToken = process.env.TURSO_AUTH_TOKEN;
 
-// Helper for promise-based queries
-db.runAsync = function (sql, params = []) {
-  return new Promise((resolve, reject) => {
-    db.run(sql, params, function (err) {
-      if (err) reject(err);
-      else resolve(this);
-    });
-  });
-};
+function sanitizeParams(params) {
+  if (!params) return [];
+  if (Array.isArray(params)) {
+    return params.map(val => (val === undefined ? null : val));
+  }
+  if (typeof params === 'object') {
+    const cleaned = {};
+    for (const [k, v] of Object.entries(params)) {
+      cleaned[k] = v === undefined ? null : v;
+    }
+    return cleaned;
+  }
+  return params;
+}
 
-db.getAsync = function (sql, params = []) {
-  return new Promise((resolve, reject) => {
-    db.get(sql, params, (err, row) => {
-      if (err) reject(err);
-      else resolve(row);
-    });
+if (tursoUrl) {
+  const { createClient } = require('@libsql/client');
+  const client = createClient({
+    url: tursoUrl,
+    authToken: tursoAuthToken
   });
-};
 
-db.allAsync = function (sql, params = []) {
-  return new Promise((resolve, reject) => {
-    db.all(sql, params, (err, rows) => {
-      if (err) reject(err);
-      else resolve(rows);
+  console.log(`🌐 تم تفعيل وضع قاعدة البيانات السحابية الدائمة (Turso LibSQL): ${tursoUrl}`);
+
+  db = {
+    isTurso: true,
+    client,
+    async runAsync(sql, params = []) {
+      const cleanArgs = sanitizeParams(params);
+      const res = await client.execute({ sql, args: cleanArgs });
+      const lastID = (res.lastInsertRowid !== undefined && res.lastInsertRowid !== null)
+        ? Number(res.lastInsertRowid)
+        : 0;
+      const changes = res.rowsAffected || 0;
+      return { lastID, changes };
+    },
+    async getAsync(sql, params = []) {
+      const cleanArgs = sanitizeParams(params);
+      const res = await client.execute({ sql, args: cleanArgs });
+      return res.rows[0] || undefined;
+    },
+    async allAsync(sql, params = []) {
+      const cleanArgs = sanitizeParams(params);
+      const res = await client.execute({ sql, args: cleanArgs });
+      return res.rows || [];
+    }
+  };
+} else {
+  const dbPath = path.join(__dirname, '..', '..', 'data.db');
+  const sqliteDb = new sqlite3.Database(dbPath);
+
+  db = sqliteDb;
+  db.isTurso = false;
+
+  db.runAsync = function (sql, params = []) {
+    return new Promise((resolve, reject) => {
+      sqliteDb.run(sql, params, function (err) {
+        if (err) reject(err);
+        else resolve(this);
+      });
     });
-  });
-};
+  };
+
+  db.getAsync = function (sql, params = []) {
+    return new Promise((resolve, reject) => {
+      sqliteDb.get(sql, params, (err, row) => {
+        if (err) reject(err);
+        else resolve(row);
+      });
+    });
+  };
+
+  db.allAsync = function (sql, params = []) {
+    return new Promise((resolve, reject) => {
+      sqliteDb.all(sql, params, (err, rows) => {
+        if (err) reject(err);
+        else resolve(rows);
+      });
+    });
+  };
+}
 
 async function initDB() {
-  await db.runAsync("PRAGMA journal_mode = WAL;");
-  await db.runAsync("PRAGMA foreign_keys = ON;");
+  try {
+    await db.runAsync("PRAGMA journal_mode = WAL;");
+  } catch (e) {}
+  try {
+    await db.runAsync("PRAGMA foreign_keys = ON;");
+  } catch (e) {}
 
   // Users table
   await db.runAsync(`
