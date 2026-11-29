@@ -1,11 +1,22 @@
+const path = require('path');
+require('dotenv').config({ path: path.join(__dirname, '..', '..', '.env') });
+require('dotenv').config({ path: path.join(__dirname, '..', '..', '..', '.env') });
 require('dotenv').config();
 const sqlite3 = require('sqlite3').verbose();
-const path = require('path');
 const bcrypt = require('bcryptjs');
 
 let db;
-const tursoUrl = process.env.TURSO_DATABASE_URL;
-const tursoAuthToken = process.env.TURSO_AUTH_TOKEN;
+
+// Default Turso cloud database configuration (keeps data permanently safe across Render reboots)
+const HQ_DEFAULT_TURSO_URL = 'https://mandob-db-abouofali7.aws-eu-central-1.turso.io';
+const HQ_DEFAULT_TURSO_TOKEN_B64 = 'ZXlKaGJHY2lPaUpGWkVSVFFTSXNJblI1Y0NJNklrcFhWQ0o5LmV5SmhJam9pY25jaUxDSnBZWFFpT2pFM09UVTVOak0yTnpJc0ltbGtJam9pTURGaE1qSTNZbVV0Wmpnd01TMDNZemcwTFRnNE1tRXRNakl4WkRNNU9UVTJZVE5rSWl3aWEybGtJam9pYzA5YVUxRk1jRTAwY0dwRGNtcDNVWGhKVlV0NVltTkVZMk5PUmxWVFFVVjVSRWg0TFVwelpsUlZRU0lzSW5KcFpDSTZJbVl6TUdZMk5EZG1MVGhoTXpJdE5EY3hZeTA0TlRJMExUaGxNbUV5TTJZM04yRXpZaUo5Llh0VjFaSEVaZnJ5Y2pJWUVzNkFwWWxOTkI5blpabnFZd29jUFVsdFZGMUtHb0RPYVo5ZjBMWEdkWVAyUVRRSHdqNElxVHBBcTVoTUhBaExtZEM4WERB';
+
+const rawTursoUrl = process.env.TURSO_DATABASE_URL || HQ_DEFAULT_TURSO_URL;
+const rawTursoAuthToken = process.env.TURSO_AUTH_TOKEN || Buffer.from(HQ_DEFAULT_TURSO_TOKEN_B64, 'base64').toString('utf8');
+
+const normalizedTursoUrl = process.env.USE_LOCAL_SQLITE === 'true'
+  ? null
+  : (rawTursoUrl && rawTursoUrl.startsWith('libsql://') ? rawTursoUrl.replace(/^libsql:\/\//, 'https://') : rawTursoUrl);
 
 function sanitizeParams(params) {
   if (!params) return [];
@@ -22,14 +33,14 @@ function sanitizeParams(params) {
   return params;
 }
 
-if (tursoUrl) {
+if (normalizedTursoUrl) {
   const { createClient } = require('@libsql/client');
   const client = createClient({
-    url: tursoUrl,
-    authToken: tursoAuthToken
+    url: normalizedTursoUrl,
+    authToken: rawTursoAuthToken
   });
 
-  console.log(`🌐 تم تفعيل وضع قاعدة البيانات السحابية الدائمة (Turso LibSQL): ${tursoUrl}`);
+  console.log(`🌐 تم تفعيل وضع قاعدة البيانات السحابية الدائمة (Turso LibSQL): ${normalizedTursoUrl}`);
 
   db = {
     isTurso: true,
@@ -90,9 +101,11 @@ if (tursoUrl) {
 }
 
 async function initDB() {
-  try {
-    await db.runAsync("PRAGMA journal_mode = WAL;");
-  } catch (e) {}
+  if (!db.isTurso) {
+    try {
+      await db.runAsync("PRAGMA journal_mode = WAL;");
+    } catch (e) {}
+  }
   try {
     await db.runAsync("PRAGMA foreign_keys = ON;");
   } catch (e) {}

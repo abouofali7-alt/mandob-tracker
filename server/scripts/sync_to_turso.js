@@ -1,11 +1,12 @@
-require('dotenv').config();
 const path = require('path');
+require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 const sqlite3 = require('sqlite3').verbose();
 const { createClient } = require('@libsql/client');
 
 async function syncLocalToTurso() {
-  const tursoUrl = process.env.TURSO_DATABASE_URL;
+  const rawUrl = process.env.TURSO_DATABASE_URL;
   const tursoToken = process.env.TURSO_AUTH_TOKEN;
+  const tursoUrl = rawUrl && rawUrl.startsWith('libsql://') ? rawUrl.replace(/^libsql:\/\//, 'https://') : rawUrl;
 
   if (!tursoUrl) {
     console.error('❌ يرجى تعيين متغير البيئة TURSO_DATABASE_URL أولاً!');
@@ -31,6 +32,12 @@ async function syncLocalToTurso() {
     url: tursoUrl,
     authToken: tursoToken
   });
+
+  // 0. Initialize schema on Turso first
+  console.log('🔨 جاري تهيئة مخطط الجداول في Turso Cloud...');
+  const { initDB } = require('../src/config/db');
+  await initDB();
+  console.log('✅ تم إنشاء وتهيئة كافة الجداول في Turso بنجاح.');
 
   // 1. Get all table names in local DB
   const tables = await localAll("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'");
