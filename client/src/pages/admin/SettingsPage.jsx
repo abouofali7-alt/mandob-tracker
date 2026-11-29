@@ -18,6 +18,7 @@ export default function SettingsPage() {
   const [saving, setSaving] = useState(false);
   const [successMsg, setSuccessMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
+  const [dbStatus, setDbStatus] = useState(null);
 
   // Store & HQ and System Customization form state
   const [storeData, setStoreData] = useState({
@@ -68,10 +69,15 @@ export default function SettingsPage() {
 
   const loadSettings = async () => {
     try {
-      const [storeRes, cfgRes] = await Promise.all([
+      const [storeRes, cfgRes, statusRes] = await Promise.all([
         api.getStoreSettings(),
-        api.getTrackingConfig()
+        api.getTrackingConfig(),
+        api.getSystemStatus().catch(() => null)
       ]);
+
+      if (statusRes) {
+        setDbStatus(statusRes);
+      }
 
       if (storeRes.success && storeRes.store) {
         const s = storeRes.store;
@@ -306,6 +312,64 @@ export default function SettingsPage() {
           <span>{saving ? 'جاري الحفظ...' : 'حفظ التعديلات'}</span>
         </button>
       </div>
+
+      {/* Database Persistence Status Banner */}
+      {dbStatus && (
+        dbStatus.isTurso ? (
+          <div className="bg-emerald-50 border border-emerald-300 rounded-3xl p-5 shadow-xs flex flex-col md:flex-row items-start md:items-center justify-between gap-4 animate-in fade-in">
+            <div className="flex items-center gap-3">
+              <div className="w-11 h-11 rounded-2xl bg-emerald-600 text-white flex items-center justify-center font-black text-xl shadow-xs shrink-0">
+                ☁️
+              </div>
+              <div>
+                <div className="flex items-center gap-2">
+                  <h2 className="text-sm font-black text-emerald-950">قاعدة البيانات السحابية الدائمة (Turso LibSQL)</h2>
+                  <span className="px-2.5 py-0.5 bg-emerald-200 text-emerald-900 rounded-full text-[10px] font-bold">متصلة ونشطة 100%</span>
+                </div>
+                <p className="text-xs text-emerald-800 mt-0.5">
+                  بياناتك متصلة بالسحابة الدائمة؛ لن يتم مسح أي بيانات عند نوم سيرفر Render أو إعادة تشغيله.
+                </p>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="bg-amber-50 border-2 border-amber-400 rounded-3xl p-5 shadow-xs flex flex-col gap-3 animate-in fade-in">
+            <div className="flex items-start md:items-center justify-between gap-3 flex-wrap">
+              <div className="flex items-center gap-3">
+                <div className="w-11 h-11 rounded-2xl bg-amber-500 text-white flex items-center justify-center font-black text-xl shadow-xs shrink-0">
+                  ⚠️
+                </div>
+                <div>
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-sm font-black text-amber-950">قاعدة البيانات الحالية: وضع محلي مؤقت (Local SQLite)</h2>
+                    <span className="px-2.5 py-0.5 bg-rose-100 text-rose-800 border border-rose-300 rounded-full text-[10px] font-bold">تنبيه: غير دائمة على Render</span>
+                  </div>
+                  <p className="text-xs text-amber-900 mt-0.5">
+                    إذا كان هذا الموقع يعمل على Render، فإن ريندر يقوم <strong>بمسح كافة البيانات</strong> تلقائياً عند نوم السيرفر (بعد 15 دقيقة خمول) لعدم ربط سحابة Turso بعد!
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div className="bg-white/90 p-4 rounded-2xl border border-amber-200 text-xs text-slate-800 space-y-2">
+              <div className="font-bold text-amber-950 flex items-center gap-1.5">
+                <span>💡 خطوات حفظ البيانات للأبد على Render (دقيقة واحدة ومجاني 100%):</span>
+              </div>
+              <ol className="list-decimal list-inside space-y-1.5 text-[11px] text-slate-700 font-medium">
+                <li>سجل دخول مجاناً بحساب GitHub على موقع <a href="https://turso.tech" target="_blank" rel="noreferrer" className="text-blue-600 font-bold underline">turso.tech</a>.</li>
+                <li>اضغط <strong>Create Database</strong> وسميها مثلاً <code className="bg-slate-100 px-1 py-0.5 rounded text-indigo-700 font-bold font-mono">mandob-db</code>، وانسخ رابط القاعدة (Database URL) والتوكن (Auth Token).</li>
+                <li>افتح لوحة تحكم <strong>Render.com</strong> ⬅️ ادخل على مشروع السيرفر ⬅️ من القائمة على اليسار اختر <strong>Environment</strong> ⬅️ اضغط <strong>Add Environment Variable</strong> وأضف:
+                  <div className="my-1.5 mr-4 font-mono text-[11px] bg-slate-900 text-emerald-400 p-2.5 rounded-xl border border-slate-700 space-y-1">
+                    <div><span className="text-amber-400">TURSO_DATABASE_URL</span> = libsql://mandob-db-xxxx.turso.io</div>
+                    <div><span className="text-amber-400">TURSO_AUTH_TOKEN</span> = eyJhbGciOi... (التوكن السري)</div>
+                  </div>
+                </li>
+                <li>اضغط تحت على <strong>Save Changes</strong> في Render. سيعاد تشغيل السيرفر وتتحول هذه الإشارة إلى اللون الأخضر للأبد ولن تُمسح بياناتك أبداً!</li>
+              </ol>
+            </div>
+          </div>
+        )
+      )}
 
       {/* Alerts */}
       {successMsg && (

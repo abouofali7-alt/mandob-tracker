@@ -165,6 +165,7 @@ export const api = {
     body: JSON.stringify({ username, password })
   }),
   getMe: () => apiFetch('/api/auth/me', { bypassCache: true }),
+  getSystemStatus: () => apiFetch('/api/system-status', { bypassCache: true }),
 
   // Products
   getProducts: () => apiFetch('/api/products'),

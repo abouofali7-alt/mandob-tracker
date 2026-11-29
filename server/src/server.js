@@ -74,6 +74,22 @@ app.get('/api/status-logs/:entityType/:id', verifyToken, async (req, res) => {
   }
 });
 
+// System & Database Health Status Endpoint
+app.get('/api/system-status', (req, res) => {
+  res.json({
+    success: true,
+    isTurso: Boolean(db.isTurso),
+    databaseType: db.isTurso ? 'turso_cloud' : 'local_sqlite',
+    databaseLabel: db.isTurso ? 'قاعدة بيانات سحابية دائمة (Turso LibSQL)' : 'قاعدة بيانات محلية مؤقتة (Local SQLite)',
+    tursoUrlConfigured: Boolean(process.env.TURSO_DATABASE_URL),
+    tursoTokenConfigured: Boolean(process.env.TURSO_AUTH_TOKEN),
+    isPersistent: Boolean(db.isTurso),
+    renderWarning: !db.isTurso
+      ? 'تحذير: السيرفر يعمل على قاعدة بيانات محلية مؤقتة. إذا كان هذا السيرفر يعمل على Render، فسيتم مسح البيانات عند نوم السيرفر لعدم ربط سحابة Turso بعد.'
+      : 'ممتاز: السيرفر متصل بقاعدة بيانات سحابية دائمة (Turso)، وبياناتك محفوظة بالكامل ولن تُمسح حتى لو نام سيرفر Render.'
+  });
+});
+
 // Overview Stats Endpoint (Admin)
 app.get('/api/stats', verifyToken, async (req, res) => {
   try {
