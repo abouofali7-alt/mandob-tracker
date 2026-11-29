@@ -4,6 +4,7 @@ import {
   Sparkles, Layers, Building2, HelpCircle, Eye, RefreshCw 
 } from 'lucide-react';
 import { api } from '../services/api';
+import SearchableSelect from './SearchableSelect';
 
 export default function BulkPriceUpdateModal({
   isOpen,

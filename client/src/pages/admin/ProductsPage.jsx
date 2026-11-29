@@ -662,9 +662,30 @@ export default function ProductsPage() {
       const res = await api.deleteProduct(id);
       if (res.success) {
         loadData();
+      } else {
+        alert(res.message || 'فشل في حذف الصنف');
       }
     } catch (err) {
-      alert(err.message || 'فشل في حذف الصنف');
+      const msg = err.message || 'فشل في حذف الصنف';
+      if (msg.includes('فاتورة') || msg.includes('سجلات') || msg.includes('مرتجع') || err.data?.canDeactivate) {
+        const wantDeactivate = window.confirm(
+          `${msg}\n\nهل ترغب في تعطيل الصنف وتغيير حالته إلى "غير نشط" لمنع بيعه وإخفائه من التطبيق؟`
+        );
+        if (wantDeactivate) {
+          try {
+            await api.updateProductStatus(id, {
+              status: 'inactive',
+              status_note: 'تم إيقاف وتجميد الصنف بعد تعذر حذفه لارتباطه بفواتير سابقة'
+            });
+            loadData();
+            alert('تم تعطيل الصنف بنجاح ولم يعد متاحاً للبيع أو للمناديب.');
+          } catch (deactErr) {
+            alert(deactErr.message || 'فشل في تعطيل الصنف');
+          }
+        }
+      } else {
+        alert(msg);
+      }
     }
   };
 

@@ -559,17 +559,88 @@ router.get('/:id/serials', verifyToken, async (req, res) => {
 router.delete('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
   const productId = req.params.id;
   try {
-    // Check if product is linked to invoices or trips
-    const invoiceCount = await db.getAsync('SELECT COUNT(*) as count FROM invoice_items WHERE product_id = ?', [productId]);
-    if (invoiceCount.count > 0) {
-      return res.status(400).json({ success: false, message: 'لا يمكن حذف المنتج لأنه مرتبط بفواتير سابقة' });
+    const product = await db.getAsync('SELECT * FROM products WHERE id = ?', [productId]);
+    if (!product) {
+      return res.status(404).json({ success: false, message: 'المنتج غير موجود أو تم حذفه مسبقاً' });
     }
 
+    // 1. Check sales invoices
+    const invoiceCount = await db.getAsync('SELECT COUNT(*) as count FROM invoice_items WHERE product_id = ?', [productId]);
+    if (invoiceCount && invoiceCount.count > 0) {
+      return res.status(400).json({
+        success: false,
+        canDeactivate: true,
+        message: `لا يمكن حذف الصنف (${product.name}) لارتباطه بعدد (${invoiceCount.count}) فاتورة بيع سابقة. يمكنك إلغاء تفعيله أو إيقافه بدلاً من حذفه للحفاظ على الحسابات.`
+      });
+    }
+
+    // 2. Check purchase bills
+    const purchaseCount = await db.getAsync('SELECT COUNT(*) as count FROM purchase_items WHERE product_id = ?', [productId]);
+    if (purchaseCount && purchaseCount.count > 0) {
+      return res.status(400).json({
+        success: false,
+        canDeactivate: true,
+        message: `لا يمكن حذف الصنف (${product.name}) لارتباطه بعدد (${purchaseCount.count}) فاتورة مشتريات سابقة. يمكنك إلغاء تفعيله بدلاً من حذفه.`
+      });
+    }
+
+    // 3. Check returns
+    try {
+      const returnCount = await db.getAsync('SELECT COUNT(*) as count FROM return_items WHERE product_id = ?', [productId]);
+      if (returnCount && returnCount.count > 0) {
+        return res.status(400).json({
+          success: false,
+          canDeactivate: true,
+          message: `لا يمكن حذف الصنف (${product.name}) لارتباطه بسجلات مرتجعات سابقة.`
+        });
+      }
+    } catch (e) {}
+
+    // 4. Check if item is inside another bundle
+    try {
+      const bundleUsage = await db.getAsync('SELECT COUNT(*) as count FROM product_bundle_items WHERE product_id = ? AND bundle_id != ?', [productId, productId]);
+      if (bundleUsage && bundleUsage.count > 0) {
+        return res.status(400).json({
+          success: false,
+          message: `لا يمكن حذف هذا الصنف لأنه مدرج كعنصر مكوّن داخل باقة/سلة أخرى. يرجى تعديل الباقة وحذفه منها أولاً.`
+        });
+      }
+    } catch (e) {}
+
+    // 5. Check if currently assigned in an active trip
+    try {
+      const tripCheck = await db.getAsync(`
+        SELECT COUNT(*) as count 
+        FROM trip_items ti 
+        JOIN trips t ON ti.trip_id = t.id 
+        WHERE ti.product_id = ? AND t.status IN ('active', 'in_progress', 'paused')
+      `, [productId]);
+      if (tripCheck && tripCheck.count > 0) {
+        return res.status(400).json({
+          success: false,
+          message: `لا يمكن حذف الصنف (${product.name}) لأنه محمل حالياً في عهدة رحلة مندوب جارية.`
+        });
+      }
+    } catch (e) {}
+
+    // Clean up dependent child records safely
     await db.runAsync('DELETE FROM product_bundle_items WHERE bundle_id = ? OR product_id = ?', [productId, productId]);
+    await db.runAsync('DELETE FROM product_price_history WHERE product_id = ?', [productId]);
+    await db.runAsync('DELETE FROM product_serials WHERE product_id = ?', [productId]);
+    await db.runAsync('DELETE FROM customer_offer_items WHERE product_id = ?', [productId]);
+    await db.runAsync('DELETE FROM inventory_audit_items WHERE product_id = ?', [productId]);
+    try { await db.runAsync('DELETE FROM inventory_transfers WHERE product_id = ?', [productId]); } catch (e) {}
+    try { await db.runAsync('DELETE FROM stock_requests WHERE product_id = ?', [productId]); } catch (e) {}
+    try { await db.runAsync('DELETE FROM side_warehouse_stock WHERE product_id = ?', [productId]); } catch (e) {}
+    try { await db.runAsync('DELETE FROM trip_items WHERE product_id = ?', [productId]); } catch (e) {}
+
+    // Delete the product
     await db.runAsync('DELETE FROM products WHERE id = ?', [productId]);
-    res.json({ success: true, message: 'تم حذف المنتج بنجاح' });
+
+    res.json({ success: true, message: 'تم حذف المنتج وكافة ملحقاته بنجاح' });
   } catch (err) {
-    res.status(500).json({ success: false, message: 'خطأ في حذف المنتج' });
+    console.error('Error deleting product:', err);
+    res.status(500).json({ success: false, message: 'خطأ في حذف المنتج: ' + (err.message || 'خطأ غير متوقع') });
   }
 });
 
