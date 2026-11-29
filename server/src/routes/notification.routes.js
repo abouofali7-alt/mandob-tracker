@@ -31,9 +31,9 @@ router.get('/summary', verifyToken, requireAdmin, async (req, res) => {
       SELECT id, code, name, stock_quantity, COALESCE(min_stock, 5) as min_stock, unit_price
       FROM products
       WHERE item_type != 'service' 
+        AND (status = 'active' OR status IS NULL)
         AND stock_quantity <= COALESCE(min_stock, 5)
       ORDER BY stock_quantity ASC
-      LIMIT 25
     `);
 
     // 3. Manager Action Requests (Pending)

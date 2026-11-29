@@ -812,7 +812,7 @@ export const api = {
   }),
 
   // Admin Central Notifications
-  getNotificationsSummary: () => apiFetch('/api/notifications/summary'),
+  getNotificationsSummary: () => apiFetch('/api/notifications/summary', { bypassCache: true }),
 
   // Customer Promotions & Discounts (العروض والخصومات)
   getPromotions: (params = '') => apiFetch(`/api/promotions${params}`),
