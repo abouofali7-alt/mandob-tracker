@@ -14,7 +14,7 @@ router.post('/login', async (req, res) => {
   }
 
   try {
-    const user = await db.getAsync('SELECT * FROM users WHERE username = ? AND status = "active"', [username.trim()]);
+    const user = await db.getAsync("SELECT * FROM users WHERE username = ? AND status = 'active'", [username.trim()]);
     if (!user) {
       return res.status(401).json({ success: false, message: 'اسم المستخدم أو كلمة المرور غير صحيحة' });
     }

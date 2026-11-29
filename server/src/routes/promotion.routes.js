@@ -32,7 +32,7 @@ router.get('/', verifyToken, async (req, res) => {
     }
 
     if (customer_id) {
-      query += ' AND (p.target_type = "all" OR p.customer_id = ?)';
+      query += " AND (p.target_type = 'all' OR p.customer_id = ?)";
       params.push(customer_id);
     }
 
@@ -110,10 +110,10 @@ router.get('/available', verifyToken, async (req, res) => {
     } else {
       // If no promo code specified, show all general and customer-specific promotions
       if (customer_id) {
-        query += ' AND (p.target_type = "all" OR (p.target_type = "specific" AND p.customer_id = ?))';
+        query += " AND (p.target_type = 'all' OR (p.target_type = 'specific' AND p.customer_id = ?))";
         params.push(Number(customer_id));
       } else {
-        query += ' AND p.target_type = "all"';
+        query += " AND p.target_type = 'all'";
       }
     }
 

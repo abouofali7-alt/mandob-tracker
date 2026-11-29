@@ -18,6 +18,12 @@ const normalizedTursoUrl = process.env.USE_LOCAL_SQLITE === 'true'
   ? null
   : (rawTursoUrl && rawTursoUrl.startsWith('libsql://') ? rawTursoUrl.replace(/^libsql:\/\//, 'https://') : rawTursoUrl);
 
+function normalizeSql(sql) {
+  if (typeof sql !== 'string') return sql;
+  // Convert double-quoted string literals in comparisons (e.g. status = "active") to single quotes for LibSQL compliance
+  return sql.replace(/([=><!]\s*)"([^"]+)"/g, "$1'$2'");
+}
+
 function sanitizeParams(params) {
   if (!params) return [];
   if (Array.isArray(params)) {
@@ -47,7 +53,7 @@ if (normalizedTursoUrl) {
     client,
     async runAsync(sql, params = []) {
       const cleanArgs = sanitizeParams(params);
-      const res = await client.execute({ sql, args: cleanArgs });
+      const res = await client.execute({ sql: normalizeSql(sql), args: cleanArgs });
       const lastID = (res.lastInsertRowid !== undefined && res.lastInsertRowid !== null)
         ? Number(res.lastInsertRowid)
         : 0;
@@ -56,12 +62,12 @@ if (normalizedTursoUrl) {
     },
     async getAsync(sql, params = []) {
       const cleanArgs = sanitizeParams(params);
-      const res = await client.execute({ sql, args: cleanArgs });
+      const res = await client.execute({ sql: normalizeSql(sql), args: cleanArgs });
       return res.rows[0] || undefined;
     },
     async allAsync(sql, params = []) {
       const cleanArgs = sanitizeParams(params);
-      const res = await client.execute({ sql, args: cleanArgs });
+      const res = await client.execute({ sql: normalizeSql(sql), args: cleanArgs });
       return res.rows || [];
     }
   };

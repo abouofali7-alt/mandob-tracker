@@ -20,7 +20,7 @@ async function calculateAndRecordEmployeeCommission({
     const user = await db.getAsync('SELECT id, employee_id, name, username FROM users WHERE id = ?', [userId]);
     if (!user || !user.employee_id) return;
 
-    const employee = await db.getAsync('SELECT * FROM employees WHERE id = ? AND status = "active"', [user.employee_id]);
+    const employee = await db.getAsync("SELECT * FROM employees WHERE id = ? AND status = 'active'", [user.employee_id]);
     if (!employee) return;
 
     const salaryType = employee.salary_type; // 'fixed', 'commission', 'fixed_and_commission'
@@ -332,7 +332,7 @@ router.post('/', verifyToken, async (req, res) => {
             sSet.add(sn);
 
             const serialRecord = await db.getAsync(
-              'SELECT * FROM product_serials WHERE product_id = ? AND serial_number = ? AND used_trip_id = ? AND status = "with_rep"',
+              "SELECT * FROM product_serials WHERE product_id = ? AND serial_number = ? AND used_trip_id = ? AND status = 'with_rep'",
               [pId, sn, trip.id]
             );
 
