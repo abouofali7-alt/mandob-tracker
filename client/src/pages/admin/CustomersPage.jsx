@@ -44,6 +44,8 @@ export default function CustomersPage() {
 
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingCustomer, setEditingCustomer] = useState(null);
+  const [saveSuccessMsg, setSaveSuccessMsg] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [formData, setFormData] = useState({
     name: '',
     business_name: '',
@@ -604,21 +606,112 @@ export default function CustomersPage() {
     );
   };
 
-  const handleSubmit = async (e) => {
-    e.preventDefault();
+  // Index of current editing customer in customers list
+  const currentCustIndex = useMemo(() => {
+    if (!editingCustomer || !customers || customers.length === 0) return -1;
+    return customers.findIndex(c => c.id === editingCustomer.id);
+  }, [editingCustomer, customers]);
+
+  // Previous customer target
+  const previousCustomerTarget = useMemo(() => {
+    if (!customers || customers.length === 0) return null;
+    if (!editingCustomer) {
+      // On new customer form: previous customer is the last customer added
+      return customers[customers.length - 1];
+    }
+    // On existing customer: previous customer is the one before it in array
+    if (currentCustIndex > 0) {
+      return customers[currentCustIndex - 1];
+    }
+    return null;
+  }, [customers, editingCustomer, currentCustIndex]);
+
+  const isPreviousDisabled = !previousCustomerTarget;
+
+  const handlePreviousCustomer = () => {
+    if (!previousCustomerTarget) return;
+    setSaveSuccessMsg('');
+    handleOpenEdit(previousCustomerTarget);
+  };
+
+  const handleSwitchToNew = () => {
+    setSaveSuccessMsg('');
+    handleOpenAdd();
+  };
+
+  const handleSaveAndNext = async (e) => {
+    if (e && e.preventDefault) e.preventDefault();
     setError('');
+    setSaveSuccessMsg('');
+
+    if (!formData.name.trim()) {
+      setError('يرجى إدخال اسم العميل');
+      return;
+    }
+
     try {
+      setIsSubmitting(true);
+      if (editingCustomer) {
+        await api.updateCustomer(editingCustomer.id, formData);
+        const updatedName = formData.name;
+        const freshRes = await api.getCustomers();
+        const freshList = freshRes.customers || [];
+        setCustomers(freshList);
+
+        const idx = freshList.findIndex(c => c.id === editingCustomer.id);
+        if (idx !== -1 && idx < freshList.length - 1) {
+          const nextCust = freshList[idx + 1];
+          handleOpenEdit(nextCust);
+          setSaveSuccessMsg(`تم تحديث بيانات العميل (${updatedName}) بنجاح. انتقلت للعميل التالي في السجل.`);
+        } else {
+          handleOpenAdd();
+          setSaveSuccessMsg(`تم تحديث العميل (${updatedName}) بنجاح! جاهز الآن لإضافة عميل جديد.`);
+        }
+      } else {
+        await api.addCustomer(formData);
+        const savedName = formData.name;
+        const freshRes = await api.getCustomers();
+        const freshList = freshRes.customers || [];
+        setCustomers(freshList);
+
+        handleOpenAdd();
+        setSaveSuccessMsg(`✅ تم حفظ العميل "${savedName}" بنجاح! تم تفريغ النموذج لإضافة العميل التالي مباشرة.`);
+      }
+    } catch (err) {
+      setError(err.message || 'حدث خطأ أثناء حفظ البيانات');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleSaveAndClose = async (e) => {
+    if (e && e.preventDefault) e.preventDefault();
+    setError('');
+    setSaveSuccessMsg('');
+
+    if (!formData.name.trim()) {
+      setError('يرجى إدخال اسم العميل');
+      return;
+    }
+
+    try {
+      setIsSubmitting(true);
       if (editingCustomer) {
         await api.updateCustomer(editingCustomer.id, formData);
       } else {
         await api.addCustomer(formData);
       }
       setIsModalOpen(false);
+      setEditingCustomer(null);
       loadCustomers();
     } catch (err) {
-      setError(err.message);
+      setError(err.message || 'حدث خطأ أثناء حفظ البيانات');
+    } finally {
+      setIsSubmitting(false);
     }
   };
+
+  const handleSubmit = handleSaveAndNext;
 
   const { guardModal, runGuardedAction, closeGuardModal } = useActionGuard();
 
@@ -1494,6 +1587,12 @@ export default function CustomersPage() {
         maxWidth="max-w-2xl"
       >
         <form onSubmit={handleSubmit} className="space-y-4">
+          {saveSuccessMsg && (
+            <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-2xl text-xs font-bold flex items-center gap-2 animate-fade-in">
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              <span>{saveSuccessMsg}</span>
+            </div>
+          )}
           {editingCustomer && (
             <div className="p-3 bg-blue-50/80 rounded-2xl border border-blue-200 flex items-center justify-between gap-3">
               <div>
@@ -1903,20 +2002,70 @@ export default function CustomersPage() {
             />
           </div>
 
-          <div className="pt-3 flex justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => setIsModalOpen(false)}
-              className="px-4 py-2 text-slate-600 hover:bg-slate-100 rounded-xl text-xs font-semibold cursor-pointer"
-            >
-              إلغاء
-            </button>
-            <button
-              type="submit"
-              className="px-5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-semibold shadow-md shadow-blue-500/20 cursor-pointer"
-            >
-              {editingCustomer ? 'حفظ التعديلات' : 'إضافة العميل'}
-            </button>
+          <div className="pt-3 border-t border-slate-200 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5">
+            {/* Left: Previous Customer Button */}
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handlePreviousCustomer}
+                disabled={isPreviousDisabled}
+                className={`px-3.5 py-2 rounded-xl font-bold flex items-center justify-center gap-1.5 transition-all text-xs cursor-pointer ${
+                  isPreviousDisabled
+                    ? 'bg-slate-100 text-slate-400 cursor-not-allowed border border-slate-200'
+                    : 'bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 shadow-xs active:scale-95'
+                }`}
+                title={editingCustomer ? 'الانتقال للعميل السابق في القائمة' : 'استعراض آخر عميل تمت إضافته'}
+              >
+                <span>⬅️ السابق</span>
+                {previousCustomerTarget && (
+                  <span className="hidden md:inline font-mono text-[10px] bg-amber-200/70 text-amber-900 px-1.5 py-0.5 rounded">
+                    ({previousCustomerTarget.name})
+                  </span>
+                )}
+              </button>
+
+              {editingCustomer && (
+                <button
+                  type="button"
+                  onClick={handleSwitchToNew}
+                  className="px-3 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-xl font-bold text-xs flex items-center gap-1 cursor-pointer transition-colors"
+                  title="الخروج من العميل السابق وبدء إضافة عميل جديد"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>جديد ✨</span>
+                </button>
+              )}
+            </div>
+
+            {/* Right: Next & Save & Close */}
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => { setIsModalOpen(false); setEditingCustomer(null); setSaveSuccessMsg(''); }}
+                className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-xl font-bold text-xs cursor-pointer"
+              >
+                إغلاق
+              </button>
+
+              <button
+                type="button"
+                onClick={handleSaveAndClose}
+                disabled={isSubmitting}
+                className="px-3.5 py-2 bg-slate-800 hover:bg-slate-900 text-white rounded-xl font-bold text-xs shadow-xs cursor-pointer"
+                title="حفظ العميل الحالي وإغلاق النافذة"
+              >
+                💾 حفظ وإنهاء
+              </button>
+
+              <button
+                type="submit"
+                disabled={isSubmitting}
+                className="px-4 py-2 bg-blue-600 hover:bg-blue-700 active:scale-95 text-white rounded-xl font-bold text-xs shadow-md flex items-center gap-1.5 cursor-pointer transition-all"
+                title={editingCustomer ? 'حفظ التعديلات والانتقال للتالي' : 'حفظ العميل الحالي وتفريغ النموذج لإضافة العميل التالي مباشرة'}
+              >
+                <span>{isSubmitting ? 'جاري الحفظ...' : (editingCustomer ? 'التالي (تحديث ومتابعة) ➡️' : 'التالي (حفظ وإضافة التالي) ➡️')}</span>
+              </button>
+            </div>
           </div>
         </form>
       </Modal>

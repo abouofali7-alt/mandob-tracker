@@ -33,6 +33,7 @@ export default function PartnersAccountsPage() {
     initial_capital: '',
     notes: ''
   });
+  const [saveSuccessMsg, setSaveSuccessMsg] = useState('');
 
   const [showTxModal, setShowTxModal] = useState(false);
   const [selectedPartnerForTx, setSelectedPartnerForTx] = useState(null);
@@ -133,13 +134,122 @@ export default function PartnersAccountsPage() {
     setTimeout(() => setSuccessMessage(null), 4000);
   };
 
-  // 1. Partner Add / Edit Submit
-  const handlePartnerSubmit = async (e) => {
-    e.preventDefault();
+  const partnersList = hubData?.partners || [];
+
+  // Index of current editing partner in partners list
+  const currentPartnerIndex = useMemo(() => {
+    if (!editingPartner || !partnersList || partnersList.length === 0) return -1;
+    return partnersList.findIndex(p => p.id === editingPartner.id);
+  }, [editingPartner, partnersList]);
+
+  // Previous partner target
+  const previousPartnerTarget = useMemo(() => {
+    if (!partnersList || partnersList.length === 0) return null;
+    if (!editingPartner) {
+      // On new partner form: previous partner is the last partner added
+      return partnersList[partnersList.length - 1];
+    }
+    // On existing partner: previous partner is the one before it in array
+    if (currentPartnerIndex > 0) {
+      return partnersList[currentPartnerIndex - 1];
+    }
+    return null;
+  }, [partnersList, editingPartner, currentPartnerIndex]);
+
+  const isPreviousDisabled = !previousPartnerTarget;
+
+  const handleOpenAddPartner = () => {
+    setEditingPartner(null);
+    setPartnerForm({ name: '', phone: '', share_percentage: '', initial_capital: '', notes: '' });
+    setSaveSuccessMsg('');
+    setShowPartnerModal(true);
+  };
+
+  const handleOpenEditPartner = (partner) => {
+    setEditingPartner(partner);
+    setPartnerForm({
+      name: partner.name || '',
+      phone: partner.phone || '',
+      share_percentage: partner.share_percentage || '',
+      initial_capital: partner.initial_capital || '',
+      notes: partner.notes || ''
+    });
+    setSaveSuccessMsg('');
+    setShowPartnerModal(true);
+  };
+
+  const handlePreviousPartner = () => {
+    if (!previousPartnerTarget) return;
+    setSaveSuccessMsg('');
+    handleOpenEditPartner(previousPartnerTarget);
+  };
+
+  const handleSwitchToNewPartner = () => {
+    setSaveSuccessMsg('');
+    handleOpenAddPartner();
+  };
+
+  // 1. Partner Add / Edit Next & Save Handlers
+  const handlePartnerSaveAndNext = async (e) => {
+    if (e && e.preventDefault) e.preventDefault();
     if (!partnerForm.name.trim()) return;
 
     try {
       setActionLoading(true);
+      setSaveSuccessMsg('');
+
+      if (editingPartner) {
+        await api.updatePartner(editingPartner.id, {
+          name: partnerForm.name,
+          phone: partnerForm.phone,
+          share_percentage: parseFloat(partnerForm.share_percentage) || 0,
+          notes: partnerForm.notes
+        });
+        const updatedName = partnerForm.name;
+        const freshRes = await api.getPartnersHub();
+        if (freshRes && freshRes.success) {
+          setHubData(freshRes.data);
+          const freshList = freshRes.data?.partners || [];
+          const idx = freshList.findIndex(p => p.id === editingPartner.id);
+          if (idx !== -1 && idx < freshList.length - 1) {
+            handleOpenEditPartner(freshList[idx + 1]);
+            setSaveSuccessMsg(`تم تحديث بيانات الشريك (${updatedName}) بنجاح. انتقلت للشريك التالي.`);
+          } else {
+            handleOpenAddPartner();
+            setSaveSuccessMsg(`تم تحديث الشريك (${updatedName}) بنجاح! جاهز الآن لإضافة شريك جديد.`);
+          }
+        }
+      } else {
+        await api.addPartner({
+          name: partnerForm.name,
+          phone: partnerForm.phone,
+          share_percentage: parseFloat(partnerForm.share_percentage) || 0,
+          initial_capital: parseFloat(partnerForm.initial_capital) || 0,
+          notes: partnerForm.notes
+        });
+        const savedName = partnerForm.name;
+        const freshRes = await api.getPartnersHub();
+        if (freshRes && freshRes.success) {
+          setHubData(freshRes.data);
+        }
+        handleOpenAddPartner();
+        setSaveSuccessMsg(`✅ تم حفظ الشريك "${savedName}" بنجاح! تم تفريغ النموذج لإضافة الشريك التالي مباشرة.`);
+      }
+    } catch (err) {
+      alert(err.message || 'حدث خطأ أثناء حفظ الشريك');
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  const handlePartnerSaveAndClose = async (e) => {
+    if (e && e.preventDefault) e.preventDefault();
+    if (!partnerForm.name.trim()) return;
+
+    try {
+      setActionLoading(true);
+      setSaveSuccessMsg('');
+
       if (editingPartner) {
         await api.updatePartner(editingPartner.id, {
           name: partnerForm.name,
@@ -168,6 +278,8 @@ export default function PartnersAccountsPage() {
       setActionLoading(false);
     }
   };
+
+  const handlePartnerSubmit = handlePartnerSaveAndNext;
 
   // 2. Partner Delete
   const handleDeletePartner = async (partner) => {
@@ -400,17 +512,7 @@ export default function PartnersAccountsPage() {
           </button>
 
           <button
-            onClick={() => {
-              setEditingPartner(null);
-              setPartnerForm({
-                name: '',
-                phone: '',
-                share_percentage: availableShare > 0 ? availableShare.toString() : '0',
-                initial_capital: '',
-                notes: ''
-              });
-              setShowPartnerModal(true);
-            }}
+            onClick={handleOpenAddPartner}
             className="flex-1 md:flex-none px-5 py-3 bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-bold rounded-2xl shadow-md shadow-indigo-200 flex items-center justify-center gap-2 transition cursor-pointer"
           >
             <Plus className="w-4 h-4" />
@@ -675,11 +777,7 @@ export default function PartnersAccountsPage() {
                   قم بإضافة الشركاء لتحديد نسب رأس المال وتوزيع حصص الأرباح والمسحوبات بدقة.
                 </p>
                 <button
-                  onClick={() => {
-                    setEditingPartner(null);
-                    setPartnerForm({ name: '', phone: '', share_percentage: '50', initial_capital: '', notes: '' });
-                    setShowPartnerModal(true);
-                  }}
+                  onClick={handleOpenAddPartner}
                   className="mt-4 px-4 py-2 bg-indigo-600 text-white text-xs font-bold rounded-xl cursor-pointer"
                 >
                   إضافة الشريك الأول
@@ -768,17 +866,7 @@ export default function PartnersAccountsPage() {
 
                             {/* Action: Edit */}
                             <button
-                              onClick={() => {
-                                setEditingPartner(partner);
-                                setPartnerForm({
-                                  name: partner.name,
-                                  phone: partner.phone || '',
-                                  share_percentage: (partner.share_percentage || 0).toString(),
-                                  initial_capital: (partner.initial_capital || 0).toString(),
-                                  notes: partner.notes || ''
-                                });
-                                setShowPartnerModal(true);
-                              }}
+                              onClick={() => handleOpenEditPartner(partner)}
                               className="p-1.5 hover:bg-slate-100 text-slate-500 hover:text-slate-800 rounded-lg transition cursor-pointer"
                               title="تعديل الشريك"
                             >
@@ -1377,6 +1465,19 @@ export default function PartnersAccountsPage() {
           title={editingPartner ? 'تعديل بيانات الشريك' : 'إضافة شريك جديد'}
         >
           <form onSubmit={handlePartnerSubmit} className="space-y-4">
+            {saveSuccessMsg && (
+              <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl text-xs font-bold flex items-center justify-between animate-fade-in">
+                <span>{saveSuccessMsg}</span>
+                <button
+                  type="button"
+                  onClick={() => setSaveSuccessMsg('')}
+                  className="text-emerald-600 hover:text-emerald-900 font-black px-1.5 py-0.5 rounded cursor-pointer"
+                >
+                  ✕
+                </button>
+              </div>
+            )}
+
             <div>
               <label className="block text-xs font-bold text-slate-700 mb-1.5">اسم الشريك بالكامل *</label>
               <input
@@ -1450,21 +1551,61 @@ export default function PartnersAccountsPage() {
               />
             </div>
 
-            <div className="pt-3 border-t border-slate-100 flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setShowPartnerModal(false)}
-                className="px-4 py-2.5 text-slate-600 hover:bg-slate-100 rounded-xl text-xs font-bold transition cursor-pointer"
-              >
-                إلغاء
-              </button>
-              <button
-                type="submit"
-                disabled={actionLoading}
-                className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition shadow-md shadow-indigo-100 cursor-pointer disabled:opacity-50"
-              >
-                {actionLoading ? 'جاري الحفظ...' : (editingPartner ? 'تحديث الشريك' : 'حفظ الشريك')}
-              </button>
+            <div className="pt-3 border-t border-slate-100 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handlePreviousPartner}
+                  disabled={isPreviousDisabled}
+                  className={`px-3.5 py-2 rounded-xl font-bold flex items-center justify-center gap-1.5 transition-all text-xs cursor-pointer ${
+                    isPreviousDisabled
+                      ? 'bg-slate-100 text-slate-400 cursor-not-allowed border border-slate-200'
+                      : 'bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 shadow-xs active:scale-95'
+                  }`}
+                  title={editingPartner ? 'الانتقال للشريك السابق' : 'استعراض آخر شريك تمت إضافته'}
+                >
+                  <span>⬅️ السابق</span>
+                  {previousPartnerTarget && (
+                    <span className="hidden md:inline font-mono text-[10px] bg-amber-200/70 text-amber-900 px-1.5 py-0.5 rounded">
+                      ({previousPartnerTarget.name})
+                    </span>
+                  )}
+                </button>
+                {editingPartner && (
+                  <button
+                    type="button"
+                    onClick={handleSwitchToNewPartner}
+                    className="px-3 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-xl font-bold text-xs flex items-center gap-1 cursor-pointer transition-colors"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>جديد ✨</span>
+                  </button>
+                )}
+              </div>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => { setShowPartnerModal(false); setEditingPartner(null); setSaveSuccessMsg(''); }}
+                  className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-xl font-bold text-xs cursor-pointer"
+                >
+                  إغلاق
+                </button>
+                <button
+                  type="button"
+                  onClick={handlePartnerSaveAndClose}
+                  disabled={actionLoading}
+                  className="px-3.5 py-2 bg-slate-800 hover:bg-slate-900 text-white rounded-xl font-bold text-xs shadow-xs cursor-pointer"
+                >
+                  💾 حفظ وإنهاء
+                </button>
+                <button
+                  type="submit"
+                  disabled={actionLoading}
+                  className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 active:scale-95 text-white rounded-xl font-bold text-xs shadow-md flex items-center gap-1.5 cursor-pointer transition-all"
+                >
+                  <span>{actionLoading ? 'جاري الحفظ...' : (editingPartner ? 'التالي (تحديث ومتابعة) ➡️' : 'التالي (حفظ وإضافة التالي) ➡️')}</span>
+                </button>
+              </div>
             </div>
           </form>
         </Modal>

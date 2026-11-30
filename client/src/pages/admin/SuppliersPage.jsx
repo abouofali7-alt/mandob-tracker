@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { api } from '../../services/api';
 import Modal from '../../components/Modal';
 import StatusChangeModal from '../../components/StatusChangeModal';
@@ -36,6 +36,7 @@ export default function SuppliersPage() {
     status_note: ''
   });
   const [formError, setFormError] = useState('');
+  const [saveSuccessMsg, setSaveSuccessMsg] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
   // Supplier Ledger Modal
@@ -105,8 +106,89 @@ export default function SuppliersPage() {
     setIsModalOpen(true);
   };
 
-  const handleSubmit = async (e) => {
-    e.preventDefault();
+  // Index of current editing supplier in suppliers list
+  const currentSuppIndex = useMemo(() => {
+    if (!editingSupplier || !suppliers || suppliers.length === 0) return -1;
+    return suppliers.findIndex(s => s.id === editingSupplier.id);
+  }, [editingSupplier, suppliers]);
+
+  // Previous supplier target
+  const previousSupplierTarget = useMemo(() => {
+    if (!suppliers || suppliers.length === 0) return null;
+    if (!editingSupplier) {
+      // On new supplier form: previous supplier is the last supplier added
+      return suppliers[suppliers.length - 1];
+    }
+    // On existing supplier: previous supplier is the one before it in array
+    if (currentSuppIndex > 0) {
+      return suppliers[currentSuppIndex - 1];
+    }
+    return null;
+  }, [suppliers, editingSupplier, currentSuppIndex]);
+
+  const isPreviousDisabled = !previousSupplierTarget;
+
+  const handlePreviousSupplier = () => {
+    if (!previousSupplierTarget) return;
+    setSaveSuccessMsg('');
+    handleOpenEdit(previousSupplierTarget);
+  };
+
+  const handleSwitchToNew = () => {
+    setSaveSuccessMsg('');
+    handleOpenAdd();
+  };
+
+  const handleSaveAndNext = async (e) => {
+    if (e && e.preventDefault) e.preventDefault();
+    setFormError('');
+    setSaveSuccessMsg('');
+
+    if (!formData.name.trim()) {
+      setFormError('اسم المورد مطلوب');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      if (editingSupplier) {
+        await api.updateSupplier(editingSupplier.id, formData);
+        const updatedName = formData.name;
+        const freshRes = await api.getSuppliers();
+        const freshList = freshRes.suppliers || [];
+        setSuppliers(freshList);
+
+        const idx = freshList.findIndex(s => s.id === editingSupplier.id);
+        if (idx !== -1 && idx < freshList.length - 1) {
+          const nextSupp = freshList[idx + 1];
+          handleOpenEdit(nextSupp);
+          setSaveSuccessMsg(`تم تحديث بيانات المورد (${updatedName}) بنجاح. انتقلت للمورد التالي في السجل.`);
+        } else {
+          handleOpenAdd();
+          setSaveSuccessMsg(`تم تحديث المورد (${updatedName}) بنجاح! جاهز الآن لإضافة مورد جديد.`);
+        }
+      } else {
+        await api.addSupplier(formData);
+        const savedName = formData.name;
+        const freshRes = await api.getSuppliers();
+        const freshList = freshRes.suppliers || [];
+        setSuppliers(freshList);
+
+        handleOpenAdd();
+        setSaveSuccessMsg(`✅ تم حفظ المورد "${savedName}" بنجاح! تم تفريغ النموذج لإضافة المورد التالي مباشرة.`);
+      }
+    } catch (err) {
+      setFormError(err.message || 'فشل في حفظ بيانات المورد');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleSaveAndClose = async (e) => {
+    if (e && e.preventDefault) e.preventDefault();
+    setFormError('');
+    setSaveSuccessMsg('');
+
     if (!formData.name.trim()) {
       setFormError('اسم المورد مطلوب');
       return;
@@ -120,6 +202,7 @@ export default function SuppliersPage() {
         await api.addSupplier(formData);
       }
       setIsModalOpen(false);
+      setEditingSupplier(null);
       await loadSuppliers();
     } catch (err) {
       setFormError(err.message || 'فشل في حفظ بيانات المورد');
@@ -127,6 +210,8 @@ export default function SuppliersPage() {
       setSubmitting(false);
     }
   };
+
+  const handleSubmit = handleSaveAndNext;
 
   const { guardModal, runGuardedAction, closeGuardModal } = useActionGuard();
 
@@ -557,6 +642,12 @@ export default function SuppliersPage() {
         maxWidth="max-w-md"
       >
         <form onSubmit={handleSubmit} className="space-y-3">
+          {saveSuccessMsg && (
+            <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-2xl text-xs font-bold flex items-center gap-2 animate-fade-in">
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              <span>{saveSuccessMsg}</span>
+            </div>
+          )}
           {editingSupplier && (
             <div className="p-3 bg-indigo-50/80 rounded-2xl border border-indigo-200 flex items-center justify-between gap-3">
               <div>
@@ -728,21 +819,70 @@ export default function SuppliersPage() {
             />
           </div>
 
-          <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
-            <button
-              type="button"
-              onClick={() => setIsModalOpen(false)}
-              className="px-3.5 py-2 bg-slate-100 text-slate-600 rounded-xl text-xs font-bold"
-            >
-              إلغاء
-            </button>
-            <button
-              type="submit"
-              disabled={submitting}
-              className="px-5 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold transition-all shadow-md"
-            >
-              {submitting ? 'جاري الحفظ...' : (editingSupplier ? 'حفظ التعديلات' : 'إضافة المورد')}
-            </button>
+          <div className="pt-3 border-t border-slate-200 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5">
+            {/* Left: Previous Supplier Button */}
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handlePreviousSupplier}
+                disabled={isPreviousDisabled}
+                className={`px-3 py-2 rounded-xl font-bold flex items-center justify-center gap-1.5 transition-all text-xs cursor-pointer ${
+                  isPreviousDisabled
+                    ? 'bg-slate-100 text-slate-400 cursor-not-allowed border border-slate-200'
+                    : 'bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 shadow-xs active:scale-95'
+                }`}
+                title={editingSupplier ? 'الانتقال للمورد السابق في القائمة' : 'استعراض آخر مورد تمت إضافته'}
+              >
+                <span>⬅️ السابق</span>
+                {previousSupplierTarget && (
+                  <span className="hidden md:inline font-mono text-[10px] bg-amber-200/70 text-amber-900 px-1.5 py-0.5 rounded">
+                    ({previousSupplierTarget.name})
+                  </span>
+                )}
+              </button>
+
+              {editingSupplier && (
+                <button
+                  type="button"
+                  onClick={handleSwitchToNew}
+                  className="px-3 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-xl font-bold text-xs flex items-center gap-1 cursor-pointer transition-colors"
+                  title="الخروج من المورد السابق وبدء إضافة مورد جديد"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>جديد ✨</span>
+                </button>
+              )}
+            </div>
+
+            {/* Right: Next & Save & Close */}
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => { setIsModalOpen(false); setEditingSupplier(null); setSaveSuccessMsg(''); }}
+                className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-xl font-bold text-xs cursor-pointer"
+              >
+                إغلاق
+              </button>
+
+              <button
+                type="button"
+                onClick={handleSaveAndClose}
+                disabled={submitting}
+                className="px-3.5 py-2 bg-slate-800 hover:bg-slate-900 text-white rounded-xl font-bold text-xs shadow-xs cursor-pointer"
+                title="حفظ المورد الحالي وإغلاق النافذة"
+              >
+                💾 حفظ وإنهاء
+              </button>
+
+              <button
+                type="submit"
+                disabled={submitting}
+                className="px-4 py-2 bg-amber-600 hover:bg-amber-700 active:scale-95 text-white rounded-xl font-bold text-xs shadow-md flex items-center gap-1.5 cursor-pointer transition-all"
+                title={editingSupplier ? 'حفظ التعديلات والانتقال للتالي' : 'حفظ المورد الحالي وتفريغ النموذج لإضافة المورد التالي مباشرة'}
+              >
+                <span>{submitting ? 'جاري الحفظ...' : (editingSupplier ? 'التالي (تحديث ومتابعة) ➡️' : 'التالي (حفظ وإضافة التالي) ➡️')}</span>
+              </button>
+            </div>
           </div>
         </form>
       </Modal>

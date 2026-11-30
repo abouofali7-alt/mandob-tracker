@@ -24,6 +24,7 @@ export default function EmployeesPage() {
   // Add / Edit Modal State
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingEmployee, setEditingEmployee] = useState(null);
+  const [saveSuccessMsg, setSaveSuccessMsg] = useState('');
   const [formData, setFormData] = useState({
     name: '',
     code: '',
@@ -202,51 +203,148 @@ export default function EmployeesPage() {
     reader.readAsDataURL(file);
   };
 
-  const handleSubmit = async (e) => {
-    e.preventDefault();
-    setFormError('');
+  // Index of current editing employee in employees list
+  const currentEmpIndex = useMemo(() => {
+    if (!editingEmployee || !employees || employees.length === 0) return -1;
+    return employees.findIndex(e => e.id === editingEmployee.id);
+  }, [editingEmployee, employees]);
 
+  // Previous employee target
+  const previousEmployeeTarget = useMemo(() => {
+    if (!employees || employees.length === 0) return null;
+    if (!editingEmployee) {
+      // On new employee form: previous employee is the last employee added
+      return employees[employees.length - 1];
+    }
+    // On existing employee: previous employee is the one before it in array
+    if (currentEmpIndex > 0) {
+      return employees[currentEmpIndex - 1];
+    }
+    return null;
+  }, [employees, editingEmployee, currentEmpIndex]);
+
+  const isPreviousDisabled = !previousEmployeeTarget;
+
+  const handlePreviousEmployee = () => {
+    if (!previousEmployeeTarget) return;
+    setSaveSuccessMsg('');
+    handleOpenEdit(previousEmployeeTarget);
+  };
+
+  const handleSwitchToNew = () => {
+    setSaveSuccessMsg('');
+    handleOpenAdd();
+  };
+
+  const validateEmployeeForm = () => {
     if (!formData.name.trim()) {
       setFormError('يرجى إدخال اسم الموظف');
-      return;
+      return false;
     }
 
     const cleanNid = String(formData.national_id || '').trim();
     if (!cleanNid) {
       setFormError('يرجى إدخال الرقم القومي للموظف');
-      return;
+      return false;
     }
 
     if (cleanNid.length !== 14 || !/^\d{14}$/.test(cleanNid)) {
       setFormError('الرقم القومي غير صحيح؛ يجب أن يتكون من 14 رقماً دقيقاً بدون مسافات أو حروف');
-      return;
+      return false;
     }
+    return true;
+  };
+
+  const buildEmployeePayload = () => {
+    const cleanNid = String(formData.national_id || '').trim();
+    return {
+      name: formData.name.trim(),
+      code: formData.code.trim() || undefined,
+      national_id: cleanNid,
+      national_id_image: formData.national_id_image || '',
+      phone: formData.phone.trim(),
+      job_title: formData.job_title.trim(),
+      salary_type: formData.salary_type,
+      basic_salary: Number(formData.basic_salary) || 0,
+      commission_target: formData.commission_target,
+      commission_calculation_base: formData.commission_calculation_base || 'sales',
+      target_department: formData.target_department.trim(),
+      sales_commission_percentage: Number(formData.sales_commission_percentage) || 0,
+      work_order_commission_type: formData.work_order_commission_type,
+      work_order_commission_value: Number(formData.work_order_commission_value) || 0,
+      allowed_leave_days: Number(formData.allowed_leave_days) || 21,
+      notes: formData.notes.trim()
+    };
+  };
+
+  const handleSaveAndNext = async (e) => {
+    if (e && e.preventDefault) e.preventDefault();
+    setFormError('');
+    setSaveSuccessMsg('');
+
+    if (!validateEmployeeForm()) return;
 
     setSubmitting(true);
     try {
-      const payload = {
-        name: formData.name.trim(),
-        code: formData.code.trim() || undefined,
-        national_id: cleanNid,
-        national_id_image: formData.national_id_image || '',
-        phone: formData.phone.trim(),
-        job_title: formData.job_title.trim(),
-        salary_type: formData.salary_type,
-        basic_salary: Number(formData.basic_salary) || 0,
-        commission_target: formData.commission_target,
-        commission_calculation_base: formData.commission_calculation_base || 'sales',
-        target_department: formData.target_department.trim(),
-        sales_commission_percentage: Number(formData.sales_commission_percentage) || 0,
-        work_order_commission_type: formData.work_order_commission_type,
-        work_order_commission_value: Number(formData.work_order_commission_value) || 0,
-        allowed_leave_days: Number(formData.allowed_leave_days) || 21,
-        notes: formData.notes.trim()
-      };
+      const payload = buildEmployeePayload();
+
+      if (editingEmployee) {
+        const res = await api.updateEmployee(editingEmployee.id, payload);
+        if (res.success) {
+          const updatedName = formData.name;
+          const freshRes = await api.getEmployees();
+          const freshList = freshRes.employees || [];
+          setEmployees(freshList);
+
+          const idx = freshList.findIndex(emp => emp.id === editingEmployee.id);
+          if (idx !== -1 && idx < freshList.length - 1) {
+            const nextEmp = freshList[idx + 1];
+            handleOpenEdit(nextEmp);
+            setSaveSuccessMsg(`تم تحديث بيانات الموظف (${updatedName}) بنجاح. انتقلت للموظف التالي في السجل.`);
+          } else {
+            handleOpenAdd();
+            setSaveSuccessMsg(`تم تحديث الموظف (${updatedName}) بنجاح! جاهز الآن لإضافة موظف جديد.`);
+          }
+        } else {
+          setFormError(res.message || 'فشل تحديث بيانات الموظف');
+        }
+      } else {
+        const res = await api.createEmployee(payload);
+        if (res.success) {
+          const savedName = formData.name;
+          const freshRes = await api.getEmployees();
+          const freshList = freshRes.employees || [];
+          setEmployees(freshList);
+
+          handleOpenAdd();
+          setSaveSuccessMsg(`✅ تم حفظ الموظف "${savedName}" بنجاح! تم تفريغ النموذج لإضافة الموظف التالي مباشرة.`);
+        } else {
+          setFormError(res.message || 'فشل إضافة الموظف');
+        }
+      }
+    } catch (err) {
+      setFormError(err.message || 'حدث خطأ أثناء حفظ بيانات الموظف');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleSaveAndClose = async (e) => {
+    if (e && e.preventDefault) e.preventDefault();
+    setFormError('');
+    setSaveSuccessMsg('');
+
+    if (!validateEmployeeForm()) return;
+
+    setSubmitting(true);
+    try {
+      const payload = buildEmployeePayload();
 
       if (editingEmployee) {
         const res = await api.updateEmployee(editingEmployee.id, payload);
         if (res.success) {
           setIsModalOpen(false);
+          setEditingEmployee(null);
           await loadData();
         } else {
           setFormError(res.message || 'فشل تحديث بيانات الموظف');
@@ -255,6 +353,7 @@ export default function EmployeesPage() {
         const res = await api.createEmployee(payload);
         if (res.success) {
           setIsModalOpen(false);
+          setEditingEmployee(null);
           await loadData();
         } else {
           setFormError(res.message || 'فشل إضافة الموظف');
@@ -266,6 +365,8 @@ export default function EmployeesPage() {
       setSubmitting(false);
     }
   };
+
+  const handleSubmit = handleSaveAndNext;
 
   const handleDeleteEmployee = async (emp) => {
     if (!window.confirm(`هل أنت متأكد من حذف أو تعطيل حساب الموظف (${emp.name})؟`)) return;
@@ -1185,6 +1286,12 @@ export default function EmployeesPage() {
         maxWidth="max-w-3xl"
       >
         <form onSubmit={handleSubmit} className="space-y-4">
+          {saveSuccessMsg && (
+            <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-2xl text-xs font-bold flex items-center gap-2 animate-fade-in">
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              <span>{saveSuccessMsg}</span>
+            </div>
+          )}
           {formError && (
             <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl text-xs font-bold flex items-center gap-2">
               <AlertCircle className="w-4 h-4 shrink-0" />
@@ -1545,22 +1652,70 @@ export default function EmployeesPage() {
             )}
           </div>
 
-          <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
-            <button
-              type="button"
-              onClick={() => setIsModalOpen(false)}
-              className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition-colors cursor-pointer"
-            >
-              إلغاء
-            </button>
-            <button
-              type="submit"
-              disabled={submitting}
-              className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold transition-all shadow-md flex items-center gap-2 cursor-pointer"
-            >
-              <CheckCircle2 className="w-4 h-4" />
-              <span>{submitting ? 'جاري الحفظ...' : editingEmployee ? 'تحديث بيانات الموظف' : 'حفظ وإضافة الموظف'}</span>
-            </button>
+          <div className="pt-3 border-t border-slate-200 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5">
+            {/* Left: Previous Employee Button */}
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handlePreviousEmployee}
+                disabled={isPreviousDisabled}
+                className={`px-3.5 py-2 rounded-xl font-bold flex items-center justify-center gap-1.5 transition-all text-xs cursor-pointer ${
+                  isPreviousDisabled
+                    ? 'bg-slate-100 text-slate-400 cursor-not-allowed border border-slate-200'
+                    : 'bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 shadow-xs active:scale-95'
+                }`}
+                title={editingEmployee ? 'الانتقال للموظف السابق في القائمة' : 'استعراض آخر موظف تمت إضافته'}
+              >
+                <span>⬅️ السابق</span>
+                {previousEmployeeTarget && (
+                  <span className="hidden md:inline font-mono text-[10px] bg-amber-200/70 text-amber-900 px-1.5 py-0.5 rounded">
+                    ({previousEmployeeTarget.name})
+                  </span>
+                )}
+              </button>
+
+              {editingEmployee && (
+                <button
+                  type="button"
+                  onClick={handleSwitchToNew}
+                  className="px-3 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-xl font-bold text-xs flex items-center gap-1 cursor-pointer transition-colors"
+                  title="الخروج من الموظف السابق وبدء إضافة موظف جديد"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>جديد ✨</span>
+                </button>
+              )}
+            </div>
+
+            {/* Right: Next & Save & Close */}
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => { setIsModalOpen(false); setEditingEmployee(null); setSaveSuccessMsg(''); }}
+                className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-xl font-bold text-xs cursor-pointer"
+              >
+                إغلاق
+              </button>
+
+              <button
+                type="button"
+                onClick={handleSaveAndClose}
+                disabled={submitting}
+                className="px-3.5 py-2 bg-slate-800 hover:bg-slate-900 text-white rounded-xl font-bold text-xs shadow-xs cursor-pointer"
+                title="حفظ الموظف الحالي وإغلاق النافذة"
+              >
+                💾 حفظ وإنهاء
+              </button>
+
+              <button
+                type="submit"
+                disabled={submitting}
+                className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 active:scale-95 text-white rounded-xl font-bold text-xs shadow-md flex items-center gap-1.5 cursor-pointer transition-all"
+                title={editingEmployee ? 'حفظ التعديلات والانتقال للتالي' : 'حفظ الموظف الحالي وتفريغ النموذج لإضافة الموظف التالي مباشرة'}
+              >
+                <span>{submitting ? 'جاري الحفظ...' : (editingEmployee ? 'التالي (تحديث ومتابعة) ➡️' : 'التالي (حفظ وإضافة التالي) ➡️')}</span>
+              </button>
+            </div>
           </div>
         </form>
       </Modal>

@@ -166,7 +166,7 @@ router.get('/', verifyToken, async (req, res) => {
               JOIN products p ON ii.product_id = p.id
               WHERE i.customer_id = c.id AND p.category IS NOT NULL AND p.category != '') as purchased_categories
       FROM customers c
-      ORDER BY c.name ASC
+      ORDER BY c.id ASC
     `);
     const allLocations = await db.allAsync('SELECT * FROM customer_locations ORDER BY is_default DESC, id ASC');
 

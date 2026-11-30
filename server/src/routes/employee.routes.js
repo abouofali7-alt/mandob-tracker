@@ -50,7 +50,7 @@ router.get('/', verifyToken, requireAdmin, async (req, res) => {
           WHERE employee_id = e.id AND status = 'approved' AND strftime('%Y', start_date) = strftime('%Y', 'now')
         ), 0) as current_year_leaves_taken
       FROM employees e
-      ORDER BY e.id DESC
+      ORDER BY e.id ASC
     `);
 
     const formatted = employees.map(emp => {

@@ -15,7 +15,7 @@ router.get('/', verifyToken, async (req, res) => {
         COALESCE((SELECT SUM(total_amount) FROM purchases WHERE supplier_id = s.id), 0) as total_purchases_amount,
         COALESCE((SELECT SUM(amount) FROM supplier_payments WHERE supplier_id = s.id), 0) as total_paid_amount
       FROM suppliers s
-      ORDER BY s.id DESC
+      ORDER BY s.id ASC
     `);
 
     const allLocations = await db.allAsync('SELECT * FROM supplier_locations ORDER BY is_default DESC, id ASC');
