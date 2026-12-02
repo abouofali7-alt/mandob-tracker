@@ -451,10 +451,10 @@ router.get('/my-account/statement', verifyToken, async (req, res) => {
     `, [emp.id]);
 
     // 4. Leaves & Balance (الإجازات ورصيدها)
-    let leavesClause = 'WHERE (employee_id = ? OR user_id = ?)';
+    let leavesClause = 'WHERE (el.employee_id = ? OR el.user_id = ?)';
     const leavesParams = [emp.id, userId];
     if (!isAllMonths) {
-      leavesClause += " AND (strftime('%Y-%m', start_date) = ? OR strftime('%Y-%m', end_date) = ?)";
+      leavesClause += " AND (strftime('%Y-%m', el.start_date) = ? OR strftime('%Y-%m', el.end_date) = ?)";
       leavesParams.push(month, month);
     }
     const leaves = await db.allAsync(`
