@@ -60,6 +60,17 @@ if (typeof window !== 'undefined' && socket) {
   });
 }
 
+// Keep-alive ping for cloud deployments (prevents Render sleep while active)
+if (typeof window !== 'undefined') {
+  const pingServer = () => {
+    if (document.visibilityState === 'visible') {
+      fetch(`${API_BASE}/api/system-status`).catch(() => {});
+    }
+  };
+  setInterval(pingServer, 4 * 60 * 1000);
+  document.addEventListener('visibilitychange', pingServer);
+}
+
 export async function apiFetch(endpoint, options = {}) {
   const method = (options.method || 'GET').toUpperCase();
   const isGet = method === 'GET';
@@ -97,10 +108,24 @@ export async function apiFetch(endpoint, options = {}) {
     }
 
     try {
-      const response = await fetch(`${API_BASE}${endpoint}`, {
-        ...options,
-        headers
-      });
+      let response;
+      try {
+        response = await fetch(`${API_BASE}${endpoint}`, {
+          ...options,
+          headers
+        });
+      } catch (networkErr) {
+        // Retry once automatically on GET requests after brief delay
+        if (isGet) {
+          await new Promise(r => setTimeout(r, 800));
+          response = await fetch(`${API_BASE}${endpoint}`, {
+            ...options,
+            headers
+          });
+        } else {
+          throw networkErr;
+        }
+      }
 
       const data = await response.json().catch(() => ({}));
 
@@ -129,6 +154,10 @@ export async function apiFetch(endpoint, options = {}) {
         invalidateApiCache('/api/auth');
         invalidateApiCache('/api/reports');
         invalidateApiCache('/api/partners');
+        invalidateApiCache('/api/notifications');
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('notifications-updated'));
+        }
       }
 
       return data;
@@ -140,6 +169,12 @@ export async function apiFetch(endpoint, options = {}) {
           console.warn(`[API Cache Fallback] Network failed, serving cached data for ${endpoint}`);
           return fallback.data;
         }
+      }
+      if (err instanceof TypeError || (err?.message && err.message.toLowerCase().includes('failed to fetch'))) {
+        const friendlyMsg = (typeof navigator !== 'undefined' && !navigator.onLine)
+          ? 'لا يوجد اتصال بالإنترنت حالياً. يرجى التحقق من الشبكة والمحاولة مرة أخرى.'
+          : 'تعذر الاتصال بالسيرفر حالياً. تأكد من استمرار عمل السيرفر أو تحديث رابط الموقع ثم أعد المحاولة.';
+        throw new Error(friendlyMsg);
       }
       throw err;
     } finally {

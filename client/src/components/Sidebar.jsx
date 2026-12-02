@@ -194,7 +194,39 @@ export default function Sidebar({ activeTab, setActiveTab }) {
     if (user?.role === 'admin') {
       fetchNotificationCount();
       const interval = setInterval(fetchNotificationCount, 25000);
-      return () => clearInterval(interval);
+
+      const handleNotifEvent = (e) => {
+        if (e?.detail && typeof e.detail.total === 'number') {
+          setNotificationsCount(e.detail.total);
+        } else {
+          fetchNotificationCount();
+        }
+      };
+
+      const socketEvents = [
+        'manager-action-request',
+        'new-discount-request',
+        'new_rep_expense_request',
+        'offer-reserved',
+        'customer-invoice-milestone',
+        'leave_request_submitted',
+        'employee_leaves_updated',
+        'overtime_request_submitted',
+        'new-stock-request'
+      ];
+
+      window.addEventListener('notifications-updated', handleNotifEvent);
+      if (socket) {
+        socketEvents.forEach(ev => socket.on(ev, fetchNotificationCount));
+      }
+
+      return () => {
+        clearInterval(interval);
+        window.removeEventListener('notifications-updated', handleNotifEvent);
+        if (socket) {
+          socketEvents.forEach(ev => socket.off(ev, fetchNotificationCount));
+        }
+      };
     }
   }, [user]);
 
@@ -1047,7 +1079,7 @@ export default function Sidebar({ activeTab, setActiveTab }) {
               <Bell className="w-5 h-5 text-slate-700" />
               {notificationsCount > 0 && (
                 <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 bg-rose-600 text-white rounded-full text-[10px] font-black flex items-center justify-center animate-pulse shadow-xs">
-                  {notificationsCount > 99 ? '99+' : notificationsCount}
+                  {notificationsCount}
                 </span>
               )}
             </button>
@@ -1296,7 +1328,7 @@ export default function Sidebar({ activeTab, setActiveTab }) {
                     <Bell className="w-4 h-4 text-slate-700" />
                     {notificationsCount > 0 && (
                       <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 bg-rose-600 text-white rounded-full text-[9px] font-black flex items-center justify-center animate-pulse shadow-md">
-                        {notificationsCount > 99 ? '99+' : notificationsCount}
+                        {notificationsCount}
                       </span>
                     )}
                   </button>

@@ -33,6 +33,7 @@ export default function AdminNotificationsModal({ isOpen, onClose, setActiveTab 
       const res = await api.getNotificationsSummary();
       if (res.success) {
         setData(res);
+        window.dispatchEvent(new CustomEvent('notifications-updated', { detail: { total: res.total_count } }));
       }
     } catch (err) {
       console.error('Error fetching admin notifications:', err);
@@ -59,7 +60,9 @@ export default function AdminNotificationsModal({ isOpen, onClose, setActiveTab 
     socket.on('offer-reserved', handleUpdate);
     socket.on('customer-invoice-milestone', handleUpdate);
     socket.on('leave_request_submitted', handleUpdate);
+    socket.on('employee_leaves_updated', handleUpdate);
     socket.on('overtime_request_submitted', handleUpdate);
+    socket.on('new-stock-request', handleUpdate);
 
     return () => {
       socket.off('manager-action-request', handleUpdate);
@@ -68,7 +71,9 @@ export default function AdminNotificationsModal({ isOpen, onClose, setActiveTab 
       socket.off('offer-reserved', handleUpdate);
       socket.off('customer-invoice-milestone', handleUpdate);
       socket.off('leave_request_submitted', handleUpdate);
+      socket.off('employee_leaves_updated', handleUpdate);
       socket.off('overtime_request_submitted', handleUpdate);
+      socket.off('new-stock-request', handleUpdate);
     };
   }, []);
 
@@ -209,13 +214,21 @@ export default function AdminNotificationsModal({ isOpen, onClose, setActiveTab 
   const discountRequests = notifications.discount_requests || [];
   const expenseRequests = notifications.expense_requests || [];
   const advanceRequests = notifications.advance_requests || [];
+  const stockRequests = notifications.stock_requests || [];
   const leaveRequests = notifications.leave_requests || [];
   const overtimeRequests = notifications.overtime_requests || [];
   const reservedOffers = notifications.reserved_offers || [];
   const customerMilestones = notifications.customer_milestones || [];
 
-  const totalUserRequests = actionRequests.length + discountRequests.length + expenseRequests.length + advanceRequests.length;
+  const totalUserRequests = actionRequests.length + discountRequests.length + expenseRequests.length + advanceRequests.length + stockRequests.length;
   const totalLeavesOvertime = leaveRequests.length + overtimeRequests.length;
+  const computedTotal =
+    customerMilestones.length +
+    reservedAlerts.length +
+    totalUserRequests +
+    reservedOffers.length +
+    lowStockAlerts.length +
+    totalLeavesOvertime;
 
   return (
     <Modal
@@ -233,7 +246,7 @@ export default function AdminNotificationsModal({ isOpen, onClose, setActiveTab 
             </div>
             <div>
               <div className="font-black text-slate-800 text-sm">
-                كافة التنبيهات والطلبات المعلقة ({data?.total_count || 0})
+                كافة التنبيهات والطلبات المعلقة ({computedTotal})
               </div>
               <div className="text-[11px] text-slate-500">
                 متابعة لحظية لنواقص المخزن، الكميات المحجوزة، وطلبات المناديب والموظفين
@@ -261,7 +274,7 @@ export default function AdminNotificationsModal({ isOpen, onClose, setActiveTab 
         {/* SubTabs Navigation */}
         <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-200 pb-2">
           {[
-            { id: 'all', label: 'الكل', count: data?.total_count || 0 },
+            { id: 'all', label: 'الكل', count: computedTotal },
             { id: 'milestones', label: '🎯 أهداف العملاء', count: customerMilestones.length, badgeColor: 'bg-emerald-600 text-white' },
             { id: 'reserved', label: '⚠️ المخزون المحجوز', count: reservedAlerts.length, badgeColor: 'bg-rose-500 text-white' },
             { id: 'requests', label: '📩 طلبات المستخدمين', count: totalUserRequests, badgeColor: 'bg-amber-500 text-white' },
@@ -297,7 +310,7 @@ export default function AdminNotificationsModal({ isOpen, onClose, setActiveTab 
               <RefreshCw className="w-6 h-6 animate-spin mx-auto text-indigo-500 mb-2" />
               <span>جاري تحميل الإشعارات...</span>
             </div>
-          ) : data?.total_count === 0 ? (
+          ) : computedTotal === 0 ? (
             <div className="text-center py-14 text-slate-400 bg-slate-50/50 rounded-2xl border border-dashed border-slate-200">
               <CheckCircle2 className="w-10 h-10 text-emerald-500 mx-auto mb-2 opacity-80" />
               <div className="font-bold text-slate-700 text-sm">لا توجد إشعارات أو طلبات معلقة حالياً</div>
@@ -565,6 +578,42 @@ export default function AdminNotificationsModal({ isOpen, onClose, setActiveTab 
                       <span>اعتماد السلفة</span>
                     </button>
                   </div>
+                </div>
+              ))}
+
+              {/* 4.2 Stock Transfer Requests */}
+              {(activeSubTab === 'all' || activeSubTab === 'requests') && stockRequests.map(sr => (
+                <div 
+                  key={`sr-${sr.id}`}
+                  className="p-3.5 bg-cyan-50/70 border border-cyan-200 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs"
+                >
+                  <div className="flex items-start gap-2.5">
+                    <div className="p-2 bg-cyan-600 text-white rounded-xl shrink-0 mt-0.5">
+                      <Layers className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <div className="font-black text-cyan-950 text-sm">
+                        طلب تحويل مخزون #{sr.request_number}: {sr.product_name} ({sr.quantity} {sr.unit || 'قطعة'})
+                      </div>
+                      <div className="text-cyan-900 text-xs mt-1">
+                        مقدم الطلب: <strong>{sr.requester_name}</strong> | من: {sr.from_warehouse === 'main' ? 'المخزن الرئيسي' : 'المخزن الجانبي'} ← إلى: {sr.to_warehouse === 'main' ? 'المخزن الرئيسي' : 'المخزن الجانبي'}
+                      </div>
+                      {sr.notes && (
+                        <div className="text-[11px] text-cyan-800 mt-0.5">ملاحظات: {sr.notes}</div>
+                      )}
+                    </div>
+                  </div>
+
+                  <button
+                    onClick={() => {
+                      if (setActiveTab) setActiveTab('side-warehouse');
+                      onClose();
+                    }}
+                    className="px-3.5 py-1.5 bg-cyan-600 hover:bg-cyan-700 text-white rounded-xl font-bold flex items-center gap-1 shrink-0 self-end sm:self-center cursor-pointer"
+                  >
+                    <span>مراجعة بالمخزن</span>
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
                 </div>
               ))}
 

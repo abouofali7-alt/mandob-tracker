@@ -206,10 +206,10 @@ export default function PartnersAccountsPage() {
           notes: partnerForm.notes
         });
         const updatedName = partnerForm.name;
-        const freshRes = await api.getPartnersHub();
+        const freshRes = await api.getPartnersHubOverview();
         if (freshRes && freshRes.success) {
-          setHubData(freshRes.data);
-          const freshList = freshRes.data?.partners || [];
+          setHubData(freshRes.hub);
+          const freshList = freshRes.hub?.partners || [];
           const idx = freshList.findIndex(p => p.id === editingPartner.id);
           if (idx !== -1 && idx < freshList.length - 1) {
             handleOpenEditPartner(freshList[idx + 1]);
@@ -228,9 +228,9 @@ export default function PartnersAccountsPage() {
           notes: partnerForm.notes
         });
         const savedName = partnerForm.name;
-        const freshRes = await api.getPartnersHub();
+        const freshRes = await api.getPartnersHubOverview();
         if (freshRes && freshRes.success) {
-          setHubData(freshRes.data);
+          setHubData(freshRes.hub);
         }
         handleOpenAddPartner();
         setSaveSuccessMsg(`✅ تم حفظ الشريك "${savedName}" بنجاح! تم تفريغ النموذج لإضافة الشريك التالي مباشرة.`);

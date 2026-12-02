@@ -26,20 +26,24 @@ router.get('/summary', verifyToken, requireAdmin, async (req, res) => {
       ORDER BY total_reserved DESC
     `);
 
-    // 2. Low Stock Alerts (Stock <= min_stock or <= 5)
+    // 2. Low Stock Alerts (Stock <= min_stock or <= 5, physical products only)
     const lowStockAlerts = await db.allAsync(`
       SELECT id, code, name, stock_quantity, COALESCE(min_stock, 5) as min_stock, unit_price
       FROM products
-      WHERE item_type != 'service' 
+      WHERE (item_type = 'product' OR item_type IS NULL)
         AND (status = 'active' OR status IS NULL)
         AND stock_quantity <= COALESCE(min_stock, 5)
       ORDER BY stock_quantity ASC
     `);
 
-    // 3. Manager Action Requests (Pending)
+    // 3. Manager Action Requests (Pending direct actions only - avoid double-counting synced requests)
     const actionRequests = await db.allAsync(`
       SELECT * FROM manager_action_requests 
-      WHERE status = 'pending' 
+      WHERE status = 'pending'
+        AND (
+          action_type IN ('edit', 'delete', 'sell_reserved_stock', 'cash_transfer')
+          OR action_type NOT IN ('discount', 'rep_expense', 'leave', 'overtime', 'advance')
+        )
       ORDER BY id DESC
     `);
 
@@ -47,10 +51,10 @@ router.get('/summary', verifyToken, requireAdmin, async (req, res) => {
     let discountRequests = [];
     try {
       discountRequests = await db.allAsync(`
-        SELECT dr.*, u.name as rep_name, c.name as customer_name, c.business_name
+        SELECT dr.*, COALESCE(u.name, 'مندوب') as rep_name, COALESCE(c.name, 'عميل') as customer_name, c.business_name
         FROM discount_requests dr
-        JOIN users u ON dr.rep_id = u.id
-        JOIN customers c ON dr.customer_id = c.id
+        LEFT JOIN users u ON dr.rep_id = u.id
+        LEFT JOIN customers c ON dr.customer_id = c.id
         WHERE dr.status = 'pending'
         ORDER BY dr.id DESC
       `);
@@ -60,23 +64,24 @@ router.get('/summary', verifyToken, requireAdmin, async (req, res) => {
     let expenseRequests = [];
     try {
       expenseRequests = await db.allAsync(`
-        SELECT er.*, u.name as rep_name, u.phone as rep_phone
+        SELECT er.*, COALESCE(u.name, 'مندوب') as rep_name, u.phone as rep_phone
         FROM rep_expense_requests er
-        JOIN users u ON er.rep_id = u.id
+        LEFT JOIN users u ON er.rep_id = u.id
         WHERE er.status = 'pending'
         ORDER BY er.id DESC
       `);
     } catch (e) {}
 
-    // 6. Leave Requests (Pending)
+    // 6. Leave Requests (Pending from employee_leaves)
     let leaveRequests = [];
     try {
       leaveRequests = await db.allAsync(`
-        SELECT lr.*, u.name as user_name
-        FROM leave_requests lr
-        JOIN users u ON lr.user_id = u.id
-        WHERE lr.status = 'pending'
-        ORDER BY lr.id DESC
+        SELECT el.*, COALESCE(u.name, e.name, 'موظف') as user_name
+        FROM employee_leaves el
+        LEFT JOIN users u ON el.user_id = u.id
+        LEFT JOIN employees e ON el.employee_id = e.id
+        WHERE el.status = 'pending'
+        ORDER BY el.id DESC
       `);
     } catch (e) {}
 
@@ -84,9 +89,9 @@ router.get('/summary', verifyToken, requireAdmin, async (req, res) => {
     let overtimeRequests = [];
     try {
       overtimeRequests = await db.allAsync(`
-        SELECT otr.*, u.name as user_name
+        SELECT otr.*, COALESCE(u.name, 'موظف') as user_name
         FROM overtime_requests otr
-        JOIN users u ON otr.user_id = u.id
+        LEFT JOIN users u ON otr.user_id = u.id
         WHERE otr.status = 'pending'
         ORDER BY otr.id DESC
       `);
@@ -101,6 +106,20 @@ router.get('/summary', verifyToken, requireAdmin, async (req, res) => {
         LEFT JOIN users u ON ear.user_id = u.id
         WHERE ear.status = 'pending'
         ORDER BY ear.id DESC
+      `);
+    } catch (e) {}
+
+    // 7.2 Stock Transfer Requests (Pending)
+    let stockRequests = [];
+    try {
+      stockRequests = await db.allAsync(`
+        SELECT sr.*, p.name as product_name, p.code as product_code, p.unit,
+               COALESCE(u.name, 'موظف') as requester_name
+        FROM stock_requests sr
+        JOIN products p ON sr.product_id = p.id
+        LEFT JOIN users u ON sr.requested_by_user_id = u.id
+        WHERE sr.status = 'pending'
+        ORDER BY sr.id DESC
       `);
     } catch (e) {}
 
@@ -141,6 +160,7 @@ router.get('/summary', verifyToken, requireAdmin, async (req, res) => {
       (discountRequests?.length || 0) +
       (expenseRequests?.length || 0) +
       (advanceRequests?.length || 0) +
+      (stockRequests?.length || 0) +
       (leaveRequests?.length || 0) +
       (overtimeRequests?.length || 0) +
       (reservedOffers?.length || 0) +
@@ -156,6 +176,7 @@ router.get('/summary', verifyToken, requireAdmin, async (req, res) => {
         discount_requests: discountRequests || [],
         expense_requests: expenseRequests || [],
         advance_requests: advanceRequests || [],
+        stock_requests: stockRequests || [],
         leave_requests: leaveRequests || [],
         overtime_requests: overtimeRequests || [],
         reserved_offers: reservedOffers || [],

@@ -144,10 +144,10 @@ router.get('/overview', verifyToken, async (req, res) => {
         COALESCE(SUM(side_stock_quantity * purchase_price), 0) as side_cost_valuation,
         COALESCE(SUM((stock_quantity + side_stock_quantity) * purchase_price), 0) as cost_valuation,
         COALESCE(SUM((stock_quantity + side_stock_quantity) * unit_price), 0) as retail_valuation,
-        COALESCE(SUM(CASE WHEN stock_quantity <= min_stock THEN 1 ELSE 0 END), 0) as low_stock_alerts_count,
+        COALESCE(SUM(CASE WHEN (status = 'active' OR status IS NULL) AND stock_quantity <= COALESCE(min_stock, 5) THEN 1 ELSE 0 END), 0) as low_stock_alerts_count,
         COALESCE(SUM(CASE WHEN side_stock_quantity > 0 THEN 1 ELSE 0 END), 0) as items_in_side_warehouse
       FROM products
-      WHERE item_type = 'product'
+      WHERE (item_type = 'product' OR item_type IS NULL)
     `);
 
     // 8. Serial Numbers Statistics
@@ -1023,10 +1023,10 @@ router.get('/dashboard-charts', verifyToken, async (req, res) => {
         COALESCE(SUM(side_stock_quantity * purchase_price), 0) as side_cost_valuation,
         COALESCE(SUM((stock_quantity + side_stock_quantity) * purchase_price), 0) as total_cost_valuation,
         COALESCE(SUM((stock_quantity + side_stock_quantity) * unit_price), 0) as total_retail_valuation,
-        COALESCE(SUM(CASE WHEN stock_quantity <= min_stock THEN 1 ELSE 0 END), 0) as low_stock_alerts_count,
+        COALESCE(SUM(CASE WHEN (status = 'active' OR status IS NULL) AND stock_quantity <= COALESCE(min_stock, 5) THEN 1 ELSE 0 END), 0) as low_stock_alerts_count,
         COALESCE(SUM(CASE WHEN side_stock_quantity > 0 THEN 1 ELSE 0 END), 0) as side_items_count
       FROM products
-      WHERE item_type = 'product'
+      WHERE (item_type = 'product' OR item_type IS NULL)
     `);
 
     const serialsStats = await db.getAsync(`
