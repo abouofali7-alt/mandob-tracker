@@ -13,46 +13,70 @@ import AdminOvertimeApprovalModal from './components/AdminOvertimeApprovalModal'
 import { api, socket } from './services/api';
 import { LogOut } from 'lucide-react';
 
+// Auto-reload once when a lazy chunk hash is stale after a new server deploy
+function lazyWithRetry(importFn) {
+  return lazy(() =>
+    importFn().catch((err) => {
+      const msg = String(err?.message || err || '');
+      const isChunkError =
+        msg.includes('Failed to fetch dynamically imported module') ||
+        msg.includes('Importing a module script failed') ||
+        msg.includes('Loading chunk') ||
+        msg.includes('ChunkLoadError');
+
+      if (isChunkError && typeof window !== 'undefined') {
+        const lastReload = Number(sessionStorage.getItem('chunk_reload_at') || 0);
+        if (Date.now() - lastReload > 10000) {
+          sessionStorage.setItem('chunk_reload_at', String(Date.now()));
+          window.location.reload();
+          return new Promise(() => {});
+        }
+      }
+      throw err;
+    })
+  );
+}
+
 // Attendance & Leaves Pages (Lazy Loaded)
-const AttendancePage = lazy(() => import('./pages/AttendancePage'));
-const LeaveRequestsPage = lazy(() => import('./pages/LeaveRequestsPage'));
-const AdvanceRequestsPage = lazy(() => import('./pages/AdvanceRequestsPage'));
+const AttendancePage = lazyWithRetry(() => import('./pages/AttendancePage'));
+const LeaveRequestsPage = lazyWithRetry(() => import('./pages/LeaveRequestsPage'));
+const AdvanceRequestsPage = lazyWithRetry(() => import('./pages/AdvanceRequestsPage'));
 
 // Admin Pages (Lazy Loaded for Instant Performance)
-const AdminDashboard = lazy(() => import('./pages/admin/AdminDashboard'));
-const SalesPage = lazy(() => import('./pages/admin/SalesPage'));
-const ReturnsPage = lazy(() => import('./pages/admin/ReturnsPage'));
-const AllInvoicesPage = lazy(() => import('./pages/admin/AllInvoicesPage'));
-const WorkPlanPage = lazy(() => import('./pages/admin/WorkPlanPage'));
-const ActiveTripsPage = lazy(() => import('./pages/admin/ActiveTripsPage'));
-const TrackingHubPage = lazy(() => import('./pages/admin/TrackingHubPage'));
-const TripDispatchPage = lazy(() => import('./pages/admin/TripDispatchPage'));
-const SettlementPage = lazy(() => import('./pages/admin/SettlementPage'));
-const ProductsPage = lazy(() => import('./pages/admin/ProductsPage'));
-const CustomersPage = lazy(() => import('./pages/admin/CustomersPage'));
-const RepsPage = lazy(() => import('./pages/admin/RepsPage'));
-const SettingsPage = lazy(() => import('./pages/admin/SettingsPage'));
-const PurchasesPage = lazy(() => import('./pages/admin/PurchasesPage'));
-const PurchaseReturnsPage = lazy(() => import('./pages/admin/PurchaseReturnsPage'));
-const SuppliersPage = lazy(() => import('./pages/admin/SuppliersPage'));
-const ReportsPage = lazy(() => import('./pages/admin/ReportsPage'));
-const SideWarehousePage = lazy(() => import('./pages/admin/SideWarehousePage'));
-const InventoryAuditPage = lazy(() => import('./pages/admin/InventoryAuditPage'));
-const UsersPermissionsPage = lazy(() => import('./pages/admin/UsersPermissionsPage'));
-const PartnersAccountsPage = lazy(() => import('./pages/admin/PartnersAccountsPage'));
-const ExpensesPage = lazy(() => import('./pages/admin/ExpensesPage'));
-const EmployeesPage = lazy(() => import('./pages/admin/EmployeesPage'));
-const BarcodePrintPage = lazy(() => import('./pages/admin/BarcodePrintPage'));
-const CustomerOffersPage = lazy(() => import('./pages/admin/CustomerOffersPage'));
-const PromotionsPage = lazy(() => import('./pages/admin/PromotionsPage'));
-const ActionAuditPage = lazy(() => import('./pages/admin/ActionAuditPage'));
+const AdminDashboard = lazyWithRetry(() => import('./pages/admin/AdminDashboard'));
+const SalesPage = lazyWithRetry(() => import('./pages/admin/SalesPage'));
+const ReturnsPage = lazyWithRetry(() => import('./pages/admin/ReturnsPage'));
+const AllInvoicesPage = lazyWithRetry(() => import('./pages/admin/AllInvoicesPage'));
+const WorkPlanPage = lazyWithRetry(() => import('./pages/admin/WorkPlanPage'));
+const ActiveTripsPage = lazyWithRetry(() => import('./pages/admin/ActiveTripsPage'));
+const TrackingHubPage = lazyWithRetry(() => import('./pages/admin/TrackingHubPage'));
+const TripDispatchPage = lazyWithRetry(() => import('./pages/admin/TripDispatchPage'));
+const SettlementPage = lazyWithRetry(() => import('./pages/admin/SettlementPage'));
+const ProductsPage = lazyWithRetry(() => import('./pages/admin/ProductsPage'));
+const CustomersPage = lazyWithRetry(() => import('./pages/admin/CustomersPage'));
+const RepsPage = lazyWithRetry(() => import('./pages/admin/RepsPage'));
+const SettingsPage = lazyWithRetry(() => import('./pages/admin/SettingsPage'));
+const PurchasesPage = lazyWithRetry(() => import('./pages/admin/PurchasesPage'));
+const PurchaseReturnsPage = lazyWithRetry(() => import('./pages/admin/PurchaseReturnsPage'));
+const SuppliersPage = lazyWithRetry(() => import('./pages/admin/SuppliersPage'));
+const ReportsPage = lazyWithRetry(() => import('./pages/admin/ReportsPage'));
+const SideWarehousePage = lazyWithRetry(() => import('./pages/admin/SideWarehousePage'));
+const InventoryAuditPage = lazyWithRetry(() => import('./pages/admin/InventoryAuditPage'));
+const UsersPermissionsPage = lazyWithRetry(() => import('./pages/admin/UsersPermissionsPage'));
+const PartnersAccountsPage = lazyWithRetry(() => import('./pages/admin/PartnersAccountsPage'));
+const ExpensesPage = lazyWithRetry(() => import('./pages/admin/ExpensesPage'));
+const EmployeesPage = lazyWithRetry(() => import('./pages/admin/EmployeesPage'));
+const BarcodePrintPage = lazyWithRetry(() => import('./pages/admin/BarcodePrintPage'));
+const CustomerOffersPage = lazyWithRetry(() => import('./pages/admin/CustomerOffersPage'));
+const PromotionsPage = lazyWithRetry(() => import('./pages/admin/PromotionsPage'));
+const ActionAuditPage = lazyWithRetry(() => import('./pages/admin/ActionAuditPage'));
 
 // Rep Pages (Lazy Loaded)
-const RepHome = lazy(() => import('./pages/rep/RepHome'));
-const RepInvoicing = lazy(() => import('./pages/rep/RepInvoicing'));
-const RepExpensesPage = lazy(() => import('./pages/rep/RepExpensesPage'));
-const RepHistory = lazy(() => import('./pages/rep/RepHistory'));
-const RepScannerPage = lazy(() => import('./pages/rep/RepScannerPage'));
+const RepHome = lazyWithRetry(() => import('./pages/rep/RepHome'));
+const RepInvoicing = lazyWithRetry(() => import('./pages/rep/RepInvoicing'));
+const RepExpensesPage = lazyWithRetry(() => import('./pages/rep/RepExpensesPage'));
+const RepHistory = lazyWithRetry(() => import('./pages/rep/RepHistory'));
+const RepScannerPage = lazyWithRetry(() => import('./pages/rep/RepScannerPage'));
 
 function MainApp() {
   const { user, loading, isLocked, lockReason, activeLeave, logout, setLockStatus } = useAuth();

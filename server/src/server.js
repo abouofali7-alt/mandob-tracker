@@ -143,6 +143,9 @@ app.get('*', (req, res, next) => {
   if (req.path.startsWith('/api') || req.path.startsWith('/socket.io')) {
     return next();
   }
+  if (req.path.startsWith('/assets/') || /\.(js|css|map|png|jpg|jpeg|svg|ico|woff2?|json)$/i.test(req.path)) {
+    return res.status(404).end();
+  }
   res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
   res.setHeader('Pragma', 'no-cache');
   res.setHeader('Expires', '0');
