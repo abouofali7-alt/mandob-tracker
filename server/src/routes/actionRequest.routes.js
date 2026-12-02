@@ -12,7 +12,7 @@ router.post('/request', verifyToken, async (req, res) => {
   try {
     const { action_type, resource_name, resource_id, resource_title, reason, old_values, new_values } = req.body;
 
-    const validTypes = ['add', 'create', 'edit', 'delete', 'sell_reserved_stock', 'discount', 'rep_expense', 'leave', 'overtime', 'cash_transfer'];
+    const validTypes = ['add', 'create', 'edit', 'delete', 'sell_reserved_stock', 'clock_out', 'discount', 'rep_expense', 'leave', 'overtime', 'cash_transfer'];
     if (!action_type || !validTypes.includes(action_type)) {
       return res.status(400).json({ success: false, message: 'نوع الإجراء غير صالح (يجب أن يكون إضافة أو تعديل أو حذف أو خصم أو مصروف أو إجازة أو وقت إضافي أو تحويل أموال)' });
     }
@@ -177,7 +177,8 @@ router.get('/', verifyToken, requireAdmin, async (req, res) => {
         SUM(CASE WHEN action_type = 'leave' THEN 1 ELSE 0 END) as leave_count,
         SUM(CASE WHEN action_type = 'overtime' THEN 1 ELSE 0 END) as overtime_count,
         SUM(CASE WHEN action_type = 'cash_transfer' THEN 1 ELSE 0 END) as transfer_count,
-        SUM(CASE WHEN action_type = 'sell_reserved_stock' THEN 1 ELSE 0 END) as reserved_stock_count
+        SUM(CASE WHEN action_type = 'sell_reserved_stock' THEN 1 ELSE 0 END) as reserved_stock_count,
+        SUM(CASE WHEN action_type = 'clock_out' THEN 1 ELSE 0 END) as clock_out_count
       FROM manager_action_requests
     `);
 
@@ -198,7 +199,8 @@ router.get('/', verifyToken, requireAdmin, async (req, res) => {
         leave_count: Number(statsRows?.leave_count) || 0,
         overtime_count: Number(statsRows?.overtime_count) || 0,
         transfer_count: Number(statsRows?.transfer_count) || 0,
-        reserved_stock_count: Number(statsRows?.reserved_stock_count) || 0
+        reserved_stock_count: Number(statsRows?.reserved_stock_count) || 0,
+        clock_out_count: Number(statsRows?.clock_out_count) || 0
       }
     });
   } catch (error) {

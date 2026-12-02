@@ -3,13 +3,13 @@ import {
   ShieldAlert, Lock, Key, CheckCircle2, XCircle, Clock, 
   Send, RefreshCw, AlertCircle, Sparkles, Check, X
 } from 'lucide-react';
-import { api, socket } from '../services/api';
+import { api, socket, apiFetch } from '../services/api';
 import Modal from './Modal';
 
 export default function ManagerActionModal({
   isOpen,
   onClose,
-  actionType = 'edit', // 'edit' | 'delete'
+  actionType = 'edit', // 'edit' | 'delete' | 'clock_out'
   resourceName = 'item',
   resourceId = '',
   resourceTitle = '',
@@ -23,30 +23,59 @@ export default function ManagerActionModal({
   const [status, setStatus] = useState('idle'); // 'idle' | 'pending' | 'approved' | 'rejected'
   const [errorMsg, setErrorMsg] = useState('');
 
-  // Socket listener for live resolution
+  // Reset modal state whenever opened for a fresh action
+  useEffect(() => {
+    if (isOpen) {
+      setStatus('idle');
+      setRequestId(null);
+      setReason('');
+      setAdminPassword('');
+      setErrorMsg('');
+    }
+  }, [isOpen, actionType, resourceId]);
+
+  // Socket listener + fallback polling for live resolution
   useEffect(() => {
     if (!requestId) return;
+    let resolved = false;
+
+    function handleDecision(data) {
+      if (resolved) return;
+      if (data.status === 'approved') {
+        resolved = true;
+        setStatus('approved');
+        setTimeout(() => {
+          if (onAuthorized) onAuthorized(data.token);
+          onClose();
+        }, 800);
+      } else if (data.status === 'rejected') {
+        resolved = true;
+        setStatus('rejected');
+        setErrorMsg('رفض المدير العام هذا الإجراء.');
+      }
+    }
 
     function onResolved(data) {
-      if (data.id === requestId) {
-        if (data.status === 'approved') {
-          setStatus('approved');
-          setTimeout(() => {
-            if (onAuthorized) onAuthorized(data.token);
-            onClose();
-          }, 1000);
-        } else if (data.status === 'rejected') {
-          setStatus('rejected');
-          setErrorMsg('رفض المدير العام هذا الإجراء.');
-        }
+      if (Number(data.id) === Number(requestId)) {
+        handleDecision(data);
       }
     }
 
     const eventName = `action-request-resolved-${requestId}`;
     socket.on(eventName, onResolved);
 
+    const pollInterval = setInterval(async () => {
+      try {
+        const res = await apiFetch(`/api/action-requests/status/${requestId}`, { bypassCache: true });
+        if (res?.success && res.request && res.request.status !== 'pending') {
+          handleDecision(res.request);
+        }
+      } catch (e) {}
+    }, 4000);
+
     return () => {
       socket.off(eventName, onResolved);
+      clearInterval(pollInterval);
     };
   }, [requestId, onAuthorized, onClose]);
 
@@ -107,29 +136,46 @@ export default function ManagerActionModal({
   };
 
   const isDelete = actionType === 'delete';
+  const isClockOut = actionType === 'clock_out';
 
   return (
     <Modal
       isOpen={isOpen}
       onClose={onClose}
-      title={isDelete ? 'تأكيد الحذف (موافقة المدير مطلوبة)' : 'إذن التعديل (موافقة المدير مطلوبة)'}
+      title={
+        isClockOut
+          ? 'طلب إذن تسجيل انصراف (موافقة المدير مطلوبة)'
+          : isDelete
+          ? 'تأكيد الحذف (موافقة المدير مطلوبة)'
+          : 'إذن التعديل (موافقة المدير مطلوبة)'
+      }
       maxWidth="max-w-md"
+      zIndex="z-[70]"
     >
       <div className="space-y-4">
         {/* Header Banner */}
         <div className={`p-4 rounded-2xl border flex items-start gap-3 ${
-          isDelete ? 'bg-rose-50 border-rose-200 text-rose-900' : 'bg-amber-50 border-amber-200 text-amber-900'
+          isDelete
+            ? 'bg-rose-50 border-rose-200 text-rose-900'
+            : isClockOut
+            ? 'bg-indigo-50 border-indigo-200 text-indigo-900'
+            : 'bg-amber-50 border-amber-200 text-amber-900'
         }`}>
-          <ShieldAlert className={`w-5 h-5 shrink-0 mt-0.5 ${isDelete ? 'text-rose-600' : 'text-amber-600'}`} />
+          <ShieldAlert className={`w-5 h-5 shrink-0 mt-0.5 ${
+            isDelete ? 'text-rose-600' : isClockOut ? 'text-indigo-600' : 'text-amber-600'
+          }`} />
           <div className="text-xs">
             <div className="font-bold text-sm mb-1">
-              {isDelete ? 'طلب إذن حذف عنصر' : 'طلب إذن تعديل بيانات'}
+              {isClockOut ? 'طلب إذن تسجيل انصراف من الدوام' : isDelete ? 'طلب إذن حذف عنصر' : 'طلب إذن تعديل بيانات'}
             </div>
             <div>
-              العنصر المستهدف: <strong className="font-bold underline">{resourceTitle || resourceName}</strong>
+              {isClockOut ? 'الموظف / الإجراء:' : 'العنصر المستهدف:'}{' '}
+              <strong className="font-bold underline">{resourceTitle || resourceName}</strong>
             </div>
             <p className="text-[11px] mt-1 opacity-80">
-              لحماية البيانات ودقة الحسابات، يتطلب هذا الإجراء موافقة واعتماد المدير العام.
+              {isClockOut
+                ? 'يتطلب تسجيل الانصراف موافقة واعتماد المدير العام أولاً قبل مسح البصمة والتقاط الصورة، حتى في موعد الانصراف الرسمي.'
+                : 'لحماية البيانات ودقة الحسابات، يتطلب هذا الإجراء موافقة واعتماد المدير العام.'}
             </p>
           </div>
         </div>
@@ -205,13 +251,17 @@ export default function ManagerActionModal({
               <form onSubmit={handleSendRequest} className="space-y-3">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">
-                    سبب {isDelete ? 'الحذف' : 'التعديل'} (اختياري)
+                    سبب {isClockOut ? 'الانصراف' : isDelete ? 'الحذف' : 'التعديل'} (اختياري)
                   </label>
                   <input
                     type="text"
                     value={reason}
                     onChange={(e) => setReason(e.target.value)}
-                    placeholder="مثال: تصحيح خطأ إملائي، تصحيح سعر متفق عليه..."
+                    placeholder={
+                      isClockOut
+                        ? 'مثال: انتهاء موعد الدوام الرسمي، ظرف طارئ، إنهاء كافة المهام...'
+                        : 'مثال: تصحيح خطأ إملائي، تصحيح سعر متفق عليه...'
+                    }
                     className="w-full px-3 py-2 text-xs rounded-xl border border-slate-200 focus:outline-hidden focus:border-indigo-600"
                   />
                 </div>

@@ -5,6 +5,8 @@ import {
 } from 'lucide-react';
 import { api, socket } from '../services/api';
 import { verifyBiometricFingerprint } from '../utils/biometrics';
+import ManagerActionModal from './ManagerActionModal';
+import { useActionGuard } from '../utils/actionGuard';
 
 export default function ShiftEndPromptModal({
   user,
@@ -12,6 +14,8 @@ export default function ShiftEndPromptModal({
   onClockOutSuccess,
   onOvertimeApproved
 }) {
+  const { guardModal, runGuardedAction, closeGuardModal } = useActionGuard();
+  const [clockOutToken, setClockOutToken] = useState(null);
   const [view, setView] = useState('choice'); // 'choice' | 'clock_out' | 'request_overtime' | 'waiting'
   const [reason, setReason] = useState('');
   const [loading, setLoading] = useState(false);
@@ -93,6 +97,28 @@ export default function ShiftEndPromptModal({
     setCameraActive(false);
   };
 
+  // Step 0: Require manager approval before starting biometric clock-out
+  const handleStartClockOut = () => {
+    setError('');
+    const existingToken = clockOutToken || todayData?.approved_clock_out_token;
+    if (user?.role !== 'admin' && !existingToken) {
+      runGuardedAction({
+        actionType: 'clock_out',
+        resourceName: 'attendance_clock_out',
+        resourceId: String(todayData?.record?.id || user?.id || ''),
+        resourceTitle: `تسجيل انصراف (${user?.name || 'موظف'})`,
+        onAuthorized: (token) => {
+          setClockOutToken(token);
+          setView('clock_out');
+          setClockOutStep('fingerprint');
+        }
+      });
+      return;
+    }
+    setView('clock_out');
+    setClockOutStep('fingerprint');
+  };
+
   // Step 1: Verify Fingerprint
   const handleVerifyFingerprintClockOut = async () => {
     setLoading(true);
@@ -130,6 +156,7 @@ export default function ShiftEndPromptModal({
         method: 'fingerprint_photo',
         photo,
         credential: savedCredential,
+        action_token: clockOutToken || todayData?.approved_clock_out_token || undefined,
         notes: 'تسجيل انصراف بيومتري مؤكد: بصمة إصبع + صورة لايف'
       });
 
@@ -214,7 +241,7 @@ export default function ShiftEndPromptModal({
             <div className="space-y-3 pt-2">
               <button
                 type="button"
-                onClick={() => { setView('clock_out'); setClockOutStep('fingerprint'); }}
+                onClick={handleStartClockOut}
                 className="w-full p-4 rounded-2xl bg-slate-900 hover:bg-black dark:bg-slate-800 dark:hover:bg-slate-700 text-white flex items-center justify-between text-right shadow-lg transition-all cursor-pointer group"
               >
                 <div className="flex items-center gap-3">
@@ -222,8 +249,8 @@ export default function ShiftEndPromptModal({
                     <LogOut className="w-5 h-5" />
                   </div>
                   <div>
-                    <div className="text-xs font-black">تسجيل الانصراف (بصمة + صورة لايف)</div>
-                    <div className="text-[11px] text-slate-400">إنهاء الدوام وقفل الحساب حتى الغد</div>
+                    <div className="text-xs font-black">تسجيل الانصراف (إذن المدير + بصمة + صورة)</div>
+                    <div className="text-[11px] text-slate-400">طلب موافقة المدير أولاً ثم تأكيد الانصراف وقفل الحساب</div>
                   </div>
                 </div>
                 <span className="text-slate-400 group-hover:text-white text-xs font-bold font-mono">←</span>
@@ -486,11 +513,11 @@ export default function ShiftEndPromptModal({
                 </p>
                 <button
                   type="button"
-                  onClick={() => { setView('clock_out'); setClockOutStep('fingerprint'); }}
+                  onClick={handleStartClockOut}
                   className="w-full py-3 px-4 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-black shadow-lg shadow-rose-600/30 flex items-center justify-center gap-2 cursor-pointer"
                 >
                   <LogOut className="w-4 h-4" />
-                  <span>تسجيل الانصراف بالبصمة الآن</span>
+                  <span>طلب إذن الانصراف وتسجيل البصمة</span>
                 </button>
               </div>
             ) : (
@@ -506,11 +533,11 @@ export default function ShiftEndPromptModal({
                 <div className="pt-2">
                   <button
                     type="button"
-                    onClick={() => { setView('clock_out'); setClockOutStep('fingerprint'); }}
+                    onClick={handleStartClockOut}
                     className="text-xs text-slate-500 hover:text-rose-600 dark:text-slate-400 font-bold inline-flex items-center gap-1 cursor-pointer"
                   >
                     <LogOut className="w-3.5 h-3.5" />
-                    <span>تغيير الرأي وتسجيل الانصراف الآن</span>
+                    <span>تغيير الرأي وطلب إذن الانصراف الآن</span>
                   </button>
                 </div>
               </div>
@@ -519,6 +546,16 @@ export default function ShiftEndPromptModal({
         )}
 
       </div>
+
+      <ManagerActionModal
+        isOpen={guardModal.isOpen}
+        onClose={closeGuardModal}
+        actionType={guardModal.actionType}
+        resourceName={guardModal.resourceName}
+        resourceId={guardModal.resourceId}
+        resourceTitle={guardModal.resourceTitle}
+        onAuthorized={guardModal.onAuthorized}
+      />
     </div>
   );
 }

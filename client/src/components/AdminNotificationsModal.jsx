@@ -422,6 +422,10 @@ export default function AdminNotificationsModal({ isOpen, onClose, setActiveTab 
                         <span>
                           {req.action_type === 'sell_reserved_stock' 
                             ? 'طلب إذن بيع مخزون محجوز' 
+                            : req.action_type === 'clock_out'
+                            ? 'طلب إذن تسجيل انصراف'
+                            : req.action_type === 'cash_transfer'
+                            ? 'طلب تحويل خزنة/درج'
                             : `طلب إذن ${req.action_type === 'delete' ? 'حذف' : 'تعديل'}`}
                         </span>
                         <span className="text-[10px] bg-amber-200 text-amber-900 px-2 py-0.5 rounded-full font-bold">

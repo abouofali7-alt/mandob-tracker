@@ -41,7 +41,7 @@ router.get('/summary', verifyToken, requireAdmin, async (req, res) => {
       SELECT * FROM manager_action_requests 
       WHERE status = 'pending'
         AND (
-          action_type IN ('edit', 'delete', 'sell_reserved_stock', 'cash_transfer')
+          action_type IN ('edit', 'delete', 'sell_reserved_stock', 'cash_transfer', 'clock_out')
           OR action_type NOT IN ('discount', 'rep_expense', 'leave', 'overtime', 'advance')
         )
       ORDER BY id DESC

@@ -133,6 +133,17 @@ router.get('/today', verifyToken, async (req, res) => {
       ORDER BY id DESC LIMIT 1
     `, [userId, empId, dateStr]);
 
+    let approvedClockOut = null;
+    if (userRole !== 'admin' && record && record.clock_in && !record.clock_out) {
+      approvedClockOut = await db.getAsync(`
+        SELECT id, token, resolved_at FROM manager_action_requests
+        WHERE user_id = ? AND action_type = 'clock_out' AND status = 'approved'
+          AND token IS NOT NULL
+          AND datetime(resolved_at, '+30 minutes') >= datetime('now')
+        ORDER BY id DESC LIMIT 1
+      `, [userId]);
+    }
+
     const startMins = timeToMinutes(userStartTime);
     const endMins = timeToMinutes(userEndTime);
     const currentMins = timeToMinutes(timeStr);
@@ -204,6 +215,8 @@ router.get('/today', verifyToken, async (req, res) => {
       requires_shift_end_action,
       active_overtime: activeOvertime || null,
       pending_overtime: pendingOvertime || null,
+      requires_clock_out_approval: userRole !== 'admin',
+      approved_clock_out_token: approvedClockOut?.token || null,
       user_biometrics: {
         has_face: !!facePhoto,
         has_fingerprint: !!(fingerprintCred || credentialIds.length > 0),
@@ -518,6 +531,28 @@ router.post('/clock-out', verifyToken, async (req, res) => {
         success: false,
         message: `تم تسجيل الانصراف مسبقاً في تمام الساعة ${existing.clock_out.includes(' ') ? existing.clock_out.split(' ')[1] : existing.clock_out}`
       });
+    }
+
+    // Require explicit Manager Approval before ANY non-admin employee can clock out (even at/after shift end)
+    if (user.role !== 'admin') {
+      const actionToken = req.headers['x-action-token'] || req.body?.action_token || req.query?.action_token;
+      let approvedClockOutReq = null;
+      if (actionToken) {
+        approvedClockOutReq = await db.getAsync(
+          `SELECT * FROM manager_action_requests
+           WHERE token = ? AND user_id = ? AND action_type = 'clock_out' AND status = 'approved'
+             AND datetime(resolved_at, '+30 minutes') >= datetime('now')
+           ORDER BY id DESC LIMIT 1`,
+          [actionToken, userId]
+        );
+      }
+      if (!approvedClockOutReq) {
+        return res.status(403).json({
+          success: false,
+          require_manager_approval: true,
+          message: 'يتطلب تسجيل الانصراف موافقة مسبقة من المدير العام أولاً، حتى في موعد الانصراف الرسمي.'
+        });
+      }
     }
 
     // Fetch shift settings

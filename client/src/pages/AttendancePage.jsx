@@ -8,11 +8,15 @@ import {
 import { api, socket } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import Modal from '../components/Modal';
+import ManagerActionModal from '../components/ManagerActionModal';
+import { useActionGuard } from '../utils/actionGuard';
 import { verifyBiometricFingerprint, enrollDeviceBiometricFingerprint } from '../utils/biometrics';
 
 export default function AttendancePage() {
   const { user, refreshUser, setLockStatus } = useAuth();
   const isAdmin = user?.role === 'admin';
+  const { guardModal, runGuardedAction, closeGuardModal } = useActionGuard();
+  const [clockOutToken, setClockOutToken] = useState(null);
 
   // Live Clock State
   const [currentTime, setCurrentTime] = useState(new Date());
@@ -185,7 +189,7 @@ export default function AttendancePage() {
     }
   };
 
-  const handleStartAttendanceFlow = async (action) => {
+  const proceedAttendanceFlow = async (action) => {
     setActionFeedback(null);
     setLoading(true);
     try {
@@ -201,6 +205,26 @@ export default function AttendancePage() {
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleStartAttendanceFlow = async (action) => {
+    if (action === 'clock-out' && !isAdmin) {
+      const existingToken = clockOutToken || todayData?.approved_clock_out_token;
+      if (!existingToken) {
+        runGuardedAction({
+          actionType: 'clock_out',
+          resourceName: 'attendance_clock_out',
+          resourceId: String(todayData?.record?.id || user?.id || ''),
+          resourceTitle: `تسجيل انصراف (${user?.name || 'موظف'})`,
+          onAuthorized: (token) => {
+            setClockOutToken(token);
+            proceedAttendanceFlow('clock-out');
+          }
+        });
+        return;
+      }
+    }
+    await proceedAttendanceFlow(action);
   };
 
   const handleCloseCameraModal = () => {
@@ -228,7 +252,8 @@ export default function AttendancePage() {
         photo: photoBase64,
         latitude: userLocation?.lat || null,
         longitude: userLocation?.lng || null,
-        notes: cameraAction === 'clock-in' ? 'تسجيل حضور مؤكد: بصمة إصبع + صورة لايف' : 'تسجيل انصراف مؤكد: بصمة إصبع + صورة لايف'
+        notes: cameraAction === 'clock-in' ? 'تسجيل حضور مؤكد: بصمة إصبع + صورة لايف' : 'تسجيل انصراف مؤكد: بصمة إصبع + صورة لايف',
+        ...(cameraAction === 'clock-out' ? { action_token: clockOutToken || todayData?.approved_clock_out_token || undefined } : {})
       };
 
       if (cameraAction === 'clock-in') {
@@ -1135,6 +1160,16 @@ export default function AttendancePage() {
 
         </form>
       </Modal>
+
+      <ManagerActionModal
+        isOpen={guardModal.isOpen}
+        onClose={closeGuardModal}
+        actionType={guardModal.actionType}
+        resourceName={guardModal.resourceName}
+        resourceId={guardModal.resourceId}
+        resourceTitle={guardModal.resourceTitle}
+        onAuthorized={guardModal.onAuthorized}
+      />
 
     </div>
   );

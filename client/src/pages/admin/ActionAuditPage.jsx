@@ -325,6 +325,13 @@ export default function ActionAuditPage() {
             <span>بيع مخزون محجوز</span>
           </span>
         );
+      case 'clock_out':
+        return (
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-black bg-indigo-50 text-indigo-800 border border-indigo-300">
+            <Clock className="w-3.5 h-3.5 text-indigo-600" />
+            <span>إذن تسجيل انصراف</span>
+          </span>
+        );
       default:
         return (
           <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs font-bold bg-slate-100 text-slate-700 border border-slate-200">
@@ -383,6 +390,7 @@ export default function ActionAuditPage() {
     { id: 'edit', label: 'حركات التعديل', count: stats.edit_count || 0, icon: Edit3, color: 'text-blue-600' },
     { id: 'delete', label: 'حركات الحذف', count: stats.delete_count || 0, icon: Trash2, color: 'text-rose-600' },
     { id: 'sell_reserved_stock', label: 'بيع مخزون محجوز', count: stats.reserved_stock_count || 0, icon: AlertTriangle, color: 'text-orange-600' },
+    { id: 'clock_out', label: 'إذن انصراف', count: stats.clock_out_count || 0, icon: Clock, color: 'text-indigo-600' },
   ];
 
   return (
@@ -580,6 +588,7 @@ export default function ActionAuditPage() {
               <option value="edit">✏️ حركات التعديل</option>
               <option value="delete">🗑️ حركات الحذف</option>
               <option value="sell_reserved_stock">⚠️ بيع مخزون محجوز</option>
+              <option value="clock_out">🚪 إذن تسجيل انصراف</option>
             </select>
           </div>
 

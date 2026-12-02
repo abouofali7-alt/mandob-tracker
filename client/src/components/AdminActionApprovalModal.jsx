@@ -62,27 +62,39 @@ export default function AdminActionApprovalModal() {
   if (!currentReq) return null;
 
   const isDelete = currentReq.action_type === 'delete';
+  const isClockOut = currentReq.action_type === 'clock_out';
 
   return (
     <Modal
       isOpen={Boolean(currentReq)}
       onClose={() => setCurrentReq(null)}
-      title="طلب إذن عاجل من موظف (موافقة المدير)"
+      title={isClockOut ? 'طلب إذن انصراف عاجل من موظف (موافقة المدير)' : 'طلب إذن عاجل من موظف (موافقة المدير)'}
       maxWidth="max-w-md"
+      zIndex="z-[70]"
     >
       <div className="space-y-4">
         {/* Banner */}
         <div className={`p-4 rounded-2xl border flex items-start gap-3 ${
-          isDelete ? 'bg-rose-50 border-rose-200 text-rose-900' : 'bg-amber-50 border-amber-200 text-amber-900'
+          isDelete
+            ? 'bg-rose-50 border-rose-200 text-rose-900'
+            : isClockOut
+            ? 'bg-indigo-50 border-indigo-200 text-indigo-900'
+            : 'bg-amber-50 border-amber-200 text-amber-900'
         }`}>
           <div className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
-            isDelete ? 'bg-rose-100 text-rose-700' : 'bg-amber-100 text-amber-700'
+            isDelete
+              ? 'bg-rose-100 text-rose-700'
+              : isClockOut
+              ? 'bg-indigo-100 text-indigo-700'
+              : 'bg-amber-100 text-amber-700'
           }`}>
-            {isDelete ? <Trash2 className="w-5 h-5" /> : <Edit className="w-5 h-5" />}
+            {isDelete ? <Trash2 className="w-5 h-5" /> : isClockOut ? <Clock className="w-5 h-5" /> : <Edit className="w-5 h-5" />}
           </div>
           <div>
             <div className="font-bold text-sm">
-              طلب {isDelete ? 'حذف' : 'تعديل'}: {currentReq.resource_title || currentReq.resource_name}
+              {isClockOut
+                ? `طلب إذن تسجيل انصراف: ${currentReq.resource_title || currentReq.user_name}`
+                : `طلب ${isDelete ? 'حذف' : 'تعديل'}: ${currentReq.resource_title || currentReq.resource_name}`}
             </div>
             <div className="text-xs mt-1 flex items-center gap-1.5 opacity-90">
               <User className="w-3.5 h-3.5" />
@@ -100,7 +112,9 @@ export default function AdminActionApprovalModal() {
         )}
 
         <div className="text-center text-xs text-slate-500 py-1">
-          هل توافق على منح الإذن لهذا الموظف لتنفيذ عملية {isDelete ? 'الحذف' : 'التعديل'}؟
+          {isClockOut
+            ? 'هل توافق على منح الإذن لهذا الموظف لتسجيل الانصراف الآن؟'
+            : `هل توافق على منح الإذن لهذا الموظف لتنفيذ عملية ${isDelete ? 'الحذف' : 'التعديل'}؟`}
         </div>
 
         {/* Action Buttons */}
