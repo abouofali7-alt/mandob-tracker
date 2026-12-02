@@ -26,11 +26,11 @@ router.get('/summary', verifyToken, requireAdmin, async (req, res) => {
       ORDER BY total_reserved DESC
     `);
 
-    // 2. Low Stock Alerts (Stock <= min_stock or <= 5, physical products only)
+    // 2. Low Stock Alerts (Stock <= min_stock or <= 5, all active non-bundle items)
     const lowStockAlerts = await db.allAsync(`
-      SELECT id, code, name, stock_quantity, COALESCE(min_stock, 5) as min_stock, unit_price
+      SELECT id, code, name, item_type, stock_quantity, COALESCE(min_stock, 5) as min_stock, unit_price
       FROM products
-      WHERE (item_type = 'product' OR item_type IS NULL)
+      WHERE (item_type IS NULL OR item_type != 'bundle')
         AND (status = 'active' OR status IS NULL)
         AND stock_quantity <= COALESCE(min_stock, 5)
       ORDER BY stock_quantity ASC
