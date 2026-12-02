@@ -41,6 +41,7 @@ function lazyWithRetry(importFn) {
 const AttendancePage = lazyWithRetry(() => import('./pages/AttendancePage'));
 const LeaveRequestsPage = lazyWithRetry(() => import('./pages/LeaveRequestsPage'));
 const AdvanceRequestsPage = lazyWithRetry(() => import('./pages/AdvanceRequestsPage'));
+const MyAccountPage = lazyWithRetry(() => import('./pages/MyAccountPage'));
 
 // Admin Pages (Lazy Loaded for Instant Performance)
 const AdminDashboard = lazyWithRetry(() => import('./pages/admin/AdminDashboard'));
@@ -288,6 +289,11 @@ function MainApp() {
                     <AdvanceRequestsPage />
                   </ErrorBoundary>
                 )}
+                {adminTab === 'my-payroll' && (
+                  <ErrorBoundary>
+                    <MyAccountPage />
+                  </ErrorBoundary>
+                )}
                 {adminTab === 'sales' && (
                   <ErrorBoundary>
                     <SalesPage />
@@ -436,6 +442,11 @@ function MainApp() {
                 {repTab === 'advance-requests' && (
                   <ErrorBoundary>
                     <AdvanceRequestsPage />
+                  </ErrorBoundary>
+                )}
+                {repTab === 'my-payroll' && (
+                  <ErrorBoundary>
+                    <MyAccountPage />
                   </ErrorBoundary>
                 )}
               </>

@@ -374,6 +374,252 @@ router.put('/leaves/:leaveId/respond', verifyToken, requireAdmin, async (req, re
   }
 });
 
+// -------------------------------------------------------------
+// Self-Service Employee Personal Account, Payroll & Notifications
+// -------------------------------------------------------------
+router.get('/my-account/statement', verifyToken, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const user = await db.getAsync('SELECT * FROM users WHERE id = ?', [userId]);
+    const emp = await getOrCreateEmployeeForUser(user);
+    if (!emp) {
+      return res.status(404).json({ success: false, message: 'لم يتم العثور على ملف موظف مرتبط بهذا الحساب' });
+    }
+
+    const month = req.query.month !== undefined ? req.query.month : new Date().toISOString().slice(0, 7);
+    const isAllMonths = !month || month === 'all';
+
+    // 1. Commissions (including approved overtime rewards)
+    let commClause = 'WHERE employee_id = ?';
+    const commParams = [emp.id];
+    if (!isAllMonths) {
+      commClause += " AND strftime('%Y-%m', created_at) = ?";
+      commParams.push(month);
+    }
+    const commissions = await db.allAsync(`
+      SELECT * FROM employee_commissions
+      ${commClause}
+      ORDER BY created_at DESC, id DESC
+    `, commParams);
+
+    // 2. Disbursed Advances (السلف المعتمدة والمصروفة)
+    let advClause = 'WHERE employee_id = ?';
+    const advParams = [emp.id];
+    if (!isAllMonths) {
+      advClause += " AND strftime('%Y-%m', advance_date) = ?";
+      advParams.push(month);
+    }
+    const advances = await db.allAsync(`
+      SELECT * FROM employee_advances
+      ${advClause}
+      ORDER BY advance_date DESC, id DESC
+    `, advParams);
+
+    // 2.1 Advance Requests (طلبات السلف)
+    let advanceRequests = [];
+    try {
+      let reqClause = 'WHERE (user_id = ? OR employee_id = ?)';
+      const reqParams = [userId, emp.id];
+      if (!isAllMonths) {
+        reqClause += " AND strftime('%Y-%m', created_at) = ?";
+        reqParams.push(month);
+      }
+      advanceRequests = await db.allAsync(`
+        SELECT * FROM employee_advance_requests
+        ${reqClause}
+        ORDER BY id DESC
+      `, reqParams);
+    } catch (e) {}
+
+    // 3. Deductions & Penalties (الخصومات وأسبابها)
+    let dedClause = 'WHERE employee_id = ?';
+    const dedParams = [emp.id];
+    if (!isAllMonths) {
+      dedClause += " AND strftime('%Y-%m', deduction_date) = ?";
+      dedParams.push(month);
+    }
+    const deductions = await db.allAsync(`
+      SELECT * FROM employee_deductions
+      ${dedClause}
+      ORDER BY deduction_date DESC, id DESC
+    `, dedParams);
+
+    const unseenRow = await db.getAsync(`
+      SELECT COUNT(*) as count
+      FROM employee_deductions
+      WHERE employee_id = ? AND (is_notified_seen = 0 OR is_notified_seen IS NULL)
+    `, [emp.id]);
+
+    // 4. Leaves & Balance (الإجازات ورصيدها)
+    let leavesClause = 'WHERE (employee_id = ? OR user_id = ?)';
+    const leavesParams = [emp.id, userId];
+    if (!isAllMonths) {
+      leavesClause += " AND (strftime('%Y-%m', start_date) = ? OR strftime('%Y-%m', end_date) = ?)";
+      leavesParams.push(month, month);
+    }
+    const leaves = await db.allAsync(`
+      SELECT el.*, u.name as reviewer_name
+      FROM employee_leaves el
+      LEFT JOIN users u ON el.reviewed_by = u.id
+      ${leavesClause}
+      ORDER BY el.start_date DESC, el.id DESC
+    `, leavesParams);
+
+    const leavesYearRes = await db.getAsync(`
+      SELECT COALESCE(SUM(days_count), 0) as taken
+      FROM employee_leaves
+      WHERE (employee_id = ? OR user_id = ?) AND status = 'approved' AND strftime('%Y', start_date) = strftime('%Y', 'now')
+    `, [emp.id, userId]);
+
+    const allowedLeaves = Number(emp.allowed_leave_days) || 21;
+    const usedLeaves = Number(leavesYearRes?.taken || 0);
+
+    // 5. Salary Settlements History & Current Month Settlement (تقفيلات المرتب)
+    const settlements = await db.allAsync(`
+      SELECT * FROM employee_salary_settlements
+      WHERE employee_id = ?
+      ORDER BY month DESC, id DESC
+    `, [emp.id]);
+
+    const currentMonthSettlements = isAllMonths
+      ? settlements
+      : settlements.filter(s => s.month === month);
+
+    const totalCommissions = commissions.reduce((sum, c) => sum + (Number(c.commission_amount) || 0), 0);
+    const totalAdvances = advances.reduce((sum, a) => sum + (Number(a.amount) || 0), 0);
+    const totalDeductions = deductions.reduce((sum, d) => sum + (Number(d.amount) || 0), 0);
+    const basicSalary = emp.salary_type === 'commission' ? 0 : Number(emp.basic_salary || 0);
+    const totalGross = basicSalary + totalCommissions;
+    const totalPayable = Math.max(0, totalGross - totalAdvances - totalDeductions);
+    const totalSettledPaid = currentMonthSettlements.reduce((sum, s) => sum + (Number(s.paid_amount) || 0), 0);
+
+    res.json({
+      success: true,
+      employee: {
+        id: emp.id,
+        code: emp.code,
+        name: emp.name,
+        phone: emp.phone,
+        job_title: emp.job_title,
+        salary_type: emp.salary_type,
+        basic_salary: Number(emp.basic_salary || 0),
+        allowed_leave_days: allowedLeaves,
+        status: emp.status,
+        work_start_time: user?.work_start_time || null,
+        work_end_time: user?.work_end_time || null
+      },
+      period: { month: isAllMonths ? 'all' : month },
+      summary: {
+        basic_salary: basicSalary,
+        total_commissions: totalCommissions,
+        total_gross: totalGross,
+        total_advances: totalAdvances,
+        total_deductions: totalDeductions,
+        total_payable: totalPayable,
+        total_settled_paid: totalSettledPaid,
+        is_month_settled: currentMonthSettlements.length > 0,
+        commissions_count: commissions.length,
+        advances_count: advances.length,
+        deductions_count: deductions.length,
+        leaves_count: leaves.length
+      },
+      leave_balance: {
+        allowed_days: allowedLeaves,
+        used_days: usedLeaves,
+        remaining_days: Math.max(0, allowedLeaves - usedLeaves)
+      },
+      unseen_deductions_count: Number(unseenRow?.count || 0),
+      commissions,
+      advances,
+      advance_requests: advanceRequests,
+      deductions,
+      leaves,
+      settlements,
+      current_month_settlements: currentMonthSettlements
+    });
+  } catch (error) {
+    console.error('Error fetching my employee statement:', error);
+    res.status(500).json({ success: false, message: 'خطأ في جلب تفاصيل حسابك: ' + error.message });
+  }
+});
+
+router.get('/my-account/notifications', verifyToken, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const user = await db.getAsync('SELECT * FROM users WHERE id = ?', [userId]);
+    const emp = await getOrCreateEmployeeForUser(user);
+    if (!emp) {
+      return res.json({ success: true, unseen_count: 0, unseen_deductions: [], recent_deductions: [] });
+    }
+
+    const unseenDeductions = await db.allAsync(`
+      SELECT * FROM employee_deductions
+      WHERE employee_id = ? AND (is_notified_seen = 0 OR is_notified_seen IS NULL)
+      ORDER BY deduction_date DESC, id DESC
+    `, [emp.id]);
+
+    const recentDeductions = await db.allAsync(`
+      SELECT * FROM employee_deductions
+      WHERE employee_id = ?
+      ORDER BY deduction_date DESC, id DESC
+      LIMIT 25
+    `, [emp.id]);
+
+    res.json({
+      success: true,
+      employee_id: emp.id,
+      unseen_count: unseenDeductions.length,
+      unseen_deductions: unseenDeductions,
+      recent_deductions: recentDeductions
+    });
+  } catch (error) {
+    console.error('Error fetching employee deduction notifications:', error);
+    res.status(500).json({ success: false, message: 'خطأ في جلب إشعارات الخصومات' });
+  }
+});
+
+router.post('/my-account/notifications/mark-seen', verifyToken, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const user = await db.getAsync('SELECT * FROM users WHERE id = ?', [userId]);
+    const emp = await getOrCreateEmployeeForUser(user);
+    if (!emp) {
+      return res.json({ success: true, updated: 0 });
+    }
+
+    const { deduction_ids } = req.body || {};
+    if (Array.isArray(deduction_ids) && deduction_ids.length > 0) {
+      const cleanIds = deduction_ids.map(n => Number(n)).filter(n => !isNaN(n) && n > 0);
+      if (cleanIds.length > 0) {
+        const placeholders = cleanIds.map(() => '?').join(',');
+        await db.runAsync(
+          `UPDATE employee_deductions
+           SET is_notified_seen = 1, notified_seen_at = CURRENT_TIMESTAMP
+           WHERE employee_id = ? AND id IN (${placeholders})`,
+          [emp.id, ...cleanIds]
+        );
+      }
+    } else {
+      await db.runAsync(
+        `UPDATE employee_deductions
+         SET is_notified_seen = 1, notified_seen_at = CURRENT_TIMESTAMP
+         WHERE employee_id = ? AND (is_notified_seen = 0 OR is_notified_seen IS NULL)`,
+        [emp.id]
+      );
+    }
+
+    const io = req.app.get('io');
+    if (io) {
+      io.emit('employee-deduction-seen', { employee_id: emp.id, user_id: userId });
+    }
+
+    res.json({ success: true, message: 'تم تأكيد الاطلاع على إشعارات الخصومات' });
+  } catch (error) {
+    console.error('Error marking deduction notifications as seen:', error);
+    res.status(500).json({ success: false, message: 'خطأ في تحديث حالة الإشعارات' });
+  }
+});
+
 // GET /api/employees/:id - Get single employee details
 router.get('/:id', verifyToken, requireAdmin, async (req, res) => {
   try {
@@ -1278,6 +1524,20 @@ router.post('/:id/deductions', verifyToken, requireAdmin, async (req, res) => {
     ]);
 
     const deduction = await db.getAsync('SELECT * FROM employee_deductions WHERE id = ?', [result.lastID]);
+
+    const linkedUsers = await db.allAsync(
+      'SELECT id FROM users WHERE employee_id = ? OR name = ?',
+      [id, employee.name]
+    );
+    const io = req.app.get('io');
+    if (io) {
+      io.emit('employee-deduction-added', {
+        employee_id: Number(id),
+        employee_name: employee.name,
+        user_ids: linkedUsers.map(u => u.id),
+        deduction
+      });
+    }
 
     res.status(201).json({
       success: true,

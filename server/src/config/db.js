@@ -917,10 +917,19 @@ async function initDB() {
       amount REAL NOT NULL,
       reason TEXT NOT NULL,
       notes TEXT,
+      is_notified_seen INTEGER DEFAULT 0,
+      notified_seen_at DATETIME,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       FOREIGN KEY (employee_id) REFERENCES employees(id)
     );
   `);
+
+  try {
+    await db.runAsync("ALTER TABLE employee_deductions ADD COLUMN is_notified_seen INTEGER DEFAULT 0");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE employee_deductions ADD COLUMN notified_seen_at DATETIME");
+  } catch (e) {}
 
   // Leaves & Vacations (الإجازات)
   await db.runAsync(`

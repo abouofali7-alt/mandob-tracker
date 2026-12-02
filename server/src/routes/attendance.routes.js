@@ -379,7 +379,7 @@ router.post('/clock-in', verifyToken, async (req, res) => {
 
       if (emp && lateDeductionAmount > 0) {
         try {
-          await db.runAsync(`
+          const dedIns = await db.runAsync(`
             INSERT INTO employee_deductions (
               employee_id, deduction_date, deduction_type, days_deducted, amount, reason, notes
             ) VALUES (?, ?, 'late_arrival', ?, ?, ?, ?)
@@ -391,6 +391,16 @@ router.post('/clock-in', verifyToken, async (req, res) => {
             `خصم تأخير عن الحضور (${lateMinutes} دقيقة) - موعد الحضور الرسمي ${effectiveStartTime}`,
             `تسجيل حضور بيومتري الساعة ${timeStr} بتأخير ${lateMinutes} دقيقة`
           ]);
+          const createdDed = await db.getAsync('SELECT * FROM employee_deductions WHERE id = ?', [dedIns.lastID]);
+          const io = req.app.get('io');
+          if (io && createdDed) {
+            io.emit('employee-deduction-added', {
+              employee_id: emp.id,
+              employee_name: emp.name,
+              user_ids: [userId],
+              deduction: createdDed
+            });
+          }
         } catch (e) {
           console.error('Error auto-inserting late deduction:', e);
         }

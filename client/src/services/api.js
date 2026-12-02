@@ -687,6 +687,12 @@ export const api = {
     method: 'DELETE'
   }),
   getEmployeeStatement: (id, query = '') => apiFetch(`/api/employees/${id}/statement${query}`),
+  getMyPayrollStatement: (query = '') => apiFetch(`/api/employees/my-account/statement${query}`, { bypassCache: true }),
+  getMyDeductionNotifications: () => apiFetch('/api/employees/my-account/notifications', { bypassCache: true }),
+  markMyDeductionNotificationsSeen: (deduction_ids = null) => apiFetch('/api/employees/my-account/notifications/mark-seen', {
+    method: 'POST',
+    body: JSON.stringify(deduction_ids ? { deduction_ids } : {})
+  }),
 
   // Employee Advances (السلف)
   getEmployeeAdvances: (id, query = '') => apiFetch(`/api/employees/${id}/advances${query}`),

@@ -3,6 +3,7 @@ import { useAuth } from '../context/AuthContext';
 import { api, socket } from '../services/api';
 import SidebarReorderModal from './SidebarReorderModal';
 import AdminNotificationsModal from './AdminNotificationsModal';
+import EmployeeNotificationsModal from './EmployeeNotificationsModal';
 import { 
   UserCheck, QrCode, Truck, Package, Users, MapPin, Navigation, FileCheck, 
   LogOut, Bell, BarChart3, ReceiptText, Radio, Settings, 
@@ -11,7 +12,7 @@ import {
   Boxes, Scale, Landmark, Undo2, ArrowUpDown, Check, GripVertical,
   Fingerprint, CalendarDays, TrendingDown, Fuel, Barcode, Tag,
   Sun, Moon, ShoppingBasket, FolderPlus, Folder, Plus, Trash2, ChevronDown, ChevronRight, Edit3,
-  HandCoins, Coins
+  HandCoins, Coins, Wallet
 } from 'lucide-react';
 import { toggleSystemTheme } from '../utils/themeAndFont';
 
@@ -28,6 +29,7 @@ const ADMIN_TABS = [
   { id: 'attendance', label: 'الحضور والانصراف والبصمة', icon: Fingerprint, badge: 'دوام', highlight: true },
   { id: 'leave-requests', label: 'طلبات الإجازة', icon: CalendarDays, badge: 'إجازات' },
   { id: 'advance-requests', label: 'طلب سلفة مالية', icon: HandCoins, badge: 'سلف', highlight: true },
+  { id: 'my-payroll', label: 'حسابي وراتبي والخصومات', icon: Wallet, badge: 'راتبي', highlight: true },
   { id: 'sales', label: 'نقطة البيع (كاشير)', icon: ShoppingCart, badge: 'جديد', highlight: true },
   { id: 'returns', label: 'مرتجع المبيعات', icon: RotateCcw, badge: 'جديد' },
   { id: 'all-invoices', label: 'سجل الفواتير والحركات', icon: Receipt, badge: 'شامل' },
@@ -61,6 +63,7 @@ const REP_TABS = [
   { id: 'attendance', label: 'تسجيل الحضور والانصراف', icon: Fingerprint, badge: 'دوام', highlight: true },
   { id: 'leave-requests', label: 'طلبات الإجازة', icon: CalendarDays },
   { id: 'advance-requests', label: 'طلب سلفة مالية', icon: HandCoins, badge: 'سلف', highlight: true },
+  { id: 'my-payroll', label: 'حسابي وراتبي والخصومات', icon: Wallet, badge: 'راتبي', highlight: true },
   { id: 'rep-scanner', label: 'مسح باركود جهاز', icon: QrCode, badge: 'جديد', highlight: true },
   { id: 'rep-invoice', label: 'إصدار فاتورة بيع', icon: ReceiptText, badge: 'سريع' },
   { id: 'rep-expenses', label: 'طلب مصروف انتقال / وقود', icon: Fuel, badge: 'مصروفات', highlight: true },
@@ -153,6 +156,8 @@ export default function Sidebar({ activeTab, setActiveTab }) {
   // Central Notifications Modal & Count
   const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
   const [notificationsCount, setNotificationsCount] = useState(0);
+  const [isEmpNotificationsOpen, setIsEmpNotificationsOpen] = useState(false);
+  const [empNotificationsCount, setEmpNotificationsCount] = useState(0);
 
   // Dark Mode State & Toggle
   const [isDarkMode, setIsDarkMode] = useState(() => {
@@ -186,6 +191,16 @@ export default function Sidebar({ activeTab, setActiveTab }) {
       const res = await api.getNotificationsSummary();
       if (res.success) {
         setNotificationsCount(res.total_count || 0);
+      }
+    } catch (e) {}
+  };
+
+  const fetchEmpNotificationCount = async () => {
+    if (!user || user?.role === 'admin') return;
+    try {
+      const res = await api.getMyDeductionNotifications();
+      if (res?.success) {
+        setEmpNotificationsCount(res.unseen_count || 0);
       }
     } catch (e) {}
   };
@@ -225,6 +240,46 @@ export default function Sidebar({ activeTab, setActiveTab }) {
         window.removeEventListener('notifications-updated', handleNotifEvent);
         if (socket) {
           socketEvents.forEach(ev => socket.off(ev, fetchNotificationCount));
+        }
+      };
+    } else if (user) {
+      fetchEmpNotificationCount();
+      const interval = setInterval(fetchEmpNotificationCount, 30000);
+
+      const handleEmpNotifEvent = (e) => {
+        if (e?.detail && typeof e.detail.total === 'number') {
+          setEmpNotificationsCount(e.detail.total);
+        } else {
+          fetchEmpNotificationCount();
+        }
+      };
+
+      const handleDeductionAdded = (payload) => {
+        if (!payload) return;
+        const matchesUser =
+          (Array.isArray(payload.user_ids) && payload.user_ids.includes(user.id)) ||
+          (user.employee_id && Number(payload.employee_id) === Number(user.employee_id));
+        if (matchesUser) {
+          const amt = Number(payload.deduction?.amount || 0).toLocaleString('ar-EG');
+          const reason = payload.deduction?.reason || 'خصم إداري';
+          setLatestAlert(`⚠️ تنبيه خصم جديد بقيمة ${amt} ج.م — السبب: ${reason}`);
+          setTimeout(() => setLatestAlert(null), 12000);
+          fetchEmpNotificationCount();
+        }
+      };
+
+      window.addEventListener('emp-notifications-updated', handleEmpNotifEvent);
+      if (socket) {
+        socket.on('employee-deduction-added', handleDeductionAdded);
+        socket.on('employee-deduction-seen', fetchEmpNotificationCount);
+      }
+
+      return () => {
+        clearInterval(interval);
+        window.removeEventListener('emp-notifications-updated', handleEmpNotifEvent);
+        if (socket) {
+          socket.off('employee-deduction-added', handleDeductionAdded);
+          socket.off('employee-deduction-seen', fetchEmpNotificationCount);
         }
       };
     }
@@ -385,6 +440,8 @@ export default function Sidebar({ activeTab, setActiveTab }) {
           tab.id !== 'action-audit' && (
             tab.id === 'attendance' ||
             tab.id === 'leave-requests' ||
+            tab.id === 'advance-requests' ||
+            tab.id === 'my-payroll' ||
             userPerms.includes(tab.id) || 
             (tab.id === 'users-permissions' && userPerms.includes('users'))
           )
@@ -1069,7 +1126,7 @@ export default function Sidebar({ activeTab, setActiveTab }) {
             {isDarkMode ? <Sun className="w-5 h-5 text-amber-400" /> : <Moon className="w-5 h-5 text-slate-700" />}
           </button>
 
-          {user?.role === 'admin' && (
+          {user?.role === 'admin' ? (
             <button
               type="button"
               onClick={() => setIsNotificationsOpen(true)}
@@ -1080,6 +1137,20 @@ export default function Sidebar({ activeTab, setActiveTab }) {
               {notificationsCount > 0 && (
                 <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 bg-rose-600 text-white rounded-full text-[10px] font-black flex items-center justify-center animate-pulse shadow-xs">
                   {notificationsCount}
+                </span>
+              )}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setIsEmpNotificationsOpen(true)}
+              className="relative p-2 text-slate-600 hover:text-rose-600 hover:bg-rose-50 rounded-xl transition-all cursor-pointer"
+              title="إشعارات الخصومات والجزاءات"
+            >
+              <Bell className="w-5 h-5 text-slate-700" />
+              {empNotificationsCount > 0 && (
+                <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 bg-rose-600 text-white rounded-full text-[10px] font-black flex items-center justify-center animate-pulse shadow-xs">
+                  {empNotificationsCount}
                 </span>
               )}
             </button>
@@ -1317,8 +1388,8 @@ export default function Sidebar({ activeTab, setActiveTab }) {
                   {isDarkMode ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4 text-slate-700" />}
                 </button>
 
-                {/* Central Admin Notifications Bell */}
-                {user?.role === 'admin' && (
+                {/* Central Notifications Bell (Admin or Employee Deductions) */}
+                {user?.role === 'admin' ? (
                   <button
                     type="button"
                     onClick={() => setIsNotificationsOpen(true)}
@@ -1329,6 +1400,20 @@ export default function Sidebar({ activeTab, setActiveTab }) {
                     {notificationsCount > 0 && (
                       <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 bg-rose-600 text-white rounded-full text-[9px] font-black flex items-center justify-center animate-pulse shadow-md">
                         {notificationsCount}
+                      </span>
+                    )}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setIsEmpNotificationsOpen(true)}
+                    className="relative p-2 text-slate-600 hover:text-rose-600 bg-slate-50 hover:bg-rose-50 border border-slate-200/80 rounded-xl transition-all cursor-pointer shadow-2xs"
+                    title="إشعارات الخصومات والجزاءات"
+                  >
+                    <Bell className="w-4 h-4 text-slate-700" />
+                    {empNotificationsCount > 0 && (
+                      <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 bg-rose-600 text-white rounded-full text-[9px] font-black flex items-center justify-center animate-pulse shadow-md">
+                        {empNotificationsCount}
                       </span>
                     )}
                   </button>
@@ -1507,6 +1592,21 @@ export default function Sidebar({ activeTab, setActiveTab }) {
           setActiveTab={(tabId) => {
             handleSelectTab(tabId);
             setIsNotificationsOpen(false);
+          }}
+        />
+      )}
+
+      {/* Employee Deduction Notifications Modal */}
+      {user && user?.role !== 'admin' && (
+        <EmployeeNotificationsModal
+          isOpen={isEmpNotificationsOpen}
+          onClose={() => {
+            setIsEmpNotificationsOpen(false);
+            fetchEmpNotificationCount();
+          }}
+          onGoToAccount={() => {
+            handleSelectTab('my-payroll');
+            setIsEmpNotificationsOpen(false);
           }}
         />
       )}
