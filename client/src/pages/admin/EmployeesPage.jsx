@@ -11,6 +11,7 @@ import { api } from '../../services/api';
 import Modal from '../../components/Modal';
 import SearchableSelect from '../../components/SearchableSelect';
 import { useDebounce } from '../../hooks/useDebounce';
+import { compressImageFile } from '../../utils/imageCompress';
 
 export default function EmployeesPage() {
   const [employees, setEmployees] = useState([]);
@@ -187,20 +188,21 @@ export default function EmployeesPage() {
   };
 
   // Image Upload handler
-  const handleImageFileChange = (e) => {
+  const handleImageFileChange = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (file.size > 5 * 1024 * 1024) {
-      setFormError('حجم صورة البطاقة يجب ألا يتجاوز 5 ميجابايت');
+    if (file.size > 15 * 1024 * 1024) {
+      setFormError('حجم صورة البطاقة يجب ألا يتجاوز 15 ميجابايت');
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      setFormData(prev => ({ ...prev, national_id_image: event.target.result }));
-    };
-    reader.readAsDataURL(file);
+    try {
+      const compressedDataUrl = await compressImageFile(file, 1200, 0.8);
+      setFormData(prev => ({ ...prev, national_id_image: compressedDataUrl }));
+    } catch (err) {
+      setFormError(err.message || 'فشل في قراءة الصورة');
+    }
   };
 
   // Index of current editing employee in employees list

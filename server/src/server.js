@@ -31,7 +31,8 @@ app.set('io', io);
 // Middleware
 app.use(cors());
 app.use(compression());
-app.use(express.json());
+app.use(express.json({ limit: '50mb' }));
+app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
 // Mount Routes
 app.use('/api/auth', require('./routes/auth.routes'));
@@ -146,6 +147,20 @@ app.get('*', (req, res, next) => {
   res.setHeader('Pragma', 'no-cache');
   res.setHeader('Expires', '0');
   res.sendFile(path.join(clientDistPath, 'index.html'));
+});
+
+// Express JSON / Payload size error handler
+app.use((err, req, res, next) => {
+  if (err && (err.type === 'entity.too.large' || err.status === 413)) {
+    return res.status(413).json({
+      success: false,
+      message: 'حجم البيانات أو الصورة المرفقة كبير جداً (الحد الأقصى 50 ميجابايت)'
+    });
+  }
+  if (err && err instanceof SyntaxError && err.status === 400 && 'body' in err) {
+    return res.status(400).json({ success: false, message: 'صيغة البيانات المرسلة غير صالحة' });
+  }
+  next(err);
 });
 
 const PORT = process.env.PORT || 5000;

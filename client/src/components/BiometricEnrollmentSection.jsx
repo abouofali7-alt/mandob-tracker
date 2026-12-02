@@ -3,6 +3,7 @@ import {
   Camera, Fingerprint, Clock, CheckCircle2, AlertCircle, 
   Trash2, RefreshCw, Upload, ShieldCheck, Sparkles, X, Scan 
 } from 'lucide-react';
+import { compressImageFile } from '../utils/imageCompress';
 
 export default function BiometricEnrollmentSection({
   facePhoto,
@@ -80,14 +81,15 @@ export default function BiometricEnrollmentSection({
     }
   };
 
-  const handleFileUpload = (e) => {
+  const handleFileUpload = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      onFacePhotoChange(event.target.result);
-    };
-    reader.readAsDataURL(file);
+    try {
+      const compressedDataUrl = await compressImageFile(file, 960, 0.8);
+      onFacePhotoChange(compressedDataUrl);
+    } catch (err) {
+      setCameraError(err.message || 'فشل في معالجة الصورة');
+    }
   };
 
   const generateManagerApprovedToken = () => {
