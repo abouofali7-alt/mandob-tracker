@@ -2,6 +2,12 @@ const express = require('express');
 const router = express.Router();
 const { db } = require('../config/db');
 const { verifyToken, requireAdmin } = require('../middleware/auth');
+const {
+  getCairoTimeData,
+  getShiftContext,
+  getAttendanceSettings,
+  resolveEffectiveShift
+} = require('../utils/shiftTime');
 
 // POST /api/trips/dispatch (Admin assigns custody and customers/orders and starts trip)
 router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
@@ -43,9 +49,12 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
   }
 
   try {
+    const { dateStr, timeStr } = getCairoTimeData();
+    const companySettings = await getAttendanceSettings(db);
+
     // 1. Validate each rep in repList
     for (const r of repList) {
-      const repUser = await db.getAsync('SELECT id, name, employee_id, status, employment_type, default_commission_type, default_commission_value FROM users WHERE id = ?', [r.rep_id]);
+      const repUser = await db.getAsync('SELECT id, name, employee_id, status, employment_type, default_commission_type, default_commission_value, work_start_time, work_end_time FROM users WHERE id = ?', [r.rep_id]);
       if (!repUser) {
         return res.status(404).json({ success: false, message: `المندوب رقم ${r.rep_id} غير موجود بالنظام` });
       }
@@ -55,18 +64,21 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
 
       // If rep is regular salary employee, enforce attendance & leaves
       if (repUser.employment_type !== 'piece_rate') {
-        // Check if clocked out today
+        const { startTime, endTime } = resolveEffectiveShift(repUser, companySettings);
+        const shiftCtx = getShiftContext({ startTime, endTime, nowDateStr: dateStr, nowTimeStr: timeStr });
+
+        // Check if clocked out for current shift
         const todayAtt = await db.getAsync(`
           SELECT clock_out, status FROM employee_attendance 
           WHERE (user_id = ? OR (employee_id IS NOT NULL AND employee_id = ?))
-            AND attendance_date = date('now', 'localtime')
-        `, [r.rep_id, repUser.employee_id || 0]);
+            AND attendance_date = ?
+        `, [r.rep_id, repUser.employee_id || 0, shiftCtx.shiftDate]);
 
         if (todayAtt && todayAtt.clock_out) {
           const outTime = todayAtt.clock_out.includes(' ') ? todayAtt.clock_out.split(' ')[1] : todayAtt.clock_out;
           return res.status(400).json({ 
             success: false, 
-            message: `⚠️ المندوب (${repUser.name}) غير متاح حالياً لإسناد أمر شغل لأنه قام بتسجيل الانصراف عن العمل لهذا اليوم (في تمام الساعة ${outTime})!` 
+            message: `⚠️ المندوب (${repUser.name}) غير متاح حالياً لإسناد أمر شغل لأنه قام بتسجيل الانصراف عن العمل لهذا الدوام (في تمام الساعة ${outTime})!` 
           });
         }
 
@@ -75,8 +87,8 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
           SELECT reason FROM employee_leaves
           WHERE (user_id = ? OR (employee_id IS NOT NULL AND employee_id = ?))
             AND status = 'approved'
-            AND date('now', 'localtime') BETWEEN date(start_date) AND date(end_date)
-        `, [r.rep_id, repUser.employee_id || 0]);
+            AND date(?) BETWEEN date(start_date) AND date(end_date)
+        `, [r.rep_id, repUser.employee_id || 0, dateStr]);
 
         if (activeLeave) {
           return res.status(400).json({ 

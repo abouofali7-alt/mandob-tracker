@@ -4,6 +4,7 @@ import {
   Trash2, RefreshCw, Upload, ShieldCheck, Sparkles, X, Scan 
 } from 'lucide-react';
 import { compressImageFile } from '../utils/imageCompress';
+import { formatTime12hAr, isOvernightShift, formatShiftDurationAr } from '../utils/shiftTime';
 
 export default function BiometricEnrollmentSection({
   facePhoto,
@@ -189,38 +190,87 @@ export default function BiometricEnrollmentSection({
       )}
 
       {/* 1. Official Shift Times */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-200/80 dark:border-slate-700/60">
-        <div>
-          <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1 flex items-center gap-1.5">
-            <Clock className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-            <span>موعد بدء العمل الرسمي (الحضور):</span>
-          </label>
-          <input
-            type="time"
-            value={startTime}
-            onChange={(e) => onStartTimeChange(e.target.value)}
-            className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl text-xs font-bold font-mono text-slate-800 dark:text-slate-100 outline-none focus:border-indigo-500"
-          />
-          <span className="text-[10px] text-slate-400 block mt-0.5">
-            الموعد الرسمي لبدء العمل (يحسب التأخير بعده بـ 15 دقيقة سماح)
+      <div className="space-y-3 pt-2 border-t border-slate-200/80 dark:border-slate-700/60">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
+            مواعيد الوردية (صباحي / مسائي / ليلي):
           </span>
+          <div className="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              onClick={() => { onStartTimeChange('09:00'); onEndTimeChange('17:00'); }}
+              className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-blue-50 dark:hover:bg-blue-950/40 text-[10px] font-bold text-slate-700 dark:text-slate-300 cursor-pointer"
+            >
+              ☀️ 9 ص - 5 م
+            </button>
+            <button
+              type="button"
+              onClick={() => { onStartTimeChange('14:00'); onEndTimeChange('22:00'); }}
+              className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-amber-50 dark:hover:bg-amber-950/40 text-[10px] font-bold text-slate-700 dark:text-slate-300 cursor-pointer"
+            >
+              🌤️ 2 م - 10 م
+            </button>
+            <button
+              type="button"
+              onClick={() => { onStartTimeChange('21:00'); onEndTimeChange('05:00'); }}
+              className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 text-[10px] font-bold text-slate-700 dark:text-slate-300 cursor-pointer"
+            >
+              🌙 9 م - 5 ص
+            </button>
+          </div>
         </div>
 
-        <div>
-          <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1 flex items-center gap-1.5">
-            <Clock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-            <span>موعد نهاية العمل الرسمي (الانصراف):</span>
-          </label>
-          <input
-            type="time"
-            value={endTime}
-            onChange={(e) => onEndTimeChange(e.target.value)}
-            className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl text-xs font-bold font-mono text-slate-800 dark:text-slate-100 outline-none focus:border-indigo-500"
-          />
-          <span className="text-[10px] text-slate-400 block mt-0.5">
-            عند الوصول لهذا الوقت يُطالب الموظف بالانصراف أو طلب وقت إضافي
-          </span>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1 flex items-center gap-1.5">
+              <Clock className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+              <span>موعد بدء العمل الرسمي (الحضور):</span>
+            </label>
+            <input
+              type="time"
+              value={startTime}
+              onChange={(e) => onStartTimeChange(e.target.value)}
+              className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl text-xs font-bold font-mono text-slate-800 dark:text-slate-100 outline-none focus:border-indigo-500"
+            />
+            <span className="text-[10px] text-slate-400 block mt-0.5">
+              الموعد الرسمي لبدء العمل (يحسب التأخير بعده حسب فترة السماح)
+            </span>
+          </div>
+
+          <div>
+            <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1 flex items-center gap-1.5">
+              <Clock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+              <span>موعد نهاية العمل الرسمي (الانصراف):</span>
+            </label>
+            <input
+              type="time"
+              value={endTime}
+              onChange={(e) => onEndTimeChange(e.target.value)}
+              className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl text-xs font-bold font-mono text-slate-800 dark:text-slate-100 outline-none focus:border-indigo-500"
+            />
+            <span className="text-[10px] text-slate-400 block mt-0.5">
+              عند الوصول لهذا الوقت يُطالب الموظف بالانصراف أو طلب وقت إضافي
+            </span>
+          </div>
         </div>
+
+        {startTime === endTime ? (
+          <div className="p-2 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-[11px] font-bold text-rose-700 dark:text-rose-300">
+            ⚠️ لا يمكن أن يكون موعد الحضور مطابقاً لموعد الانصراف.
+          </div>
+        ) : (
+          <div className={`p-2.5 rounded-xl border text-[11px] flex flex-wrap items-center justify-between gap-2 ${
+            isOvernightShift(startTime, endTime)
+              ? 'bg-indigo-50 dark:bg-indigo-950/40 border-indigo-200 dark:border-indigo-800 text-indigo-900 dark:text-indigo-200'
+              : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+          }`}>
+            <span className="font-bold">
+              من {formatTime12hAr(startTime)} إلى {formatTime12hAr(endTime)}
+              {isOvernightShift(startTime, endTime) ? ' (اليوم التالي)' : ''}
+            </span>
+            <span className="font-black">مدة الدوام: {formatShiftDurationAr(startTime, endTime)}</span>
+          </div>
+        )}
       </div>
 
       {/* 2. Biometrics Grid */}

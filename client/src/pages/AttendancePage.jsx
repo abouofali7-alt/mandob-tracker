@@ -11,6 +11,7 @@ import Modal from '../components/Modal';
 import ManagerActionModal from '../components/ManagerActionModal';
 import { useActionGuard } from '../utils/actionGuard';
 import { verifyBiometricFingerprint, enrollDeviceBiometricFingerprint } from '../utils/biometrics';
+import { formatTime12hAr, isOvernightShift, formatShiftDurationAr } from '../utils/shiftTime';
 
 export default function AttendancePage() {
   const { user, refreshUser, setLockStatus } = useAuth();
@@ -48,7 +49,8 @@ export default function AttendancePage() {
     late_grace_minutes: '15',
     late_hourly_rate_multiplier: '1.0',
     overtime_hourly_multiplier: '1.5',
-    clock_out_lockout_enabled: true
+    clock_out_lockout_enabled: true,
+    apply_to_all_users: true
   });
   const [savingSettings, setSavingSettings] = useState(false);
 
@@ -87,7 +89,8 @@ export default function AttendancePage() {
             late_grace_minutes: res.settings.late_grace_minutes || '15',
             late_hourly_rate_multiplier: res.settings.late_hourly_rate_multiplier || '1.0',
             overtime_hourly_multiplier: res.settings.overtime_hourly_multiplier || '1.5',
-            clock_out_lockout_enabled: res.settings.clock_out_lockout_enabled !== '0'
+            clock_out_lockout_enabled: res.settings.clock_out_lockout_enabled !== '0',
+            apply_to_all_users: true
           });
         }
       }
@@ -332,12 +335,18 @@ export default function AttendancePage() {
   // Save Settings (Admin)
   const handleSaveSettings = async (e) => {
     e.preventDefault();
+    if (settingsForm.work_start_time === settingsForm.work_end_time) {
+      alert('لا يمكن أن يكون موعد الحضور مطابقاً تماماً لموعد الانصراف.');
+      return;
+    }
     setSavingSettings(true);
     try {
       const res = await api.updateAttendanceSettings(settingsForm);
       if (res.success) {
         setSettingsModalOpen(false);
-        loadTodayAttendance();
+        setActionFeedback({ type: 'success', message: res.message || 'تم حفظ إعدادات مواعيد العمل بنجاح' });
+        await loadTodayAttendance();
+        if (refreshUser) refreshUser();
       }
     } catch (err) {
       alert(err.message || 'فشل حفظ الإعدادات');
@@ -388,7 +397,7 @@ export default function AttendancePage() {
           <div className="flex items-center gap-2">
             <div className="w-2.5 h-2.5 rounded-full bg-blue-500"></div>
             <span className="text-slate-500 dark:text-slate-400">موعد الحضور الرسمي:</span>
-            <span className="font-bold text-slate-900 dark:text-white dir-ltr">{settings.work_start_time || '09:00'} ص</span>
+            <span className="font-bold text-slate-900 dark:text-white">{formatTime12hAr(settings.work_start_time || '09:00')}</span>
           </div>
 
           <div className="flex items-center gap-2">
@@ -400,7 +409,19 @@ export default function AttendancePage() {
           <div className="flex items-center gap-2">
             <div className="w-2.5 h-2.5 rounded-full bg-indigo-500"></div>
             <span className="text-slate-500 dark:text-slate-400">موعد الانصراف الرسمي:</span>
-            <span className="font-bold text-slate-900 dark:text-white dir-ltr">{settings.work_end_time || '17:00'} م</span>
+            <span className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+              <span>{formatTime12hAr(settings.work_end_time || '17:00')}</span>
+              {isOvernightShift(settings.work_start_time, settings.work_end_time) && (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-100 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+                  اليوم التالي (وردية ليلية)
+                </span>
+              )}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1.5 text-slate-500 dark:text-slate-400">
+            <span>مدة الدوام:</span>
+            <span className="font-bold text-slate-800 dark:text-slate-200">{formatShiftDurationAr(settings.work_start_time, settings.work_end_time)}</span>
           </div>
         </div>
 
@@ -619,7 +640,7 @@ export default function AttendancePage() {
               
               {!isClockedIn ? (
                 <div className="space-y-3">
-                  <div className="text-xs font-bold text-slate-500 mb-2">تسجيل الحضور الصباحي:</div>
+                  <div className="text-xs font-bold text-slate-500 mb-2">تسجيل الحضور:</div>
                   <button
                     onClick={() => handleStartAttendanceFlow('clock-in')}
                     disabled={loading}
@@ -1115,6 +1136,34 @@ export default function AttendancePage() {
       <Modal isOpen={settingsModalOpen} onClose={() => setSettingsModalOpen(false)} title="إعدادات مواعيد العمل والدوام">
         <form onSubmit={handleSaveSettings} className="space-y-4">
           
+          {/* Quick Shift Presets */}
+          <div>
+            <span className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-1.5">اختصارات سريعة (أو حدد أي وقت بحرية بالأسفل):</span>
+            <div className="grid grid-cols-3 gap-2">
+              <button
+                type="button"
+                onClick={() => setSettingsForm({ ...settingsForm, work_start_time: '09:00', work_end_time: '17:00' })}
+                className="py-1.5 px-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 hover:bg-blue-50 dark:bg-slate-800 dark:hover:bg-blue-950/40 text-[11px] font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
+              >
+                ☀️ صباحي (9 ص - 5 م)
+              </button>
+              <button
+                type="button"
+                onClick={() => setSettingsForm({ ...settingsForm, work_start_time: '14:00', work_end_time: '22:00' })}
+                className="py-1.5 px-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 hover:bg-amber-50 dark:bg-slate-800 dark:hover:bg-amber-950/40 text-[11px] font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
+              >
+                🌤️ مسائي (2 م - 10 م)
+              </button>
+              <button
+                type="button"
+                onClick={() => setSettingsForm({ ...settingsForm, work_start_time: '21:00', work_end_time: '05:00' })}
+                className="py-1.5 px-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 hover:bg-indigo-50 dark:bg-slate-800 dark:hover:bg-indigo-950/40 text-[11px] font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
+              >
+                🌙 ليلي (9 م - 5 ص)
+              </button>
+            </div>
+          </div>
+
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">موعد الحضور الرسمي</label>
@@ -1137,6 +1186,27 @@ export default function AttendancePage() {
               />
             </div>
           </div>
+
+          {/* Live Shift Preview */}
+          {settingsForm.work_start_time === settingsForm.work_end_time ? (
+            <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-[11px] font-bold text-rose-700 dark:text-rose-300">
+              ⚠️ لا يمكن أن يكون موعد الحضور مطابقاً تماماً لموعد الانصراف.
+            </div>
+          ) : (
+            <div className={`p-3 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-2 ${
+              isOvernightShift(settingsForm.work_start_time, settingsForm.work_end_time)
+                ? 'bg-indigo-50 dark:bg-indigo-950/40 border-indigo-200 dark:border-indigo-800 text-indigo-900 dark:text-indigo-200'
+                : 'bg-blue-50 dark:bg-blue-950/40 border-blue-200 dark:border-blue-800 text-blue-900 dark:text-blue-200'
+            }`}>
+              <div className="font-bold">
+                من <span>{formatTime12hAr(settingsForm.work_start_time)}</span> إلى <span>{formatTime12hAr(settingsForm.work_end_time)}</span>
+                {isOvernightShift(settingsForm.work_start_time, settingsForm.work_end_time) ? ' (اليوم التالي)' : ''}
+              </div>
+              <div className="text-[11px] font-black">
+                مدة الدوام: {formatShiftDurationAr(settingsForm.work_start_time, settingsForm.work_end_time)}
+              </div>
+            </div>
+          )}
 
           <div className="grid grid-cols-2 gap-3">
             <div>
@@ -1165,7 +1235,7 @@ export default function AttendancePage() {
           </div>
 
           <div className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200 dark:border-slate-700 flex items-center justify-between">
-            <span className="text-xs font-bold text-slate-700 dark:text-slate-300">قفل الحساب بعد تسجيل الانصراف حتى دوام الغد</span>
+            <span className="text-xs font-bold text-slate-700 dark:text-slate-300">قفل الحساب بعد تسجيل الانصراف حتى الدوام التالي</span>
             <input
               type="checkbox"
               checked={settingsForm.clock_out_lockout_enabled}
@@ -1173,6 +1243,19 @@ export default function AttendancePage() {
               className="w-4 h-4 text-blue-600 rounded"
             />
           </div>
+
+          <label className="p-3 bg-emerald-50/70 dark:bg-emerald-950/30 rounded-xl border border-emerald-200 dark:border-emerald-800/60 flex items-center justify-between gap-3 cursor-pointer">
+            <div>
+              <div className="text-xs font-bold text-emerald-900 dark:text-emerald-200">تطبيق هذه المواعيد على جميع الموظفين والحسابات الحالية</div>
+              <div className="text-[10px] text-emerald-700 dark:text-emerald-400">الغِ التحديد لو حابب تحتفظ بالمواعيد المخصصة لبعض الموظفين في شاشة المستخدمين</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={settingsForm.apply_to_all_users}
+              onChange={(e) => setSettingsForm({ ...settingsForm, apply_to_all_users: e.target.checked })}
+              className="w-4 h-4 text-emerald-600 rounded shrink-0"
+            />
+          </label>
 
           <div className="flex gap-2 justify-end pt-2">
             <button

@@ -7,6 +7,7 @@ import { api, socket } from '../services/api';
 import { verifyBiometricFingerprint } from '../utils/biometrics';
 import ManagerActionModal from './ManagerActionModal';
 import { useActionGuard } from '../utils/actionGuard';
+import { formatTime12hAr } from '../utils/shiftTime';
 
 export default function ShiftEndPromptModal({
   user,
@@ -30,7 +31,8 @@ export default function ShiftEndPromptModal({
   const videoRef = useRef(null);
   const streamRef = useRef(null);
 
-  const endTime = user?.work_end_time || todayData?.settings?.work_end_time || '17:00';
+  const rawEndTime = user?.work_end_time || todayData?.settings?.work_end_time || '17:00';
+  const endTime = formatTime12hAr(rawEndTime);
 
   useEffect(() => {
     if (todayData?.pending_overtime) {

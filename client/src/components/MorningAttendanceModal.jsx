@@ -5,6 +5,7 @@ import {
 } from 'lucide-react';
 import { api } from '../services/api';
 import { verifyBiometricFingerprint, enrollDeviceBiometricFingerprint } from '../utils/biometrics';
+import { getShiftContext, formatRemainingTimeAr, formatTime12hAr, isOvernightShift } from '../utils/shiftTime';
 
 export default function MorningAttendanceModal({
   user,
@@ -75,59 +76,42 @@ export default function MorningAttendanceModal({
 
   const startTime = user?.work_start_time || todayData?.settings?.work_start_time || '09:00';
   const endTime = user?.work_end_time || todayData?.settings?.work_end_time || '17:00';
+  const graceMinutes = parseInt(todayData?.settings?.late_grace_minutes ?? '15', 10) || 15;
+  const formattedStart = formatTime12hAr(startTime);
+  const formattedEnd = `${formatTime12hAr(endTime)}${isOvernightShift(startTime, endTime) ? ' (اليوم التالي)' : ''}`;
 
-  // Check if before shift start
+  // Check if before shift start (handles overnight shifts accurately)
   const isBeforeShift = () => {
     if (user?.role === 'admin') return false;
-    const now = new Date();
-    const [h, m] = startTime.split(':').map(Number);
-    const scheduled = new Date();
-    scheduled.setHours(h, m, 0, 0);
-    return now < scheduled;
+    return getShiftContext(startTime, endTime, new Date()).isBeforeShift;
   };
 
-  // Check if shift has already ended
+  // Check if shift has already ended (handles overnight shifts accurately)
   const isAfterShift = () => {
     if (user?.role === 'admin') return false;
-    const now = new Date();
-    const [h, m] = endTime.split(':').map(Number);
-    const scheduledEnd = new Date();
-    scheduledEnd.setHours(h, m, 0, 0);
-    return now >= scheduledEnd;
+    return getShiftContext(startTime, endTime, new Date()).isAfterShift;
   };
 
   const getRemainingTimeToShift = () => {
-    const now = new Date();
-    const [h, m] = startTime.split(':').map(Number);
-    const scheduled = new Date();
-    scheduled.setHours(h, m, 0, 0);
-    const diffMs = scheduled - now;
-    if (diffMs <= 0) return null;
-    const diffMins = Math.ceil(diffMs / 60000);
-    const hrs = Math.floor(diffMins / 60);
-    const mins = diffMins % 60;
-    if (hrs > 0 && mins > 0) return `${hrs} ساعة و ${mins} دقيقة`;
-    if (hrs > 0) return `${hrs} ساعة`;
-    return `${mins} دقيقة`;
+    const mins = getShiftContext(startTime, endTime, new Date()).minutesUntilStart;
+    if (mins <= 0) return null;
+    return formatRemainingTimeAr(mins);
   };
 
   // Check if late
   const isLate = () => {
-    const now = new Date();
-    const [h, m] = startTime.split(':').map(Number);
-    const scheduled = new Date();
-    scheduled.setHours(h, m + 15, 0, 0); // 15 mins grace
-    return now > scheduled;
+    const ctx = getShiftContext(startTime, endTime, new Date());
+    return !ctx.isBeforeShift && !ctx.isAfterShift && ctx.minutesSinceStart > graceMinutes;
   };
 
   // Step 1: Verify Biometric Fingerprint
   const handleVerifyFingerprint = async () => {
     if (isBeforeShift()) {
-      setError(`لا يمكن تسجيل الحضور قبل بدء موعد الدوام الرسمي (${startTime}). متبقي: ${getRemainingTimeToShift() || 'دقائق معدودة'}`);
+      setError(`لا يمكن تسجيل الحضور قبل بدء موعد الدوام الرسمي (${formattedStart}). متبقي: ${getRemainingTimeToShift() || 'دقائق معدودة'}`);
       return;
     }
     if (isAfterShift()) {
-      setError(`انتهى وقت الدوام الرسمي لهذا اليوم في تمام الساعة (${endTime}). لا يمكن تسجيل الحضور بعد انتهاء مواعيد العمل.`);
+      setError(`انتهى وقت الدوام الرسمي لهذه الوردية في تمام الساعة (${formattedEnd}). لا يمكن تسجيل الحضور بعد انتهاء مواعيد العمل.`);
       return;
     }
     setLoading(true);
@@ -149,11 +133,11 @@ export default function MorningAttendanceModal({
   // Step 2: Live Camera Snapshot & Final Clock In
   const handleCaptureLivePhotoAndClockIn = async () => {
     if (isBeforeShift()) {
-      setError(`لا يمكن تسجيل الحضور قبل بدء موعد الدوام الرسمي (${startTime})`);
+      setError(`لا يمكن تسجيل الحضور قبل بدء موعد الدوام الرسمي (${formattedStart})`);
       return;
     }
     if (isAfterShift()) {
-      setError(`انتهى وقت الدوام الرسمي لهذا اليوم في تمام الساعة (${endTime})`);
+      setError(`انتهى وقت الدوام الرسمي لهذه الوردية في تمام الساعة (${formattedEnd})`);
       return;
     }
 
@@ -261,7 +245,7 @@ export default function MorningAttendanceModal({
             <div className="grid grid-cols-2 gap-2 bg-slate-50 dark:bg-slate-800/60 p-2.5 rounded-2xl border border-slate-200/80 dark:border-slate-700/60 text-right text-xs mb-3">
               <div>
                 <span className="text-[10px] text-slate-400 block">بدء الدوام الرسمي:</span>
-                <span className="font-bold font-mono text-slate-800 dark:text-slate-200">{startTime}</span>
+                <span className="font-bold text-slate-800 dark:text-slate-200">{formattedStart}</span>
               </div>
               <div>
                 <span className="text-[10px] text-slate-400 block">الساعة الحالية الآن:</span>
@@ -277,7 +261,7 @@ export default function MorningAttendanceModal({
                   <span>تنبيه: لم يحن موعد بدء الدوام الرسمي بعد!</span>
                 </div>
                 <p className="text-[11px] text-blue-800 dark:text-blue-300 leading-relaxed">
-                  موعد حضورك الرسمي يبدأ في تمام الساعة <b>{startTime}</b> (متبقي {getRemainingTimeToShift() || 'دقائق معدودة'}). لا يمكن تسجيل الحضور قبل حلول موعد العمل.
+                  موعد حضورك الرسمي يبدأ في تمام الساعة <b>{formattedStart}</b> (متبقي {getRemainingTimeToShift() || 'دقائق معدودة'}). لا يمكن تسجيل الحضور قبل حلول موعد العمل.
                 </p>
               </div>
             )}
@@ -287,10 +271,10 @@ export default function MorningAttendanceModal({
               <div className="mb-3 p-3 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 rounded-xl text-xs text-right text-rose-900 dark:text-rose-200 space-y-1">
                 <div className="flex items-center gap-1.5 font-black text-rose-700 dark:text-rose-300">
                   <AlertCircle className="w-4 h-4 shrink-0" />
-                  <span>انتهى وقت الدوام الرسمي لهذا اليوم!</span>
+                  <span>انتهى وقت الدوام الرسمي لهذه الوردية!</span>
                 </div>
                 <p className="text-[11px] text-rose-800 dark:text-rose-300 leading-relaxed">
-                  انتهى موعد العمل الرسمي في تمام الساعة <b>{endTime}</b>. لا يمكن تسجيل الحضور بعد انتهاء مواعيد العمل الرسمية. يرجى مراجعة الإدارة أو تسجيل الحضور مع بداية دوام الغد.
+                  انتهى موعد العمل الرسمي في تمام الساعة <b>{formattedEnd}</b>. لا يمكن تسجيل الحضور بعد انتهاء مواعيد العمل الرسمية. يرجى مراجعة الإدارة أو تسجيل الحضور مع بداية الدوام التالي.
                 </p>
               </div>
             )}

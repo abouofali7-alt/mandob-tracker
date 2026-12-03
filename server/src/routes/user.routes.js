@@ -3,59 +3,88 @@ const router = express.Router();
 const bcrypt = require('bcryptjs');
 const { db } = require('../config/db');
 const { verifyToken, requireAdmin } = require('../middleware/auth');
+const {
+  addDays,
+  getCairoTimeData,
+  getShiftContext,
+  getAttendanceSettings,
+  resolveEffectiveShift
+} = require('../utils/shiftTime');
 
 // GET /api/users/reps (Admin only)
 router.get('/reps', verifyToken, requireAdmin, async (req, res) => {
   try {
-    const reps = await db.allAsync(`
+    const { dateStr, timeStr } = getCairoTimeData();
+    const yesterdayStr = addDays(dateStr, -1);
+    const companySettings = await getAttendanceSettings(db);
+
+    const rawReps = await db.allAsync(`
       SELECT u.id, u.name, u.username, u.phone, u.status, u.is_on_trip, 
              u.current_lat, u.current_lng, u.last_active, u.created_at,
              u.employee_id, emp.name as employee_name, emp.code as employee_code,
              u.employment_type, u.default_commission_type, u.default_commission_value, u.piece_rate_balance,
+             u.work_start_time, u.work_end_time,
              t.id as active_trip_id, t.start_time as trip_start_time,
-             att.clock_in as today_clock_in,
-             att.clock_out as today_clock_out,
-             att.status as today_attendance_status,
-             CASE WHEN att.clock_out IS NOT NULL THEN 1 ELSE 0 END as is_clocked_out,
              CASE WHEN el.id IS NOT NULL THEN 1 ELSE 0 END as is_on_leave,
-             el.reason as leave_reason,
-             CASE 
-               WHEN u.employment_type = 'piece_rate' AND (u.is_on_trip = 1 OR t.id IS NOT NULL) THEN 'busy_trip'
-               WHEN u.employment_type = 'piece_rate' AND u.status != 'active' THEN 'inactive'
-               WHEN u.employment_type = 'piece_rate' THEN 'available'
-               WHEN (u.is_on_trip = 1 OR t.id IS NOT NULL) THEN 'busy_trip'
-               WHEN att.clock_out IS NOT NULL THEN 'clocked_out'
-               WHEN el.id IS NOT NULL THEN 'on_leave'
-               WHEN u.status != 'active' THEN 'inactive'
-               ELSE 'available'
-             END as availability_status
+             el.reason as leave_reason
       FROM users u
       LEFT JOIN employees emp ON u.employee_id = emp.id
       LEFT JOIN trips t ON (t.rep_id = u.id OR EXISTS (SELECT 1 FROM trip_reps tr WHERE tr.trip_id = t.id AND tr.rep_id = u.id))
                          AND t.status IN ('pending_start', 'in_progress', 'returned', 'prepared')
-      LEFT JOIN (
-        SELECT ea.user_id, ea.employee_id, ea.clock_in, ea.clock_out, ea.status
-        FROM employee_attendance ea
-        JOIN (
-          SELECT MAX(id) as max_id
-          FROM employee_attendance
-          WHERE attendance_date = date('now', 'localtime')
-          GROUP BY COALESCE(user_id, employee_id)
-        ) latest ON ea.id = latest.max_id
-      ) att ON (att.user_id = u.id OR (u.employee_id IS NOT NULL AND att.employee_id = u.employee_id))
       LEFT JOIN (
         SELECT el_in.id, el_in.user_id, el_in.employee_id, el_in.reason
         FROM employee_leaves el_in
         JOIN (
           SELECT MAX(id) as max_id
           FROM employee_leaves
-          WHERE status = 'approved' AND date('now', 'localtime') BETWEEN date(start_date) AND date(end_date)
+          WHERE status = 'approved' AND date(?) BETWEEN date(start_date) AND date(end_date)
           GROUP BY COALESCE(user_id, employee_id)
         ) latest_el ON el_in.id = latest_el.max_id
       ) el ON (el.user_id = u.id OR (u.employee_id IS NOT NULL AND el.employee_id = u.employee_id))
       WHERE u.role = 'rep'
       ORDER BY u.name ASC
-    `);
+    `, [dateStr]);
+
+    const recentAttRows = await db.allAsync(`
+      SELECT user_id, employee_id, attendance_date, clock_in, clock_out, status
+      FROM employee_attendance
+      WHERE attendance_date IN (?, ?)
+      ORDER BY id DESC
+    `, [dateStr, yesterdayStr]);
+
+    const reps = rawReps.map((rep) => {
+      const { startTime, endTime } = resolveEffectiveShift(rep, companySettings);
+      const shiftCtx = getShiftContext({ startTime, endTime, nowDateStr: dateStr, nowTimeStr: timeStr });
+
+      const att = recentAttRows.find(
+        (a) => a.attendance_date === shiftCtx.shiftDate &&
+               (a.user_id === rep.id || (rep.employee_id && a.employee_id === rep.employee_id))
+      );
+
+      const isClockedOut = att && att.clock_out ? 1 : 0;
+      let availabilityStatus = 'available';
+      if (rep.employment_type === 'piece_rate') {
+        if (rep.is_on_trip === 1 || rep.active_trip_id) availabilityStatus = 'busy_trip';
+        else if (rep.status !== 'active') availabilityStatus = 'inactive';
+      } else {
+        if (rep.is_on_trip === 1 || rep.active_trip_id) availabilityStatus = 'busy_trip';
+        else if (isClockedOut) availabilityStatus = 'clocked_out';
+        else if (rep.is_on_leave) availabilityStatus = 'on_leave';
+        else if (rep.status !== 'active') availabilityStatus = 'inactive';
+      }
+
+      return {
+        ...rep,
+        work_start_time: startTime,
+        work_end_time: endTime,
+        today_clock_in: att?.clock_in || null,
+        today_clock_out: att?.clock_out || null,
+        today_attendance_status: att?.status || null,
+        is_clocked_out: isClockedOut,
+        availability_status: availabilityStatus
+      };
+    });
+
     res.json({ success: true, reps });
   } catch (err) {
     console.error('Error in /api/users/reps:', err);
@@ -103,11 +132,13 @@ router.post('/reps', verifyToken, requireAdmin, async (req, res) => {
       }
     }
 
+    const companySettings = await getAttendanceSettings(db);
     const result = await db.runAsync(
       `INSERT INTO users (
         name, username, password_hash, role, phone, employee_id, face_photo, fingerprint_credential,
-        employment_type, default_commission_type, default_commission_value, piece_rate_balance
-      ) VALUES (?, ?, ?, 'rep', ?, ?, ?, ?, ?, ?, ?, 0)`,
+        employment_type, default_commission_type, default_commission_value, piece_rate_balance,
+        work_start_time, work_end_time
+      ) VALUES (?, ?, ?, 'rep', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
       [
         name.trim(), 
         username.trim(), 
@@ -118,7 +149,9 @@ router.post('/reps', verifyToken, requireAdmin, async (req, res) => {
         repFingerprint,
         employment_type === 'piece_rate' ? 'piece_rate' : 'salary',
         ['percent', 'fixed', 'item_commissions'].includes(default_commission_type) ? default_commission_type : 'fixed',
-        Number(default_commission_value) || 0
+        Number(default_commission_value) || 0,
+        companySettings.work_start_time || '09:00',
+        companySettings.work_end_time || '17:00'
       ]
     );
 
@@ -249,7 +282,7 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
     job_title = '', permissions = [], employee_id = null, 
     sales_department = null,
     face_photo = null, fingerprint_credential = null,
-    work_start_time = '09:00', work_end_time = '17:00'
+    work_start_time, work_end_time
   } = req.body;
 
   if (!name || !username || !password) {
@@ -260,6 +293,13 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
     const existing = await db.getAsync('SELECT id FROM users WHERE username = ?', [username.trim()]);
     if (existing) {
       return res.status(400).json({ success: false, message: 'اسم المستخدم مسجل مسبقاً، اختر اسماً آخر' });
+    }
+
+    const companySettings = await getAttendanceSettings(db);
+    const resolvedStartTime = work_start_time || companySettings.work_start_time || '09:00';
+    const resolvedEndTime = work_end_time || companySettings.work_end_time || '17:00';
+    if (resolvedStartTime === resolvedEndTime) {
+      return res.status(400).json({ success: false, message: 'لا يمكن أن يكون موعد الحضور مطابقاً تماماً لموعد الانصراف' });
     }
 
     const passwordHash = await bcrypt.hash(password, 10);
@@ -301,8 +341,8 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
       resolvedSalesDept,
       finalFace,
       finalFingerprint,
-      work_start_time || '09:00',
-      work_end_time || '17:00'
+      resolvedStartTime,
+      resolvedEndTime
     ]);
 
     const created = await db.getAsync(
@@ -403,6 +443,9 @@ router.put('/:id', verifyToken, requireAdmin, async (req, res) => {
 
     const finalStartTime = work_start_time !== undefined ? work_start_time : (existing.work_start_time || '09:00');
     const finalEndTime = work_end_time !== undefined ? work_end_time : (existing.work_end_time || '17:00');
+    if (finalStartTime === finalEndTime) {
+      return res.status(400).json({ success: false, message: 'لا يمكن أن يكون موعد الحضور مطابقاً تماماً لموعد الانصراف' });
+    }
 
     if (password && password.trim().length > 0) {
       const passwordHash = await bcrypt.hash(password.trim(), 10);

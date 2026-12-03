@@ -4,6 +4,7 @@ import {
   User, AlertCircle, X, ShieldCheck 
 } from 'lucide-react';
 import { api, socket } from '../services/api';
+import { formatTime12hAr } from '../utils/shiftTime';
 
 export default function AdminOvertimeApprovalModal() {
   const [pendingRequests, setPendingRequests] = useState([]);
@@ -122,8 +123,8 @@ export default function AdminOvertimeApprovalModal() {
                 </div>
               </div>
             </div>
-            <div className="text-left text-[11px] font-mono text-slate-500 dark:text-slate-400">
-              نهاية دوامه: {currentReq.work_end_time || '17:00'}
+            <div className="text-left text-[11px] font-bold text-slate-500 dark:text-slate-400">
+              نهاية دوامه: {formatTime12hAr(currentReq.work_end_time || '17:00')}
             </div>
           </div>
 

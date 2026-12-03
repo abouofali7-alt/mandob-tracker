@@ -3,34 +3,18 @@ const router = express.Router();
 const crypto = require('crypto');
 const { db } = require('../config/db');
 const { verifyToken, requireAdmin } = require('../middleware/auth');
+const {
+  timeToMinutes,
+  addDays,
+  getCairoTimeData,
+  diffMinutesBetween,
+  getShiftContext,
+  formatRemainingTimeAr,
+  getAttendanceSettings,
+  resolveEffectiveShift
+} = require('../utils/shiftTime');
 
-// Helper to convert HH:MM to total minutes
-function timeToMinutes(timeStr) {
-  if (!timeStr) return 0;
-  const parts = timeStr.split(':');
-  return parseInt(parts[0], 10) * 60 + parseInt(parts[1], 10);
-}
-
-// Helper to get local Egypt/system current time string HH:MM:SS and date YYYY-MM-DD
-function getLocalTimeData() {
-  const now = new Date();
-  const dateStr = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Africa/Cairo',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit'
-  }).format(now);
-
-  const timeStr = new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Africa/Cairo',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false
-  }).format(now);
-
-  return { dateStr, timeStr, fullIso: `${dateStr} ${timeStr}` };
-}
+const getLocalTimeData = getCairoTimeData;
 
 // Helper to ensure employee record for a user
 async function getOrCreateEmployeeForUser(user) {
@@ -67,71 +51,75 @@ async function getOrCreateEmployeeForUser(user) {
 // -------------------------------------------------------------
 router.get('/today', verifyToken, async (req, res) => {
   try {
-    const { dateStr, timeStr } = getLocalTimeData();
+    const { dateStr, timeStr, fullIso } = getLocalTimeData();
     const userId = req.user.id;
     const userRole = req.user.role;
 
     const user = await db.getAsync('SELECT * FROM users WHERE id = ?', [userId]);
 
-    // Check if on approved leave today
+    // Check if on approved leave today (Cairo calendar date)
     const activeLeave = await db.getAsync(`
       SELECT el.*, e.name as employee_name
       FROM employee_leaves el
       LEFT JOIN employees e ON el.employee_id = e.id
       WHERE (el.user_id = ? OR (el.employee_id IS NOT NULL AND el.employee_id = ?))
         AND el.status = 'approved'
-        AND ? BETWEEN date(el.start_date) AND date(el.end_date)
+        AND date(?) BETWEEN date(el.start_date) AND date(el.end_date)
     `, [userId, user?.employee_id || 0, dateStr]);
 
-    // Fetch attendance settings
-    const settingsRows = await db.allAsync(`
-      SELECT key, value FROM system_settings 
-      WHERE key IN (
-        'work_start_time', 'work_end_time', 'late_grace_minutes', 
-        'late_hourly_rate_multiplier', 'overtime_hourly_multiplier', 
-        'clock_out_lockout_enabled'
-      )
-    `);
-    const settings = {
-      work_start_time: '09:00',
-      work_end_time: '17:00',
-      late_grace_minutes: '15',
-      late_hourly_rate_multiplier: '1.0',
-      overtime_hourly_multiplier: '1.5',
-      clock_out_lockout_enabled: '1'
-    };
-    settingsRows.forEach(r => { settings[r.key] = r.value; });
-
-    // Use user custom shift if configured, otherwise company defaults
-    const userStartTime = user?.work_start_time || settings.work_start_time || '09:00';
-    const userEndTime = user?.work_end_time || settings.work_end_time || '17:00';
+    // Fetch attendance settings & resolve user's effective shift
+    const settings = await getAttendanceSettings(db);
+    const { startTime: userStartTime, endTime: userEndTime } = resolveEffectiveShift(user, settings);
     settings.work_start_time = userStartTime;
     settings.work_end_time = userEndTime;
 
-    // Fetch today's attendance record (check by user_id OR employee_id if linked)
+    const shiftCtx = getShiftContext({
+      startTime: userStartTime,
+      endTime: userEndTime,
+      nowDateStr: dateStr,
+      nowTimeStr: timeStr
+    });
+
+    // Fetch current shift's attendance record (check by user_id OR employee_id if linked)
     const empId = user?.employee_id || 0;
-    const record = await db.getAsync(`
+    let record = await db.getAsync(`
       SELECT * FROM employee_attendance 
       WHERE (user_id = ? OR (employee_id IS NOT NULL AND employee_id = ?))
         AND attendance_date = ?
       ORDER BY id DESC LIMIT 1
-    `, [userId, empId, dateStr]);
+    `, [userId, empId, shiftCtx.shiftDate]);
 
-    // Active or pending overtime requests today
+    // If no record for computed shiftDate, check yesterday for an un-closed shift (e.g. long overtime past midnight/off-duty cutoff)
+    const yesterdayStr = addDays(dateStr, -1);
+    if (!record && shiftCtx.shiftDate !== yesterdayStr) {
+      const openYesterday = await db.getAsync(`
+        SELECT * FROM employee_attendance 
+        WHERE (user_id = ? OR (employee_id IS NOT NULL AND employee_id = ?))
+          AND attendance_date = ? AND clock_in IS NOT NULL AND clock_out IS NULL
+        ORDER BY id DESC LIMIT 1
+      `, [userId, empId, yesterdayStr]);
+      if (openYesterday) {
+        record = openYesterday;
+      }
+    }
+
+    const effectiveShiftDate = record?.attendance_date || shiftCtx.shiftDate;
+
+    // Active or pending overtime requests for this shift
     const activeOvertime = await db.getAsync(`
       SELECT * FROM overtime_requests
       WHERE (user_id = ? OR (user_id IN (SELECT id FROM users WHERE employee_id = ? AND employee_id IS NOT NULL)))
-        AND request_date = ? AND status = 'approved' AND is_used = 0
-        AND datetime('now', 'localtime') <= datetime(expires_at)
+        AND request_date IN (?, ?) AND status = 'approved' AND is_used = 0
+        AND datetime(?) <= datetime(expires_at)
       ORDER BY id DESC LIMIT 1
-    `, [userId, empId, dateStr]);
+    `, [userId, empId, effectiveShiftDate, dateStr, fullIso]);
 
     const pendingOvertime = await db.getAsync(`
       SELECT * FROM overtime_requests
       WHERE (user_id = ? OR (user_id IN (SELECT id FROM users WHERE employee_id = ? AND employee_id IS NOT NULL)))
-        AND request_date = ? AND status = 'pending'
+        AND request_date IN (?, ?) AND status = 'pending'
       ORDER BY id DESC LIMIT 1
-    `, [userId, empId, dateStr]);
+    `, [userId, empId, effectiveShiftDate, dateStr]);
 
     let approvedClockOut = null;
     if (userRole !== 'admin' && record && record.clock_in && !record.clock_out) {
@@ -144,11 +132,18 @@ router.get('/today', verifyToken, async (req, res) => {
       `, [userId]);
     }
 
-    const startMins = timeToMinutes(userStartTime);
-    const endMins = timeToMinutes(userEndTime);
-    const currentMins = timeToMinutes(timeStr);
-    const is_before_shift = userRole !== 'admin' && (currentMins < startMins);
-    const is_after_shift = userRole !== 'admin' && (currentMins >= endMins);
+    let is_before_shift = userRole !== 'admin' && shiftCtx.isBeforeShift;
+    let is_after_shift = userRole !== 'admin' && shiftCtx.isAfterShift;
+    let shift_ended = userRole !== 'admin' && record && record.clock_in && !record.clock_out && shiftCtx.isAfterShift;
+
+    // If holding an open record from an earlier date, evaluate shift end against that record's end timestamp
+    if (record && record.clock_in && !record.clock_out && record.attendance_date !== shiftCtx.shiftDate) {
+      const recEndDate = addDays(record.attendance_date, shiftCtx.isOvernight ? 1 : 0);
+      const minsAfterRecEnd = diffMinutesBetween(recEndDate, `${userEndTime}:00`, dateStr, timeStr);
+      is_before_shift = false;
+      is_after_shift = userRole !== 'admin' && minsAfterRecEnd >= 0;
+      shift_ended = userRole !== 'admin' && minsAfterRecEnd >= 0;
+    }
 
     let is_locked = false;
     let lock_reason = null;
@@ -161,17 +156,16 @@ router.get('/today', verifyToken, async (req, res) => {
         is_locked = true;
         lock_reason = 'clocked_out';
       } else if ((!record || !record.clock_in) && is_after_shift) {
-        // Shift has already ended and employee never clocked in today: lock account and block attendance
+        // Shift has already ended and employee never clocked in for this shift: lock account and block attendance
         is_locked = true;
         lock_reason = 'shift_ended_no_attendance';
       }
     }
 
-    // Requires morning attendance ONLY if not clocked in yet and shift has not ended
+    // Requires attendance ONLY if not clocked in yet and shift has not ended
     const requires_morning_attendance = userRole !== 'admin' && (!record || !record.clock_in) && !activeLeave && !is_locked && !is_after_shift;
 
-    // Shift ended check: clocked in, not clocked out, current time >= shift end, no active approved overtime
-    const shift_ended = userRole !== 'admin' && record && record.clock_in && !record.clock_out && (currentMins >= endMins);
+    // Shift ended check: clocked in, not clocked out, shift ended, no active approved overtime
     const requires_shift_end_action = shift_ended && !activeOvertime;
 
     let fingerprintCred = user?.fingerprint_credential || null;
@@ -291,59 +285,43 @@ router.post('/clock-in', verifyToken, async (req, res) => {
     const emp = await getOrCreateEmployeeForUser(user);
     const resolvedEmpId = user.employee_id || emp?.id || 0;
 
-    // Check if already clocked in today (by user_id OR linked employee_id)
+    // Get shift settings & resolve effective shift
+    const settings = await getAttendanceSettings(db);
+    const { startTime: effectiveStartTime, endTime: effectiveEndTime } = resolveEffectiveShift(user, settings);
+
+    const shiftCtx = getShiftContext({
+      startTime: effectiveStartTime,
+      endTime: effectiveEndTime,
+      nowDateStr: dateStr,
+      nowTimeStr: timeStr
+    });
+    const targetShiftDate = shiftCtx.shiftDate;
+
+    // Check if already clocked in for this shift (by user_id OR linked employee_id)
     const existing = await db.getAsync(`
       SELECT * FROM employee_attendance 
       WHERE (user_id = ? OR (employee_id IS NOT NULL AND employee_id = ?))
         AND attendance_date = ?
       ORDER BY id DESC LIMIT 1
-    `, [userId, resolvedEmpId, dateStr]);
+    `, [userId, resolvedEmpId, targetShiftDate]);
 
     if (existing && existing.clock_in) {
       return res.status(400).json({
         success: false,
         already_clocked_in: true,
-        message: `تم تسجيل الحضور مسبقاً لهذا اليوم في تمام الساعة ${existing.clock_in.includes(' ') ? existing.clock_in.split(' ')[1] : existing.clock_in}`
+        message: `تم تسجيل الحضور مسبقاً لهذا الدوام في تمام الساعة ${existing.clock_in.includes(' ') ? existing.clock_in.split(' ')[1] : existing.clock_in}`
       });
     }
 
-    // Get shift settings
-    const settingsRows = await db.allAsync(`
-      SELECT key, value FROM system_settings 
-      WHERE key IN ('work_start_time', 'work_end_time', 'late_grace_minutes', 'late_hourly_rate_multiplier')
-    `);
-    const settings = {
-      work_start_time: '09:00',
-      work_end_time: '17:00',
-      late_grace_minutes: '15',
-      late_hourly_rate_multiplier: '1.0'
-    };
-    settingsRows.forEach(r => { settings[r.key] = r.value; });
-
-    // Calculate delay with effective user shift or company default
-    const effectiveStartTime = user?.work_start_time || settings.work_start_time || '09:00';
-    const effectiveEndTime = user?.work_end_time || settings.work_end_time || '17:00';
-    const startMins = timeToMinutes(effectiveStartTime);
     const graceMins = parseInt(settings.late_grace_minutes, 10) || 15;
-    const currentMins = timeToMinutes(timeStr);
 
     let lateMinutes = 0;
     let lateDeductionAmount = 0;
     let status = 'present';
 
     // Strict Enforcement: Block early clock-in before official shift start time
-    if (user.role !== 'admin' && currentMins < startMins) {
-      const diffMins = startMins - currentMins;
-      const hours = Math.floor(diffMins / 60);
-      const mins = diffMins % 60;
-      let remainingStr = '';
-      if (hours > 0 && mins > 0) {
-        remainingStr = `${hours} ساعة و ${mins} دقيقة`;
-      } else if (hours > 0) {
-        remainingStr = `${hours} ساعة`;
-      } else {
-        remainingStr = `${mins} دقيقة`;
-      }
+    if (user.role !== 'admin' && shiftCtx.isBeforeShift) {
+      const remainingStr = formatRemainingTimeAr(shiftCtx.minutesUntilStart);
 
       return res.status(400).json({
         success: false,
@@ -355,23 +333,22 @@ router.post('/clock-in', verifyToken, async (req, res) => {
     }
 
     // Strict Enforcement 2: Block clock-in after official shift end time
-    const endMins = timeToMinutes(effectiveEndTime);
-    if (user.role !== 'admin' && currentMins >= endMins) {
+    if (user.role !== 'admin' && shiftCtx.isAfterShift) {
       return res.status(400).json({
         success: false,
         shift_ended_blocked: true,
         effective_end_time: effectiveEndTime,
         current_time: timeStr,
-        message: `انتهى وقت الدوام الرسمي لهذا اليوم في تمام الساعة (${effectiveEndTime}). لا يمكن تسجيل الحضور بعد انتهاء مواعيد العمل الرسمية.`
+        message: `انتهى وقت الدوام الرسمي لهذه الوردية في تمام الساعة (${effectiveEndTime}). لا يمكن تسجيل الحضور بعد انتهاء مواعيد العمل الرسمية.`
       });
     }
 
-    if (currentMins > (startMins + graceMins)) {
-      lateMinutes = currentMins - startMins;
+    if (shiftCtx.minutesSinceStart > graceMins) {
+      lateMinutes = shiftCtx.minutesSinceStart;
       status = 'late';
 
       const basicSalary = Number(emp?.basic_salary || 0);
-      const shiftHours = Math.max(1, (timeToMinutes(effectiveEndTime) - startMins) / 60) || 8;
+      const shiftHours = shiftCtx.shiftHours || 8;
       
       let hourlyRate = basicSalary > 0 ? (basicSalary / 30) / shiftHours : 35;
       const multiplier = parseFloat(settings.late_hourly_rate_multiplier) || 1.0;
@@ -385,7 +362,7 @@ router.post('/clock-in', verifyToken, async (req, res) => {
             ) VALUES (?, ?, 'late_arrival', ?, ?, ?, ?)
           `, [
             emp.id,
-            dateStr,
+            targetShiftDate,
             Math.round((lateMinutes / (shiftHours * 60)) * 100) / 100,
             lateDeductionAmount,
             `خصم تأخير عن الحضور (${lateMinutes} دقيقة) - موعد الحضور الرسمي ${effectiveStartTime}`,
@@ -432,7 +409,7 @@ router.post('/clock-in', verifyToken, async (req, res) => {
       `, [
         emp?.id || null,
         userId,
-        dateStr,
+        targetShiftDate,
         fullIso,
         method,
         photo,
@@ -522,12 +499,33 @@ router.post('/clock-out', verifyToken, async (req, res) => {
     const emp = await getOrCreateEmployeeForUser(user);
     const resolvedEmpId = user.employee_id || emp?.id || 0;
 
-    const existing = await db.getAsync(`
+    // Fetch shift settings & resolve effective shift
+    const settings = await getAttendanceSettings(db);
+    const { startTime: effectiveStartTime, endTime: effectiveEndTime } = resolveEffectiveShift(user, settings);
+    const shiftCtx = getShiftContext({
+      startTime: effectiveStartTime,
+      endTime: effectiveEndTime,
+      nowDateStr: dateStr,
+      nowTimeStr: timeStr
+    });
+
+    let existing = await db.getAsync(`
       SELECT * FROM employee_attendance 
       WHERE (user_id = ? OR (employee_id IS NOT NULL AND employee_id = ?))
         AND attendance_date = ?
       ORDER BY id DESC LIMIT 1
-    `, [userId, resolvedEmpId, dateStr]);
+    `, [userId, resolvedEmpId, shiftCtx.shiftDate]);
+
+    // Fallback: if no record on computed shiftDate (or already closed), check open un-clocked-out shift from yesterday
+    if (!existing) {
+      const yesterdayStr = addDays(dateStr, -1);
+      existing = await db.getAsync(`
+        SELECT * FROM employee_attendance 
+        WHERE (user_id = ? OR (employee_id IS NOT NULL AND employee_id = ?))
+          AND attendance_date = ? AND clock_in IS NOT NULL AND clock_out IS NULL
+        ORDER BY id DESC LIMIT 1
+      `, [userId, resolvedEmpId, yesterdayStr]);
+    }
 
     if (!existing || !existing.clock_in) {
       return res.status(400).json({
@@ -565,25 +563,9 @@ router.post('/clock-out', verifyToken, async (req, res) => {
       }
     }
 
-    // Fetch shift settings
-    const settingsRows = await db.allAsync(`
-      SELECT key, value FROM system_settings 
-      WHERE key IN ('work_start_time', 'work_end_time', 'overtime_hourly_multiplier', 'clock_out_lockout_enabled')
-    `);
-    const settings = {
-      work_start_time: '09:00',
-      work_end_time: '17:00',
-      overtime_hourly_multiplier: '1.5',
-      clock_out_lockout_enabled: '1'
-    };
-    settingsRows.forEach(r => { settings[r.key] = r.value; });
-
-    // Calculate overtime with effective user shift or company default
-    const effectiveStartTime = user?.work_start_time || settings.work_start_time || '09:00';
-    const effectiveEndTime = user?.work_end_time || settings.work_end_time || '17:00';
-    const endMins = timeToMinutes(effectiveEndTime);
-    const startMins = timeToMinutes(effectiveStartTime);
-    const currentMins = timeToMinutes(timeStr);
+    // Calculate overtime accurately across midnight using shift's actual end date
+    const recordEndDate = addDays(existing.attendance_date, shiftCtx.isOvernight ? 1 : 0);
+    const minsAfterEnd = diffMinutesBetween(recordEndDate, `${effectiveEndTime}:00`, dateStr, timeStr);
 
     let overtimeMinutes = 0;
     let overtimeBonusAmount = 0;
@@ -592,25 +574,23 @@ router.post('/clock-out', verifyToken, async (req, res) => {
 
     let approvedOvertime = null;
 
-    if (currentMins > endMins) {
+    if (minsAfterEnd > 0) {
       // Check if employee has an active approved overtime request from the manager
       approvedOvertime = await db.getAsync(`
         SELECT * FROM overtime_requests
         WHERE (user_id = ? OR (user_id IN (SELECT id FROM users WHERE employee_id = ? AND employee_id IS NOT NULL)))
-          AND request_date = ? AND status = 'approved' AND is_used = 0
-          AND datetime('now', 'localtime') <= datetime(expires_at)
+          AND request_date IN (?, ?) AND status = 'approved' AND is_used = 0
+          AND datetime(?) <= datetime(expires_at)
         ORDER BY id DESC LIMIT 1
-      `, [userId, resolvedEmpId, dateStr]);
+      `, [userId, resolvedEmpId, existing.attendance_date, dateStr, fullIso]);
 
       if (approvedOvertime) {
         // Manager approved overtime!
         const maxApprovedMins = Math.round((Number(approvedOvertime.approved_hours) || 1) * 60);
-        const rawOvertimeMins = currentMins - endMins;
-        overtimeMinutes = Math.min(rawOvertimeMins, maxApprovedMins);
+        overtimeMinutes = Math.min(minsAfterEnd, maxApprovedMins);
 
-        const emp = await getOrCreateEmployeeForUser(user);
         const basicSalary = Number(emp?.basic_salary || 0);
-        const shiftHours = Math.max(1, (endMins - startMins) / 60) || 8;
+        const shiftHours = shiftCtx.shiftHours || 8;
         
         let hourlyRate = basicSalary > 0 ? (basicSalary / 30) / shiftHours : 35;
         const multiplier = parseFloat(settings.overtime_hourly_multiplier) || 1.5;
@@ -629,7 +609,7 @@ router.post('/clock-out', verifyToken, async (req, res) => {
               emp.id,
               userId,
               existing.id,
-              `OT-${dateStr}`,
+              `OT-${existing.attendance_date}`,
               overtimeMinutes,
               multiplier,
               overtimeBonusAmount,
@@ -650,11 +630,10 @@ router.post('/clock-out', verifyToken, async (req, res) => {
         } catch (e) {}
 
       } else {
-        // NO approved overtime from manager:
-        // Capped at official shift end time! "يتحسب وقت الانصراف بتاعه من وقت انتهاء عمله الرسمي لا يحسب اي وقت زيادة الا لو ضغط زر طلب وقت اضافي من المدير والمدير وافق"
+        // NO approved overtime from manager: capped at official shift end date+time
         overtimeMinutes = 0;
         overtimeBonusAmount = 0;
-        finalClockOut = `${dateStr} ${effectiveEndTime}:00`;
+        finalClockOut = `${recordEndDate} ${effectiveEndTime}:00`;
         finalNotes += (finalNotes ? ' | ' : '') + `تم اعتماد وقت الانصراف في موعد نهاية الدوام الرسمي (${effectiveEndTime}) لعدم وجود موافقة وقت إضافي معتمدة من المدير (وقت النقر الفعلي: ${timeStr})`;
       }
     } else {
@@ -680,13 +659,13 @@ router.post('/clock-out', verifyToken, async (req, res) => {
       WHERE id = ?
     `, [resolvedEmpId || null, finalClockOut, method, photo, latitude, longitude, overtimeMinutes, overtimeBonusAmount, finalNotes, existing.id]);
 
-    // Mark any approved overtime requests for today as used
+    // Mark any approved overtime requests for this shift as used
     try {
       await db.runAsync(`
         UPDATE overtime_requests 
         SET is_used = 1 
-        WHERE user_id = ? AND request_date = ?
-      `, [userId, dateStr]);
+        WHERE user_id = ? AND request_date IN (?, ?)
+      `, [userId, existing.attendance_date, dateStr]);
     } catch (e) {}
 
     const updatedRecord = await db.getAsync('SELECT * FROM employee_attendance WHERE id = ?', [existing.id]);
@@ -709,11 +688,11 @@ router.post('/clock-out', verifyToken, async (req, res) => {
       });
     }
 
-    const returnMsg = (currentMins > endMins && !approvedOvertime)
+    const returnMsg = (minsAfterEnd > 0 && !approvedOvertime)
       ? `تم تسجيل الانصراف بنجاح. نظراً لعدم وجود إذن وقت إضافي معتمد من المدير، تم احتساب انصرافك في موعد نهاية الدوام الرسمي (${effectiveEndTime}) دون احتساب أي وقت زيادة.`
       : (overtimeMinutes > 0)
-      ? `تم تسجيل الانصراف بنجاح مع احتساب ${overtimeMinutes} دقيقة وقت إضافي معتمد (${overtimeBonusAmount} ج.م). تم إلغاء تنشيط الحساب حتى بدء دوام الغد.`
-      : `تم تسجيل الانصراف بنجاح في تمام الساعة ${timeStr}. تم إلغاء تنشيط الحساب حتى بدء دوام الغد. نراك غداً على خير!`;
+      ? `تم تسجيل الانصراف بنجاح مع احتساب ${overtimeMinutes} دقيقة وقت إضافي معتمد (${overtimeBonusAmount} ج.م). تم إلغاء تنشيط الحساب حتى بدء الدوام التالي.`
+      : `تم تسجيل الانصراف بنجاح في تمام الساعة ${timeStr}. تم إلغاء تنشيط الحساب حتى بدء الدوام التالي. نراك على خير!`;
 
     res.json({
       success: true,
@@ -935,23 +914,7 @@ router.delete('/:id', verifyToken, requireAdmin, async (req, res) => {
 // -------------------------------------------------------------
 router.get('/settings', verifyToken, requireAdmin, async (req, res) => {
   try {
-    const rows = await db.allAsync(`
-      SELECT key, value FROM system_settings 
-      WHERE key IN (
-        'work_start_time', 'work_end_time', 'late_grace_minutes', 
-        'late_hourly_rate_multiplier', 'overtime_hourly_multiplier', 
-        'clock_out_lockout_enabled'
-      )
-    `);
-    const settings = {
-      work_start_time: '09:00',
-      work_end_time: '17:00',
-      late_grace_minutes: '15',
-      late_hourly_rate_multiplier: '1.0',
-      overtime_hourly_multiplier: '1.5',
-      clock_out_lockout_enabled: '1'
-    };
-    rows.forEach(r => { settings[r.key] = r.value; });
+    const settings = await getAttendanceSettings(db);
     res.json({ success: true, settings });
   } catch (err) {
     res.status(500).json({ success: false, message: 'خطأ في جلب إعدادات الدوام: ' + err.message });
@@ -966,13 +929,23 @@ router.post('/settings', verifyToken, requireAdmin, async (req, res) => {
       late_grace_minutes, 
       late_hourly_rate_multiplier, 
       overtime_hourly_multiplier, 
-      clock_out_lockout_enabled 
+      clock_out_lockout_enabled,
+      apply_to_all_users = true
     } = req.body;
 
+    const finalStart = String(work_start_time || '09:00').trim();
+    const finalEnd = String(work_end_time || '17:00').trim();
+    if (finalStart === finalEnd) {
+      return res.status(400).json({
+        success: false,
+        message: 'لا يمكن أن يكون موعد الحضور مطابقاً تماماً لموعد الانصراف'
+      });
+    }
+
     const entries = [
-      { key: 'work_start_time', value: String(work_start_time || '09:00') },
-      { key: 'work_end_time', value: String(work_end_time || '17:00') },
-      { key: 'late_grace_minutes', value: String(late_grace_minutes || '15') },
+      { key: 'work_start_time', value: finalStart },
+      { key: 'work_end_time', value: finalEnd },
+      { key: 'late_grace_minutes', value: String(late_grace_minutes ?? '15') },
       { key: 'late_hourly_rate_multiplier', value: String(late_hourly_rate_multiplier || '1.0') },
       { key: 'overtime_hourly_multiplier', value: String(overtime_hourly_multiplier || '1.5') },
       { key: 'clock_out_lockout_enabled', value: clock_out_lockout_enabled ? '1' : '0' }
@@ -986,7 +959,19 @@ router.post('/settings', verifyToken, requireAdmin, async (req, res) => {
       `, [item.key, item.value]);
     }
 
-    res.json({ success: true, message: 'تم تحديث إعدادات مواعيد العمل بنجاح' });
+    if (apply_to_all_users !== false) {
+      await db.runAsync(
+        'UPDATE users SET work_start_time = ?, work_end_time = ?',
+        [finalStart, finalEnd]
+      );
+    }
+
+    res.json({
+      success: true,
+      message: apply_to_all_users !== false
+        ? 'تم تحديث إعدادات مواعيد العمل وتطبيقها على جميع الموظفين بنجاح'
+        : 'تم تحديث إعدادات مواعيد العمل الافتراضية للشركة بنجاح'
+    });
   } catch (err) {
     res.status(500).json({ success: false, message: 'خطأ في حفظ الإعدادات: ' + err.message });
   }
@@ -1102,11 +1087,16 @@ router.post('/overtime-requests', verifyToken, async (req, res) => {
     const user = await db.getAsync('SELECT * FROM users WHERE id = ?', [userId]);
     if (!user) return res.status(404).json({ success: false, message: 'المستخدم غير موجود' });
 
+    const settings = await getAttendanceSettings(db);
+    const { startTime, endTime } = resolveEffectiveShift(user, settings);
+    const shiftCtx = getShiftContext({ startTime, endTime, nowDateStr: dateStr, nowTimeStr: timeStr });
+    const reqShiftDate = shiftCtx.shiftDate;
+
     // Check if user has an active overtime or pending request
     const existingPending = await db.getAsync(`
       SELECT * FROM overtime_requests 
-      WHERE user_id = ? AND request_date = ? AND status = 'pending'
-    `, [userId, dateStr]);
+      WHERE user_id = ? AND request_date IN (?, ?) AND status = 'pending'
+    `, [userId, reqShiftDate, dateStr]);
 
     if (existingPending) {
       return res.json({
@@ -1119,7 +1109,7 @@ router.post('/overtime-requests', verifyToken, async (req, res) => {
     const ins = await db.runAsync(`
       INSERT INTO overtime_requests (user_id, employee_id, request_date, reason, status)
       VALUES (?, ?, ?, ?, 'pending')
-    `, [userId, user.employee_id || null, dateStr, reason.trim()]);
+    `, [userId, user.employee_id || null, reqShiftDate, reason.trim()]);
 
     const newReq = await db.getAsync('SELECT * FROM overtime_requests WHERE id = ?', [ins.lastID]);
 
@@ -1134,9 +1124,9 @@ router.post('/overtime-requests', verifyToken, async (req, res) => {
         user.name || 'موظف',
         user.role || 'employee',
         String(ins.lastID),
-        `طلب وقت إضافي لتاريخ ${dateStr}`,
+        `طلب وقت إضافي لتاريخ ${reqShiftDate}`,
         reason.trim() || '',
-        JSON.stringify({ request_date: dateStr })
+        JSON.stringify({ request_date: reqShiftDate })
       ]);
     } catch (e) {
       console.error('Error mirroring overtime request to manager_action_requests:', e);
@@ -1155,7 +1145,7 @@ router.post('/overtime-requests', verifyToken, async (req, res) => {
       io.emit('manager-action-request', {
         action_type: 'overtime',
         user_name: user.name || 'موظف',
-        resource_title: `طلب وقت إضافي لتاريخ ${dateStr}`,
+        resource_title: `طلب وقت إضافي لتاريخ ${reqShiftDate}`,
         reason: reason.trim() || '',
         status: 'pending'
       });
@@ -1175,13 +1165,18 @@ router.post('/overtime-requests', verifyToken, async (req, res) => {
 // Check active approved overtime (Employee)
 router.get('/overtime-requests/active', verifyToken, async (req, res) => {
   try {
-    const { dateStr } = getLocalTimeData();
+    const { dateStr, timeStr, fullIso } = getLocalTimeData();
+    const user = await db.getAsync('SELECT * FROM users WHERE id = ?', [req.user.id]);
+    const settings = await getAttendanceSettings(db);
+    const { startTime, endTime } = resolveEffectiveShift(user, settings);
+    const shiftCtx = getShiftContext({ startTime, endTime, nowDateStr: dateStr, nowTimeStr: timeStr });
+
     const active = await db.getAsync(`
       SELECT * FROM overtime_requests
-      WHERE user_id = ? AND request_date = ? AND status = 'approved' AND is_used = 0
-        AND datetime('now', 'localtime') <= datetime(expires_at)
+      WHERE user_id = ? AND request_date IN (?, ?) AND status = 'approved' AND is_used = 0
+        AND datetime(?) <= datetime(expires_at)
       ORDER BY id DESC LIMIT 1
-    `, [req.user.id, dateStr]);
+    `, [req.user.id, shiftCtx.shiftDate, dateStr, fullIso]);
 
     res.json({
       success: true,
@@ -1197,15 +1192,16 @@ router.get('/overtime-requests/active', verifyToken, async (req, res) => {
 router.get('/overtime-requests/pending', verifyToken, requireAdmin, async (req, res) => {
   try {
     const { dateStr } = getLocalTimeData();
+    const yesterdayStr = addDays(dateStr, -1);
     const requests = await db.allAsync(`
       SELECT otr.*, u.name as user_name, u.username as user_username, u.role as user_role, u.work_end_time,
              e.name as employee_name, e.job_title as employee_job_title
       FROM overtime_requests otr
       JOIN users u ON otr.user_id = u.id
       LEFT JOIN employees e ON otr.employee_id = e.id
-      WHERE otr.request_date = ? AND otr.status = 'pending'
+      WHERE otr.request_date IN (?, ?) AND otr.status = 'pending'
       ORDER BY otr.id DESC
-    `, [dateStr]);
+    `, [dateStr, yesterdayStr]);
 
     res.json({ success: true, requests });
   } catch (err) {
@@ -1231,13 +1227,7 @@ router.put('/overtime-requests/:id/respond', verifyToken, requireAdmin, async (r
 
     if (status === 'approved') {
       const expDate = new Date(Date.now() + hoursNum * 3600 * 1000);
-      const year = expDate.getFullYear();
-      const month = String(expDate.getMonth() + 1).padStart(2, '0');
-      const day = String(expDate.getDate()).padStart(2, '0');
-      const hours = String(expDate.getHours()).padStart(2, '0');
-      const mins = String(expDate.getMinutes()).padStart(2, '0');
-      const secs = String(expDate.getSeconds()).padStart(2, '0');
-      expiresAt = `${year}-${month}-${day} ${hours}:${mins}:${secs}`;
+      expiresAt = getLocalTimeData(expDate).fullIso;
     }
 
     await db.runAsync(`

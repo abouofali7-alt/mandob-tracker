@@ -13,6 +13,7 @@ import Modal from '../../components/Modal';
 import SearchableSelect from '../../components/SearchableSelect';
 import { useDebounce } from '../../hooks/useDebounce';
 import BiometricEnrollmentSection from '../../components/BiometricEnrollmentSection';
+import { formatTime12hAr, isOvernightShift } from '../../utils/shiftTime';
 
 // Available System Modules & Permissions
 export const SYSTEM_PERMISSIONS = [
@@ -138,6 +139,7 @@ export default function UsersPermissionsPage() {
   const [createStartTime, setCreateStartTime] = useState('09:00');
   const [createEndTime, setCreateEndTime] = useState('17:00');
   const [createInheritedBio, setCreateInheritedBio] = useState(null);
+  const [companyShiftDefaults, setCompanyShiftDefaults] = useState({ start: '09:00', end: '17:00' });
   const [submittingCreate, setSubmittingCreate] = useState(false);
   const [createError, setCreateError] = useState('');
 
@@ -165,12 +167,19 @@ export default function UsersPermissionsPage() {
   const loadUsers = async () => {
     try {
       setLoading(true);
-      const [res, empRes, catRes, prodRes] = await Promise.all([
+      const [res, empRes, catRes, prodRes, shiftRes] = await Promise.all([
         api.getUsers(),
         api.getEmployees().catch(() => ({ success: false, employees: [] })),
         api.getCategories().catch(() => ({ success: false, categories: [] })),
-        api.getProducts().catch(() => ({ success: false, products: [] }))
+        api.getProducts().catch(() => ({ success: false, products: [] })),
+        api.getAttendanceSettings().catch(() => null)
       ]);
+      if (shiftRes?.success && shiftRes?.settings) {
+        setCompanyShiftDefaults({
+          start: shiftRes.settings.work_start_time || '09:00',
+          end: shiftRes.settings.work_end_time || '17:00'
+        });
+      }
       if (res.success) {
         setUsers(res.users || []);
       }
@@ -256,8 +265,8 @@ export default function UsersPermissionsPage() {
     setCreateSalesDepartment('');
     setCreateFacePhoto(null);
     setCreateFingerprint(null);
-    setCreateStartTime('09:00');
-    setCreateEndTime('17:00');
+    setCreateStartTime(companyShiftDefaults.start || '09:00');
+    setCreateEndTime(companyShiftDefaults.end || '17:00');
     setCreateInheritedBio(null);
     setCreateError('');
     setIsCreateOpen(true);
@@ -317,6 +326,11 @@ export default function UsersPermissionsPage() {
 
     if (!createName.trim() || !createUsername.trim() || !createPassword.trim()) {
       setCreateError('الاسم واسم المستخدم وكلمة المرور مطلوبة');
+      return;
+    }
+
+    if (createStartTime === createEndTime) {
+      setCreateError('لا يمكن أن يكون موعد الحضور مطابقاً تماماً لموعد الانصراف');
       return;
     }
 
@@ -420,6 +434,11 @@ export default function UsersPermissionsPage() {
   const handleEditSubmit = async (e) => {
     e.preventDefault();
     if (!editingUser) return;
+
+    if (editStartTime === editEndTime) {
+      setEditError('لا يمكن أن يكون موعد الحضور مطابقاً تماماً لموعد الانصراف');
+      return;
+    }
 
     setSubmittingEdit(true);
     setEditError('');
@@ -673,8 +692,9 @@ export default function UsersPermissionsPage() {
 
                       <td className="py-3.5 px-4 text-center">
                         <div className="flex flex-col items-center gap-1">
-                          <div className="font-mono text-[10px] bg-slate-100 text-slate-700 px-2 py-0.5 rounded-md font-bold">
-                            {u.work_start_time || '09:00'} - {u.work_end_time || '17:00'}
+                          <div className="text-[10px] bg-slate-100 text-slate-700 px-2 py-0.5 rounded-md font-bold">
+                            {formatTime12hAr(u.work_start_time || '09:00')} - {formatTime12hAr(u.work_end_time || '17:00')}
+                            {isOvernightShift(u.work_start_time || '09:00', u.work_end_time || '17:00') ? ' (+1)' : ''}
                           </div>
                           <div className="flex items-center gap-1">
                             <span

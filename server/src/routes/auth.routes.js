@@ -4,6 +4,51 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const { db } = require('../config/db');
 const { JWT_SECRET, verifyToken } = require('../middleware/auth');
+const {
+  getCairoTimeData,
+  getShiftContext,
+  getAttendanceSettings,
+  resolveEffectiveShift
+} = require('../utils/shiftTime');
+
+async function checkUserLockState(user) {
+  if (!user || user.role === 'admin') {
+    return { isLocked: false, lockReason: null, activeLeave: null, clockOutTime: null };
+  }
+
+  const { dateStr, timeStr } = getCairoTimeData();
+  const activeLeave = await db.getAsync(`
+    SELECT el.*, e.name as employee_name
+    FROM employee_leaves el
+    LEFT JOIN employees e ON el.employee_id = e.id
+    WHERE (el.user_id = ? OR (el.employee_id IS NOT NULL AND el.employee_id = ?))
+      AND el.status = 'approved'
+      AND date(?) BETWEEN date(el.start_date) AND date(el.end_date)
+  `, [user.id, user.employee_id || 0, dateStr]);
+
+  if (activeLeave) {
+    return { isLocked: true, lockReason: 'on_leave', activeLeave, clockOutTime: null };
+  }
+
+  const settings = await getAttendanceSettings(db);
+  const { startTime, endTime } = resolveEffectiveShift(user, settings);
+  const shiftCtx = getShiftContext({ startTime, endTime, nowDateStr: dateStr, nowTimeStr: timeStr });
+
+  const shiftAtt = await db.getAsync(`
+    SELECT ea.*
+    FROM employee_attendance ea
+    WHERE (ea.user_id = ? OR (ea.employee_id IS NOT NULL AND ea.employee_id = ?))
+      AND ea.attendance_date = ?
+    ORDER BY ea.id DESC LIMIT 1
+  `, [user.id, user.employee_id || 0, shiftCtx.shiftDate]);
+
+  if (shiftAtt && shiftAtt.clock_out && settings.clock_out_lockout_enabled !== '0') {
+    const outTime = shiftAtt.clock_out.includes(' ') ? shiftAtt.clock_out.split(' ')[1] : shiftAtt.clock_out;
+    return { isLocked: true, lockReason: 'clocked_out', activeLeave: null, clockOutTime: outTime };
+  }
+
+  return { isLocked: false, lockReason: null, activeLeave: null, clockOutTime: null };
+}
 
 // POST /api/auth/login
 router.post('/login', async (req, res) => {
@@ -25,46 +70,22 @@ router.post('/login', async (req, res) => {
     }
 
     // Lockout checks for non-admin accounts
-    if (user.role !== 'admin') {
-      // 1. Check approved leave covering today
-      const activeLeave = await db.getAsync(`
-        SELECT el.*, e.name as employee_name
-        FROM employee_leaves el
-        LEFT JOIN employees e ON el.employee_id = e.id
-        WHERE (el.user_id = ? OR (el.employee_id IS NOT NULL AND el.employee_id = ?))
-          AND el.status = 'approved'
-          AND date('now', 'localtime') BETWEEN date(el.start_date) AND date(el.end_date)
-      `, [user.id, user.employee_id || 0]);
-
-      if (activeLeave) {
-        return res.status(403).json({
-          success: false,
-          locked: true,
-          lock_reason: 'on_leave',
-          message: `عذراً، حسابك غير نشط اليوم لوجود إجازة رسمية معتمدة من الإدارة (من ${activeLeave.start_date} إلى ${activeLeave.end_date}). نتمنى لك إجازة سعيدة!`
-        });
-      }
-
-      // 2. Check if clocked out today (for this user OR any account linked to this employee)
-      const clockoutCheck = await db.getAsync(`
-        SELECT ea.*, s.value as lockout_enabled
-        FROM employee_attendance ea
-        LEFT JOIN system_settings s ON s.key = 'clock_out_lockout_enabled'
-        WHERE (ea.user_id = ? OR (ea.employee_id IS NOT NULL AND ea.employee_id = ?))
-          AND ea.attendance_date = date('now', 'localtime')
-          AND ea.clock_out IS NOT NULL
-        ORDER BY ea.id DESC LIMIT 1
-      `, [user.id, user.employee_id || 0]);
-
-      if (clockoutCheck && clockoutCheck.lockout_enabled !== '0') {
-        const outTime = clockoutCheck.clock_out.includes(' ') ? clockoutCheck.clock_out.split(' ')[1] : clockoutCheck.clock_out;
-        return res.status(403).json({
-          success: false,
-          locked: true,
-          lock_reason: 'clocked_out',
-          message: `تم تسجيل انصرافك لهذا اليوم في تمام الساعة ${outTime}. تم إلغاء تنشيط الحساب حتى بدء موعد دوام الغد.`
-        });
-      }
+    const lockState = await checkUserLockState(user);
+    if (lockState.isLocked && lockState.lockReason === 'on_leave') {
+      return res.status(403).json({
+        success: false,
+        locked: true,
+        lock_reason: 'on_leave',
+        message: `عذراً، حسابك غير نشط اليوم لوجود إجازة رسمية معتمدة من الإدارة (من ${lockState.activeLeave.start_date} إلى ${lockState.activeLeave.end_date}). نتمنى لك إجازة سعيدة!`
+      });
+    }
+    if (lockState.isLocked && lockState.lockReason === 'clocked_out') {
+      return res.status(403).json({
+        success: false,
+        locked: true,
+        lock_reason: 'clocked_out',
+        message: `تم تسجيل انصرافك لهذا الدوام في تمام الساعة ${lockState.clockOutTime}. تم إلغاء تنشيط الحساب حتى بدء موعد الدوام التالي.`
+      });
     }
 
     const token = jwt.sign(
@@ -174,39 +195,7 @@ router.get('/me', verifyToken, async (req, res) => {
     }
 
     // Check lock state for non-admins
-    let isLocked = false;
-    let lockReason = null;
-    let activeLeave = null;
-
-    if (user.role !== 'admin') {
-      activeLeave = await db.getAsync(`
-        SELECT el.*, e.name as employee_name
-        FROM employee_leaves el
-        LEFT JOIN employees e ON el.employee_id = e.id
-        WHERE (el.user_id = ? OR (el.employee_id IS NOT NULL AND el.employee_id = ?))
-          AND el.status = 'approved'
-          AND date('now', 'localtime') BETWEEN date(el.start_date) AND date(el.end_date)
-      `, [user.id, user.employee_id || 0]);
-
-      if (activeLeave) {
-        isLocked = true;
-        lockReason = 'on_leave';
-      } else {
-        const todayAtt = await db.getAsync(`
-          SELECT ea.*, s.value as lockout_enabled
-          FROM employee_attendance ea
-          LEFT JOIN system_settings s ON s.key = 'clock_out_lockout_enabled'
-          WHERE (ea.user_id = ? OR (ea.employee_id IS NOT NULL AND ea.employee_id = ?))
-            AND ea.attendance_date = date('now', 'localtime')
-          ORDER BY ea.id DESC LIMIT 1
-        `, [user.id, user.employee_id || 0]);
-
-        if (todayAtt && todayAtt.clock_out && todayAtt.lockout_enabled !== '0') {
-          isLocked = true;
-          lockReason = 'clocked_out';
-        }
-      }
-    }
+    const lockState = await checkUserLockState(user);
 
     res.json({ 
       success: true, 
@@ -218,9 +207,9 @@ router.get('/me', verifyToken, async (req, res) => {
         fingerprint_credential: fingerprintCred,
         face_photo: facePhoto
       },
-      is_locked: isLocked,
-      lock_reason: lockReason,
-      active_leave: activeLeave
+      is_locked: lockState.isLocked,
+      lock_reason: lockState.lockReason,
+      active_leave: lockState.activeLeave
     });
   } catch (err) {
     res.status(500).json({ success: false, message: 'خطأ في جلب بيانات المستخدم' });
