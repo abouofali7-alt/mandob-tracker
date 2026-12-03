@@ -462,9 +462,8 @@ export default function RepsPage() {
                 value={formData.username}
                 onChange={(e) => setFormData({ ...formData, username: e.target.value })}
                 placeholder="rep_ahmed"
-                disabled={!!editingRep}
                 required
-                className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm disabled:opacity-60"
+                className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm"
               />
             </div>
             <div>

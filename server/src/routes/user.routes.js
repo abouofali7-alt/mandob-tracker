@@ -166,10 +166,32 @@ router.post('/reps', verifyToken, requireAdmin, async (req, res) => {
   }
 });
 
+// Helper: validate non-empty unique username on update
+async function resolveUpdatedUsername(username, existingUsername, userId) {
+  if (username === undefined) return existingUsername;
+  const trimmed = String(username).trim();
+  if (!trimmed) {
+    const err = new Error('اسم الدخول (Username) مطلوب');
+    err.statusCode = 400;
+    throw err;
+  }
+  const conflict = await db.getAsync(
+    'SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND id != ?',
+    [trimmed, userId]
+  );
+  if (conflict) {
+    const err = new Error('اسم الدخول مستخدم بالفعل لحساب آخر');
+    err.statusCode = 400;
+    throw err;
+  }
+  return trimmed;
+}
+
 // PUT /api/users/reps/:id (Admin only)
 router.put('/reps/:id', verifyToken, requireAdmin, async (req, res) => {
   const { 
     name, 
+    username,
     phone, 
     password, 
     status, 
@@ -186,27 +208,28 @@ router.put('/reps/:id', verifyToken, requireAdmin, async (req, res) => {
       return res.status(404).json({ success: false, message: 'المندوب غير موجود' });
     }
 
+    const finalUsername = await resolveUpdatedUsername(username, existingRep.username, repId);
     const finalEmpId = employee_id !== undefined ? (employee_id ? Number(employee_id) : null) : existingRep.employee_id;
     const finalEmploymentType = employment_type !== undefined ? (employment_type === 'piece_rate' ? 'piece_rate' : 'salary') : (existingRep.employment_type || 'salary');
     const finalCommType = default_commission_type !== undefined ? (['percent', 'fixed', 'item_commissions'].includes(default_commission_type) ? default_commission_type : 'fixed') : (existingRep.default_commission_type || 'fixed');
     const finalCommValue = default_commission_value !== undefined ? Number(default_commission_value) : (existingRep.default_commission_value || 0);
 
     if (password && password.trim().length > 0) {
-      const passwordHash = await bcrypt.hash(password, 10);
+      const passwordHash = await bcrypt.hash(password.trim(), 10);
       await db.runAsync(
         `UPDATE users 
-         SET name = ?, phone = ?, password_hash = ?, status = ?, employee_id = ?,
+         SET name = ?, username = ?, phone = ?, password_hash = ?, status = ?, employee_id = ?,
              employment_type = ?, default_commission_type = ?, default_commission_value = ?
          WHERE id = ? AND role = 'rep'`,
-        [name.trim(), phone ? phone.trim() : '', passwordHash, status || 'active', finalEmpId, finalEmploymentType, finalCommType, finalCommValue, repId]
+        [name.trim(), finalUsername, phone ? phone.trim() : '', passwordHash, status || 'active', finalEmpId, finalEmploymentType, finalCommType, finalCommValue, repId]
       );
     } else {
       await db.runAsync(
         `UPDATE users 
-         SET name = ?, phone = ?, status = ?, employee_id = ?,
+         SET name = ?, username = ?, phone = ?, status = ?, employee_id = ?,
              employment_type = ?, default_commission_type = ?, default_commission_value = ?
          WHERE id = ? AND role = 'rep'`,
-        [name.trim(), phone ? phone.trim() : '', status || 'active', finalEmpId, finalEmploymentType, finalCommType, finalCommValue, repId]
+        [name.trim(), finalUsername, phone ? phone.trim() : '', status || 'active', finalEmpId, finalEmploymentType, finalCommType, finalCommValue, repId]
       );
     }
 
@@ -216,7 +239,7 @@ router.put('/reps/:id', verifyToken, requireAdmin, async (req, res) => {
     );
     res.json({ success: true, message: 'تم تحديث بيانات المندوب بنجاح', rep: updated });
   } catch (err) {
-    res.status(500).json({ success: false, message: 'خطأ في تحديث حساب المندوب' });
+    res.status(err.statusCode || 500).json({ success: false, message: err.message || 'خطأ في تحديث حساب المندوب' });
   }
 });
 
@@ -403,11 +426,11 @@ router.put('/sidebar-order', verifyToken, async (req, res) => {
   }
 });
 
-// PUT /api/users/:id - Update user details, role, permissions, status, or reset password (Admin only)
+// PUT /api/users/:id - Update user details, username, role, permissions, status, or reset password (Admin only)
 router.put('/:id', verifyToken, requireAdmin, async (req, res) => {
   const userId = req.params.id;
   const { 
-    name, phone, job_title, role, permissions, status, password, 
+    name, username, phone, job_title, role, permissions, status, password, 
     employee_id, sales_department, face_photo, fingerprint_credential,
     work_start_time, work_end_time
   } = req.body;
@@ -418,11 +441,22 @@ router.put('/:id', verifyToken, requireAdmin, async (req, res) => {
       return res.status(404).json({ success: false, message: 'المستخدم غير موجود' });
     }
 
+    const newUsername = await resolveUpdatedUsername(username, existing.username, userId);
     const newName = name !== undefined ? name.trim() : existing.name;
     const newPhone = phone !== undefined ? phone.trim() : existing.phone;
     const newJob = job_title !== undefined ? job_title.trim() : existing.job_title;
     const newRole = role !== undefined ? role : existing.role;
     const newStatus = status !== undefined ? status : existing.status;
+
+    if (Number(userId) === Number(req.user.id)) {
+      if (newStatus !== 'active') {
+        return res.status(400).json({ success: false, message: 'لا يمكنك تعطيل حسابك الحالي المسجل به الدخول' });
+      }
+      if (existing.role === 'admin' && newRole !== 'admin') {
+        return res.status(400).json({ success: false, message: 'لا يمكنك إزالة صلاحية المدير العام عن حسابك الحالي' });
+      }
+    }
+
     const newPerms = permissions !== undefined ? JSON.stringify(permissions) : existing.permissions;
     const finalEmpId = employee_id !== undefined ? (employee_id ? Number(employee_id) : null) : existing.employee_id;
     const finalSalesDept = sales_department !== undefined ? (sales_department ? sales_department.trim() : null) : existing.sales_department;
@@ -451,24 +485,24 @@ router.put('/:id', verifyToken, requireAdmin, async (req, res) => {
       const passwordHash = await bcrypt.hash(password.trim(), 10);
       await db.runAsync(`
         UPDATE users 
-        SET name = ?, phone = ?, job_title = ?, role = ?, permissions = ?, status = ?, 
+        SET name = ?, username = ?, phone = ?, job_title = ?, role = ?, permissions = ?, status = ?, 
             employee_id = ?, sales_department = ?, face_photo = ?, fingerprint_credential = ?,
             work_start_time = ?, work_end_time = ?, password_hash = ?
         WHERE id = ?
       `, [
-        newName, newPhone, newJob, newRole, newPerms, newStatus, 
+        newName, newUsername, newPhone, newJob, newRole, newPerms, newStatus, 
         finalEmpId, finalSalesDept, finalFacePhoto, finalFingerprint,
         finalStartTime, finalEndTime, passwordHash, userId
       ]);
     } else {
       await db.runAsync(`
         UPDATE users 
-        SET name = ?, phone = ?, job_title = ?, role = ?, permissions = ?, status = ?, 
+        SET name = ?, username = ?, phone = ?, job_title = ?, role = ?, permissions = ?, status = ?, 
             employee_id = ?, sales_department = ?, face_photo = ?, fingerprint_credential = ?,
             work_start_time = ?, work_end_time = ?
         WHERE id = ?
       `, [
-        newName, newPhone, newJob, newRole, newPerms, newStatus, 
+        newName, newUsername, newPhone, newJob, newRole, newPerms, newStatus, 
         finalEmpId, finalSalesDept, finalFacePhoto, finalFingerprint,
         finalStartTime, finalEndTime, userId
       ]);
@@ -486,12 +520,12 @@ router.put('/:id', verifyToken, requireAdmin, async (req, res) => {
 
     res.json({
       success: true,
-      message: 'تم تحديث بيانات الحساب والبصمات ومواعيد العمل بنجاح',
+      message: 'تم تحديث بيانات الحساب وبيانات الدخول بنجاح',
       user: { ...updated, permissions: perms }
     });
   } catch (err) {
     console.error('Error updating user:', err);
-    res.status(500).json({ success: false, message: 'خطأ في تحديث الحساب: ' + err.message });
+    res.status(err.statusCode || 500).json({ success: false, message: err.message || 'خطأ في تحديث الحساب' });
   }
 });
 
