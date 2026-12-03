@@ -6,6 +6,7 @@ client/dist/
 deployment/cloudflared.exe
 server/backups/
 *.backup*
+server/data.db
 server/data.db-shm
 server/data.db-wal
 scratch/

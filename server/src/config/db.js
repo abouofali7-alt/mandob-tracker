@@ -7,16 +7,14 @@ const bcrypt = require('bcryptjs');
 
 let db;
 
-// Default Turso cloud database configuration (keeps data permanently safe across Render reboots)
-const HQ_DEFAULT_TURSO_URL = 'https://mandob-db-abouofali7.aws-eu-central-1.turso.io';
-const HQ_DEFAULT_TURSO_TOKEN_B64 = 'ZXlKaGJHY2lPaUpGWkVSVFFTSXNJblI1Y0NJNklrcFhWQ0o5LmV5SmhJam9pY25jaUxDSnBZWFFpT2pFM09UVTVOak0yTnpJc0ltbGtJam9pTURGaE1qSTNZbVV0Wmpnd01TMDNZemcwTFRnNE1tRXRNakl4WkRNNU9UVTJZVE5rSWl3aWEybGtJam9pYzA5YVUxRk1jRTAwY0dwRGNtcDNVWGhKVlV0NVltTkVZMk5PUmxWVFFVVjVSRWg0TFVwelpsUlZRU0lzSW5KcFpDSTZJbVl6TUdZMk5EZG1MVGhoTXpJdE5EY3hZeTA0TlRJMExUaGxNbUV5TTJZM04yRXpZaUo5Llh0VjFaSEVaZnJ5Y2pJWUVzNkFwWWxOTkI5blpabnFZd29jUFVsdFZGMUtHb0RPYVo5ZjBMWEdkWVAyUVRRSHdqNElxVHBBcTVoTUhBaExtZEM4WERB';
+const SCHEMA_VERSION = '2026.12.03.1';
 
-const rawTursoUrl = process.env.TURSO_DATABASE_URL || HQ_DEFAULT_TURSO_URL;
-const rawTursoAuthToken = process.env.TURSO_AUTH_TOKEN || Buffer.from(HQ_DEFAULT_TURSO_TOKEN_B64, 'base64').toString('utf8');
+const rawTursoUrl = process.env.TURSO_DATABASE_URL ? process.env.TURSO_DATABASE_URL.trim() : '';
+const rawTursoAuthToken = process.env.TURSO_AUTH_TOKEN ? process.env.TURSO_AUTH_TOKEN.trim() : '';
 
-const normalizedTursoUrl = process.env.USE_LOCAL_SQLITE === 'true'
+const normalizedTursoUrl = (process.env.USE_LOCAL_SQLITE === 'true' || !rawTursoUrl)
   ? null
-  : (rawTursoUrl && rawTursoUrl.startsWith('libsql://') ? rawTursoUrl.replace(/^libsql:\/\//, 'https://') : rawTursoUrl);
+  : (rawTursoUrl.startsWith('libsql://') ? rawTursoUrl.replace(/^libsql:\/\//, 'https://') : rawTursoUrl);
 
 function normalizeSql(sql) {
   if (typeof sql !== 'string') return sql;
@@ -39,21 +37,11 @@ function sanitizeParams(params) {
   return params;
 }
 
-if (normalizedTursoUrl) {
-  const { createClient } = require('@libsql/client');
-  const client = createClient({
-    url: normalizedTursoUrl,
-    authToken: rawTursoAuthToken
-  });
-
-  console.log(`🌐 تم تفعيل وضع قاعدة البيانات السحابية الدائمة (Turso LibSQL): ${normalizedTursoUrl}`);
-
-  db = {
-    isTurso: true,
-    client,
+function makeTursoAdapter(executor) {
+  return {
     async runAsync(sql, params = []) {
       const cleanArgs = sanitizeParams(params);
-      const res = await client.execute({ sql: normalizeSql(sql), args: cleanArgs });
+      const res = await executor.execute({ sql: normalizeSql(sql), args: cleanArgs });
       const lastID = (res.lastInsertRowid !== undefined && res.lastInsertRowid !== null)
         ? Number(res.lastInsertRowid)
         : 0;
@@ -62,16 +50,54 @@ if (normalizedTursoUrl) {
     },
     async getAsync(sql, params = []) {
       const cleanArgs = sanitizeParams(params);
-      const res = await client.execute({ sql: normalizeSql(sql), args: cleanArgs });
+      const res = await executor.execute({ sql: normalizeSql(sql), args: cleanArgs });
       return res.rows[0] || undefined;
     },
     async allAsync(sql, params = []) {
       const cleanArgs = sanitizeParams(params);
-      const res = await client.execute({ sql: normalizeSql(sql), args: cleanArgs });
+      const res = await executor.execute({ sql: normalizeSql(sql), args: cleanArgs });
       return res.rows || [];
     }
   };
+}
+
+if (normalizedTursoUrl) {
+  if (!normalizedTursoUrl.startsWith('file:') && !rawTursoAuthToken) {
+    console.warn('⚠️ تحذير: تم تعيين TURSO_DATABASE_URL بدون TURSO_AUTH_TOKEN!');
+  }
+
+  const { createClient } = require('@libsql/client');
+  const client = createClient({
+    url: normalizedTursoUrl,
+    authToken: rawTursoAuthToken || undefined
+  });
+
+  console.log(`🌐 تم تفعيل وضع قاعدة البيانات السحابية الدائمة (Turso LibSQL): ${normalizedTursoUrl}`);
+
+  db = {
+    isTurso: true,
+    client,
+    ...makeTursoAdapter(client),
+    async runInTransaction(fn) {
+      const tx = await client.transaction('write');
+      const txDb = makeTursoAdapter(tx);
+      try {
+        const result = await fn(txDb);
+        await tx.commit();
+        return result;
+      } catch (err) {
+        await tx.rollback().catch(() => {});
+        throw err;
+      } finally {
+        try { tx.close(); } catch (e) {}
+      }
+    }
+  };
 } else {
+  if (process.env.NODE_ENV === 'production' && process.env.USE_LOCAL_SQLITE !== 'true') {
+    console.warn('⚠️ تحذير: السيرفر يعمل بدون TURSO_DATABASE_URL — سيتم استخدام SQLite المحلي المؤقت (server/data.db).');
+  }
+
   const dbPath = path.join(__dirname, '..', '..', 'data.db');
   const sqliteDb = new sqlite3.Database(dbPath);
 
@@ -104,6 +130,25 @@ if (normalizedTursoUrl) {
       });
     });
   };
+
+  // Serialize transactions on the single local SQLite connection to avoid overlapping BEGIN/COMMIT
+  let sqliteTxLock = Promise.resolve();
+  db.runInTransaction = function (fn) {
+    const run = async () => {
+      await db.runAsync('BEGIN IMMEDIATE TRANSACTION');
+      try {
+        const result = await fn(db);
+        await db.runAsync('COMMIT');
+        return result;
+      } catch (err) {
+        await db.runAsync('ROLLBACK').catch(() => {});
+        throw err;
+      }
+    };
+    const next = sqliteTxLock.then(run, run);
+    sqliteTxLock = next.catch(() => {});
+    return next;
+  };
 }
 
 async function initDB() {
@@ -111,10 +156,24 @@ async function initDB() {
     try {
       await db.runAsync("PRAGMA journal_mode = WAL;");
     } catch (e) {}
+    try {
+      await db.runAsync("PRAGMA foreign_keys = ON;");
+    } catch (e) {}
   }
-  try {
-    await db.runAsync("PRAGMA foreign_keys = ON;");
-  } catch (e) {}
+
+  // Fast path: skip ~150 sequential DDL/migration queries once schema is initialized.
+  // Bump SCHEMA_VERSION above when adding schema changes, or set FORCE_INIT_DB=true.
+  if (process.env.FORCE_INIT_DB !== 'true') {
+    try {
+      const verRow = await db.getAsync("SELECT value FROM system_settings WHERE key = 'db_schema_version'");
+      if (verRow && verRow.value === SCHEMA_VERSION) {
+        console.log(`⚡ قاعدة البيانات مهيأة مسبقاً (Schema v${SCHEMA_VERSION}) — تخطي فحص الجداول`);
+        return;
+      }
+    } catch (e) {
+      // Fresh database without system_settings table yet; proceed with full initialization
+    }
+  }
 
   // Users table
   await db.runAsync(`
@@ -1764,6 +1823,13 @@ async function initDB() {
     await db.runAsync("CREATE INDEX IF NOT EXISTS idx_piece_payouts_rep ON piece_rate_payouts(rep_id);");
     await db.runAsync("CREATE INDEX IF NOT EXISTS idx_piece_payouts_trip ON piece_rate_payouts(trip_id);");
   } catch (e) {}
+
+  await db.runAsync(`
+    INSERT INTO system_settings (key, value, updated_at)
+    VALUES ('db_schema_version', ?, CURRENT_TIMESTAMP)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
+  `, [SCHEMA_VERSION]);
+  console.log(`✅ تم التحقق من بنية قاعدة البيانات وتحديثها إلى الإصدار v${SCHEMA_VERSION}`);
 }
 
 module.exports = { db, initDB };

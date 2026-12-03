@@ -661,7 +661,6 @@ router.post('/direct', verifyToken, async (req, res) => {
     return res.status(400).json({ success: false, message: 'يرجى إضافة أصناف إلى الفاتورة' });
   }
 
-  let inTransaction = false;
   try {
     // 1. Resolve or create customer
     let targetCustomerId = customer_id ? Number(customer_id) : null;
@@ -1041,136 +1040,133 @@ router.post('/direct', verifyToken, async (req, res) => {
       }
     }
 
-    // 6. Insert Invoice into DB with Atomic Transaction
-    await db.runAsync('BEGIN IMMEDIATE TRANSACTION');
-    inTransaction = true;
-
-    const invoiceResult = await db.runAsync(
-      `INSERT INTO invoices 
-       (invoice_number, trip_id, rep_id, customer_id, total_amount, subtotal, discount_amount, discount_notes, payment_status, paid_amount, remaining_amount, payment_method, due_date, notes, service_fee, device_model, serial_number, is_direct_sale, sale_type, customer_location_id, customer_location_name, customer_location_address)
-       VALUES (?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`,
-      [
-        invoiceNumber,
-        req.user.id,
-        targetCustomerId,
-        netTotal,
-        grossSubtotal,
-        appliedDiscount,
-        discount_notes || '',
-        finalPaymentStatus,
-        paidAmt,
-        remainingAmt,
-        payment_method || 'cash',
-        due_date || null,
-        notes || '',
-        Number(service_fee || 0),
-        device_model || '',
-        serial_number || '',
-        sale_type || 'retail',
-        directLocId,
-        directLocName,
-        directLocAddress
-      ]
-    );
-
-    const invoiceId = invoiceResult.lastID;
-
-    // 7. Atomic deduction from warehouse stock & serial verification
-    for (const vItem of validatedItems) {
-      if (vItem.is_bundle && vItem.bundle_components && vItem.bundle_components.length > 0) {
-        // Atomic deduction for each component in the bundle
-        for (const comp of vItem.bundle_components) {
-          const reqCompQty = (Number(comp.bundle_qty) || 1) * vItem.quantity;
-          if (comp.item_type !== 'service') {
-            const uRes = await db.runAsync(
-              `UPDATE products SET stock_quantity = stock_quantity - ? WHERE id = ? AND stock_quantity >= ?`,
-              [reqCompQty, comp.product_id, reqCompQty]
-            );
-            if (uRes.changes === 0) {
-              throw new Error(`عفواً، الكمية المتاحة من الصنف "${comp.name}" داخل سلة "${vItem.product_name}" تم بيعها بواسطة كاشير آخر.`);
-            }
-          }
-
-          // Atomic update for component serials if any
-          if (comp.selected_serials && comp.selected_serials.length > 0) {
-            for (const sNum of comp.selected_serials) {
-              const sRes = await db.runAsync(
-                `UPDATE product_serials 
-                 SET status = 'sold', sold_invoice_id = ?, notes = COALESCE(notes || ' ', '') || ?
-                 WHERE serial_number = ? AND product_id = ? AND status = 'in_stock'`,
-                [invoiceId, `تم البيع ضمن سلة (${vItem.product_name}) بفاتورة ${invoiceNumber}`, sNum.trim(), comp.product_id]
-              );
-              if (sRes.changes === 0) {
-                throw new Error(`عفواً، السيريال (${sNum}) للصنف "${comp.name}" داخل السلة تم بيعه للتو.`);
-              }
-            }
-          }
-        }
-      } else if (vItem.item_type !== 'service') {
-        // Atomic stock deduction for standard product
-        const updateRes = await db.runAsync(
-          `UPDATE products SET stock_quantity = stock_quantity - ? WHERE id = ? AND stock_quantity >= ?`,
-          [vItem.quantity, vItem.product_id, vItem.quantity]
-        );
-        if (updateRes.changes === 0) {
-          throw new Error(`عفواً، الكمية المتاحة من الصنف "${vItem.product_name}" تم بيعها بواسطة كاشير آخر للتو ولم تعد كافية لإتمام هذه الفاتورة.`);
-        }
-      }
-
-      // Record invoice item
-      const serialsStr = (vItem.serial_numbers && vItem.serial_numbers.length > 0)
-        ? JSON.stringify(vItem.serial_numbers)
-        : null;
-      const bundleDataStr = (vItem.is_bundle && vItem.bundle_components)
-        ? JSON.stringify(vItem.bundle_components)
-        : null;
-
-      await db.runAsync(
-        `INSERT INTO invoice_items 
-         (invoice_id, product_id, quantity, unit_price, total_price, serial_numbers, discount_type, discount_percent, discount_amount, is_bundle, bundle_data)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    // 6-8. Insert Invoice, deduct stock/serials & update customer balance inside an atomic transaction
+    const invoiceId = await db.runInTransaction(async (tx) => {
+      const invoiceResult = await tx.runAsync(
+        `INSERT INTO invoices 
+         (invoice_number, trip_id, rep_id, customer_id, total_amount, subtotal, discount_amount, discount_notes, payment_status, paid_amount, remaining_amount, payment_method, due_date, notes, service_fee, device_model, serial_number, is_direct_sale, sale_type, customer_location_id, customer_location_name, customer_location_address)
+         VALUES (?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`,
         [
-          invoiceId, 
-          vItem.product_id, 
-          vItem.quantity, 
-          vItem.unit_price, 
-          vItem.total_price, 
-          serialsStr,
-          vItem.discount_type || 'fixed',
-          vItem.discount_percent || 0,
-          vItem.discount_amount || 0,
-          vItem.is_bundle || 0,
-          bundleDataStr
+          invoiceNumber,
+          req.user.id,
+          targetCustomerId,
+          netTotal,
+          grossSubtotal,
+          appliedDiscount,
+          discount_notes || '',
+          finalPaymentStatus,
+          paidAmt,
+          remainingAmt,
+          payment_method || 'cash',
+          due_date || null,
+          notes || '',
+          Number(service_fee || 0),
+          device_model || '',
+          serial_number || '',
+          sale_type || 'retail',
+          directLocId,
+          directLocName,
+          directLocAddress
         ]
       );
 
-      // Atomic update serial numbers for standard product in product_serials table
-      if (!vItem.is_bundle && vItem.serial_numbers && vItem.serial_numbers.length > 0) {
-        for (const sNum of vItem.serial_numbers) {
-          const serialRes = await db.runAsync(
-            `UPDATE product_serials 
-             SET status = 'sold', sold_invoice_id = ?, notes = COALESCE(notes || ' ', '') || ?
-             WHERE serial_number = ? AND product_id = ? AND status = 'in_stock'`,
-            [invoiceId, `تم البيع بفاتورة ${invoiceNumber}`, sNum.trim(), vItem.product_id]
+      const newInvoiceId = invoiceResult.lastID;
+
+      // 7. Atomic deduction from warehouse stock & serial verification
+      for (const vItem of validatedItems) {
+        if (vItem.is_bundle && vItem.bundle_components && vItem.bundle_components.length > 0) {
+          // Atomic deduction for each component in the bundle
+          for (const comp of vItem.bundle_components) {
+            const reqCompQty = (Number(comp.bundle_qty) || 1) * vItem.quantity;
+            if (comp.item_type !== 'service') {
+              const uRes = await tx.runAsync(
+                `UPDATE products SET stock_quantity = stock_quantity - ? WHERE id = ? AND stock_quantity >= ?`,
+                [reqCompQty, comp.product_id, reqCompQty]
+              );
+              if (uRes.changes === 0) {
+                throw new Error(`عفواً، الكمية المتاحة من الصنف "${comp.name}" داخل سلة "${vItem.product_name}" تم بيعها بواسطة كاشير آخر.`);
+              }
+            }
+
+            // Atomic update for component serials if any
+            if (comp.selected_serials && comp.selected_serials.length > 0) {
+              for (const sNum of comp.selected_serials) {
+                const sRes = await tx.runAsync(
+                  `UPDATE product_serials 
+                   SET status = 'sold', sold_invoice_id = ?, notes = COALESCE(notes || ' ', '') || ?
+                   WHERE serial_number = ? AND product_id = ? AND status = 'in_stock'`,
+                  [newInvoiceId, `تم البيع ضمن سلة (${vItem.product_name}) بفاتورة ${invoiceNumber}`, sNum.trim(), comp.product_id]
+                );
+                if (sRes.changes === 0) {
+                  throw new Error(`عفواً، السيريال (${sNum}) للصنف "${comp.name}" داخل السلة تم بيعه للتو.`);
+                }
+              }
+            }
+          }
+        } else if (vItem.item_type !== 'service') {
+          // Atomic stock deduction for standard product
+          const updateRes = await tx.runAsync(
+            `UPDATE products SET stock_quantity = stock_quantity - ? WHERE id = ? AND stock_quantity >= ?`,
+            [vItem.quantity, vItem.product_id, vItem.quantity]
           );
-          if (serialRes.changes === 0) {
-            throw new Error(`عفواً، السيريال (${sNum}) للصنف "${vItem.product_name}" تم بيعه بواسطة مستخدم آخر للتو.`);
+          if (updateRes.changes === 0) {
+            throw new Error(`عفواً، الكمية المتاحة من الصنف "${vItem.product_name}" تم بيعها بواسطة كاشير آخر للتو ولم تعد كافية لإتمام هذه الفاتورة.`);
+          }
+        }
+
+        // Record invoice item
+        const serialsStr = (vItem.serial_numbers && vItem.serial_numbers.length > 0)
+          ? JSON.stringify(vItem.serial_numbers)
+          : null;
+        const bundleDataStr = (vItem.is_bundle && vItem.bundle_components)
+          ? JSON.stringify(vItem.bundle_components)
+          : null;
+
+        await tx.runAsync(
+          `INSERT INTO invoice_items 
+           (invoice_id, product_id, quantity, unit_price, total_price, serial_numbers, discount_type, discount_percent, discount_amount, is_bundle, bundle_data)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            newInvoiceId, 
+            vItem.product_id, 
+            vItem.quantity, 
+            vItem.unit_price, 
+            vItem.total_price, 
+            serialsStr,
+            vItem.discount_type || 'fixed',
+            vItem.discount_percent || 0,
+            vItem.discount_amount || 0,
+            vItem.is_bundle || 0,
+            bundleDataStr
+          ]
+        );
+
+        // Atomic update serial numbers for standard product in product_serials table
+        if (!vItem.is_bundle && vItem.serial_numbers && vItem.serial_numbers.length > 0) {
+          for (const sNum of vItem.serial_numbers) {
+            const serialRes = await tx.runAsync(
+              `UPDATE product_serials 
+               SET status = 'sold', sold_invoice_id = ?, notes = COALESCE(notes || ' ', '') || ?
+               WHERE serial_number = ? AND product_id = ? AND status = 'in_stock'`,
+              [newInvoiceId, `تم البيع بفاتورة ${invoiceNumber}`, sNum.trim(), vItem.product_id]
+            );
+            if (serialRes.changes === 0) {
+              throw new Error(`عفواً، السيريال (${sNum}) للصنف "${vItem.product_name}" تم بيعه بواسطة مستخدم آخر للتو.`);
+            }
           }
         }
       }
-    }
 
-    // 8. Update customer balance if debt/remaining amount
-    if (remainingAmt > 0) {
-      await db.runAsync(
-        'UPDATE customers SET balance = balance + ? WHERE id = ?',
-        [remainingAmt, targetCustomerId]
-      );
-    }
+      // 8. Update customer balance if debt/remaining amount
+      if (remainingAmt > 0) {
+        await tx.runAsync(
+          'UPDATE customers SET balance = balance + ? WHERE id = ?',
+          [remainingAmt, targetCustomerId]
+        );
+      }
 
-    // Commit transaction cleanly
-    await db.runAsync('COMMIT');
-    inTransaction = false;
+      return newInvoiceId;
+    });
 
     // 9. Fetch user & full invoice for response & socket emit
     const rep = await db.getAsync('SELECT name, phone FROM users WHERE id = ?', [req.user.id]);
@@ -1235,9 +1231,6 @@ router.post('/direct', verifyToken, async (req, res) => {
     });
 
   } catch (err) {
-    if (inTransaction) {
-      await db.runAsync('ROLLBACK').catch(() => {});
-    }
     console.error('Direct invoice error:', err);
     res.status(500).json({ success: false, message: 'خطأ في إنشاء الفاتورة المباشرة: ' + err.message });
   }

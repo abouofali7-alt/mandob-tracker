@@ -11,6 +11,10 @@ services:
         value: production
       - key: PORT
         value: 10000
+      - key: TZ
+        value: Africa/Cairo
+      - key: JWT_SECRET
+        generateValue: true
       - key: TURSO_DATABASE_URL
         value: https://mandob-db-abouofali7.aws-eu-central-1.turso.io
       - key: TURSO_AUTH_TOKEN

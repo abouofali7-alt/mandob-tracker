@@ -1,5 +1,9 @@
 const jwt = require('jsonwebtoken');
 
+if (process.env.NODE_ENV === 'production' && !process.env.JWT_SECRET) {
+  console.warn('⚠️ تحذير أمني: متغير البيئة JWT_SECRET غير مضبوط في وضع الإنتاج! يُرجى إضافته في إعدادات Render.');
+}
+
 const JWT_SECRET = process.env.JWT_SECRET || 'mandob_super_secret_jwt_key_2026';
 
 function verifyToken(req, res, next) {
