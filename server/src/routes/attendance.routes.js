@@ -883,6 +883,54 @@ router.get('/all', verifyToken, requireAdmin, async (req, res) => {
 });
 
 // -------------------------------------------------------------
+// 5.1 DELETE /api/attendance/:id: Admin cancels/deletes an attendance record & linked late deduction
+// -------------------------------------------------------------
+router.delete('/:id', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const record = await db.getAsync('SELECT * FROM employee_attendance WHERE id = ?', [id]);
+    if (!record) {
+      return res.status(404).json({ success: false, message: 'سجل الحضور غير موجود' });
+    }
+
+    let removedDeductions = 0;
+    if (record.employee_id) {
+      const dedRes = await db.runAsync(
+        `DELETE FROM employee_deductions
+         WHERE employee_id = ? AND deduction_date = ? AND deduction_type = 'late_arrival'`,
+        [record.employee_id, record.attendance_date]
+      );
+      removedDeductions = dedRes.changes || 0;
+    }
+
+    try {
+      await db.runAsync(
+        `DELETE FROM employee_commissions WHERE transaction_type = 'overtime' AND reference_id = ?`,
+        [record.id]
+      );
+    } catch (e) {}
+
+    await db.runAsync('DELETE FROM employee_attendance WHERE id = ?', [id]);
+
+    const io = req.app.get('io');
+    if (io) {
+      io.emit('attendance_updated', { action: 'deleted', id: Number(id), user_id: record.user_id });
+      io.emit('employee-deduction-seen', { employee_id: record.employee_id, user_id: record.user_id });
+    }
+
+    res.json({
+      success: true,
+      message: removedDeductions > 0
+        ? `تم إلغاء سجل الحضور وحذف خصم التأخير المرتبط به (${removedDeductions}) بنجاح`
+        : 'تم إلغاء سجل الحضور بنجاح'
+    });
+  } catch (err) {
+    console.error('Error deleting attendance record:', err);
+    res.status(500).json({ success: false, message: 'خطأ في إلغاء سجل الحضور: ' + err.message });
+  }
+});
+
+// -------------------------------------------------------------
 // 6. Settings Endpoints (Admin)
 // -------------------------------------------------------------
 router.get('/settings', verifyToken, requireAdmin, async (req, res) => {

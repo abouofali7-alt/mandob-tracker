@@ -768,6 +768,9 @@ export const api = {
   }),
   getMyAttendanceHistory: (query = '') => apiFetch(`/api/attendance/my-history${query}`),
   getAllAttendanceRecords: (query = '') => apiFetch(`/api/attendance/all${query}`),
+  deleteAttendanceRecord: (id) => apiFetch(`/api/attendance/${id}`, {
+    method: 'DELETE'
+  }),
   getAttendanceSettings: () => apiFetch('/api/attendance/settings'),
   updateAttendanceSettings: (data) => apiFetch('/api/attendance/settings', {
     method: 'POST',

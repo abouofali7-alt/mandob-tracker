@@ -3,7 +3,7 @@ import {
   Fingerprint, Clock, CheckCircle2, AlertTriangle, Calendar, 
   Camera, Lock, ShieldCheck, Sparkles, UserCheck, RefreshCw, 
   Settings, Award, TrendingUp, TrendingDown, MapPin, Eye,
-  LogOut, Play, Square, ChevronRight, X, AlertCircle
+  LogOut, Play, Square, ChevronRight, X, AlertCircle, Trash2
 } from 'lucide-react';
 import { api, socket } from '../services/api';
 import { useAuth } from '../context/AuthContext';
@@ -304,6 +304,28 @@ export default function AttendancePage() {
       setActionFeedback({ type: 'error', message: err.message || 'خطأ أثناء ربط بصمة الهاتف' });
     } finally {
       setDeviceEnrolling(false);
+    }
+  };
+
+  // Cancel / Delete Attendance Record + Linked Late Deduction (Admin)
+  const handleDeleteAttendanceRecord = async (rec) => {
+    const empName = rec.employee_name || rec.user_name || 'الموظف';
+    const ok = window.confirm(
+      `هل أنت متأكد من إلغاء وحذف سجل حضور (${empName}) بتاريخ ${rec.attendance_date}؟\nسيتم أيضاً مسح أي خصم تأخير تلقائي ناتج عنه وفك قفل الحساب.`
+    );
+    if (!ok) return;
+
+    try {
+      const res = await api.deleteAttendanceRecord(rec.id);
+      if (res?.success) {
+        setActionFeedback({ type: 'success', message: res.message || 'تم إلغاء سجل الحضور بنجاح' });
+        loadAdminOverview();
+        loadTodayAttendance();
+      } else {
+        setActionFeedback({ type: 'error', message: res?.message || 'تعذر إلغاء سجل الحضور' });
+      }
+    } catch (err) {
+      setActionFeedback({ type: 'error', message: err.message || 'حدث خطأ أثناء إلغاء سجل الحضور' });
     }
   };
 
@@ -924,6 +946,7 @@ export default function AttendancePage() {
                       <th className="py-3.5 px-4">الإضافي المضاف</th>
                       <th className="py-3.5 px-4">حالة الحساب</th>
                       <th className="py-3.5 px-4 text-center">الصورة</th>
+                      <th className="py-3.5 px-4 text-center">إجراء</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-medium text-slate-700 dark:text-slate-300">
@@ -980,6 +1003,17 @@ export default function AttendancePage() {
                               <img src={rec.clock_in_photo} alt="بصمة وجه" className="w-full h-full object-cover" />
                             </button>
                           ) : '—'}
+                        </td>
+                        <td className="py-3.5 px-4 text-center">
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteAttendanceRecord(rec)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[11px] font-bold transition-colors cursor-pointer"
+                            title="إلغاء الحضور ومسح خصم التأخير المرتبط به"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>إلغاء الحضور</span>
+                          </button>
                         </td>
                       </tr>
                     ))}
