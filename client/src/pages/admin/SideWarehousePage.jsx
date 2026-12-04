@@ -1,15 +1,22 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { api, socket } from '../../services/api';
+import { useAuth } from '../../context/AuthContext';
 import Modal from '../../components/Modal';
 import { useDebounce } from '../../hooks/useDebounce';
 import { 
   Boxes, Package, Search, ArrowRightLeft, ArrowDownRight, 
   AlertCircle, CheckCircle2, DollarSign, RefreshCw, 
   Tag, Building2, Calendar, FileText, ArrowRight, ShieldCheck,
-  TrendingDown, TrendingUp, Clock, Layers, ShieldAlert, Check, X, Send
+  TrendingDown, TrendingUp, Clock, Layers, ShieldAlert, Check, X, Send,
+  Truck, Plus, Edit, Trash2
 } from 'lucide-react';
 
 export default function SideWarehousePage() {
+  const { user } = useAuth();
+  const isAdmin = user?.role === 'admin';
+
+  const [vehicles, setVehicles] = useState([]);
+  const [selectedVehicleId, setSelectedVehicleId] = useState('all'); // 'all' | vehicleId
   const [products, setProducts] = useState([]);
   const [kpis, setKpis] = useState({
     totalItems: 0,
@@ -28,12 +35,22 @@ export default function SideWarehousePage() {
   const debouncedSearch = useDebounce(search, 300);
   const [deptFilter, setDeptFilter] = useState('all');
 
+  // Vehicle Add/Edit Modal State
+  const [isVehicleModalOpen, setIsVehicleModalOpen] = useState(false);
+  const [editingVehicle, setEditingVehicle] = useState(null);
+  const [vehicleForm, setVehicleForm] = useState({ name: '', plate_number: '', driver_name: '', notes: '' });
+  const [vehicleSubmitting, setVehicleSubmitting] = useState(false);
+  const [vehicleError, setVehicleError] = useState('');
+
   // Transfer Modal State
   const [isTransferModalOpen, setIsTransferModalOpen] = useState(false);
   const [selectedProduct, setSelectedProduct] = useState(null);
   const [transferQty, setTransferQty] = useState('');
   const [transferNotes, setTransferNotes] = useState('');
-  const [transferDirection, setTransferDirection] = useState('side_to_main'); // 'side_to_main' | 'main_to_side'
+  const [transferDirection, setTransferDirection] = useState('side_to_main'); // 'side_to_main' | 'main_to_side' | 'side_to_side'
+  const [transferVehicleId, setTransferVehicleId] = useState('');
+  const [transferToVehicleId, setTransferToVehicleId] = useState('');
+  const [executeDirectTransfer, setExecuteDirectTransfer] = useState(true);
   const [transferSubmitting, setTransferSubmitting] = useState(false);
   const [transferError, setTransferError] = useState('');
 
@@ -42,16 +59,17 @@ export default function SideWarehousePage() {
   const [productSerials, setProductSerials] = useState([]);
   const [loadingSerials, setLoadingSerials] = useState(false);
 
-  const loadData = async () => {
+  const loadData = async (targetVehId = selectedVehicleId) => {
     try {
       setLoading(true);
       const [sideRes, trfRes, reqRes] = await Promise.all([
-        api.getSideWarehouse(),
+        api.getSideWarehouse(targetVehId),
         api.getInventoryTransfers(),
         api.getStockRequests()
       ]);
 
       if (sideRes.success) {
+        setVehicles(sideRes.vehicles || []);
         setProducts(sideRes.products || []);
         if (sideRes.kpis) setKpis(sideRes.kpis);
       }
@@ -69,14 +87,16 @@ export default function SideWarehousePage() {
   };
 
   useEffect(() => {
-    loadData();
+    loadData(selectedVehicleId);
+  }, [selectedVehicleId]);
 
+  useEffect(() => {
     function onNewStockRequest(newReq) {
       setStockRequests(prev => [newReq, ...prev.filter(r => r.id !== newReq.id)]);
     }
 
     function onStockRequestUpdated() {
-      loadData();
+      loadData(selectedVehicleId);
     }
 
     socket.on('new-stock-request', onNewStockRequest);
@@ -86,7 +106,7 @@ export default function SideWarehousePage() {
       socket.off('new-stock-request', onNewStockRequest);
       socket.off('stock-request-updated', onStockRequestUpdated);
     };
-  }, []);
+  }, [selectedVehicleId]);
 
   // Unique departments for filter
   const departments = useMemo(() => {
@@ -101,8 +121,9 @@ export default function SideWarehousePage() {
   // Filtered products
   const filteredProducts = useMemo(() => {
     return products.filter(p => {
+      const scopedSideQty = Number(p.vehicle_stock_quantity ?? p.side_stock_quantity) || 0;
       // Tab filter
-      if (activeTab === 'stock' && Number(p.side_stock_quantity) <= 0) return false;
+      if (activeTab === 'stock' && scopedSideQty <= 0) return false;
       if (activeTab === 'alerts') {
         const isLowInMain = Number(p.stock_quantity) <= (p.min_stock || 5);
         const hasSide = Number(p.side_stock_quantity) > 0;
@@ -146,9 +167,79 @@ export default function SideWarehousePage() {
     });
   }, [stockRequests, requestFilter, search]);
 
+  const handleOpenAddVehicle = () => {
+    setEditingVehicle(null);
+    setVehicleForm({ name: '', plate_number: '', driver_name: '', notes: '' });
+    setVehicleError('');
+    setIsVehicleModalOpen(true);
+  };
+
+  const handleOpenEditVehicle = (veh, e) => {
+    e?.stopPropagation();
+    setEditingVehicle(veh);
+    setVehicleForm({
+      name: veh.name || '',
+      plate_number: veh.plate_number || '',
+      driver_name: veh.driver_name || '',
+      notes: veh.notes || ''
+    });
+    setVehicleError('');
+    setIsVehicleModalOpen(true);
+  };
+
+  const handleSaveVehicle = async (e) => {
+    e.preventDefault();
+    setVehicleError('');
+    if (!vehicleForm.name.trim()) {
+      setVehicleError('يرجى إدخال اسم العربية / المخزن الجانبي');
+      return;
+    }
+    setVehicleSubmitting(true);
+    try {
+      const res = editingVehicle
+        ? await api.updateSideVehicle(editingVehicle.id, vehicleForm)
+        : await api.createSideVehicle(vehicleForm);
+      if (res.success) {
+        setIsVehicleModalOpen(false);
+        await loadData(selectedVehicleId);
+      } else {
+        setVehicleError(res.message || 'فشل في حفظ بيانات العربية');
+      }
+    } catch (err) {
+      setVehicleError(err.message || 'خطأ في حفظ العربية');
+    } finally {
+      setVehicleSubmitting(false);
+    }
+  };
+
+  const handleDeleteVehicle = async (veh, e) => {
+    e?.stopPropagation();
+    if (!window.confirm(`هل أنت متأكد من حذف العربية "${veh.name}"؟`)) return;
+    try {
+      const res = await api.deleteSideVehicle(veh.id);
+      if (res.success) {
+        const nextVeh = String(selectedVehicleId) === String(veh.id) ? 'all' : selectedVehicleId;
+        setSelectedVehicleId(nextVeh);
+        await loadData(nextVeh);
+      } else {
+        alert(res.message || 'تعذر حذف العربية');
+      }
+    } catch (err) {
+      alert(err.message || 'حدث خطأ أثناء حذف العربية');
+    }
+  };
+
   const handleOpenTransfer = (product, direction = 'side_to_main') => {
+    const defaultVeh = selectedVehicleId !== 'all'
+      ? String(selectedVehicleId)
+      : (vehicles[0]?.id ? String(vehicles[0].id) : '');
+    const otherVeh = vehicles.find(v => String(v.id) !== defaultVeh)?.id;
+
     setSelectedProduct(product);
     setTransferDirection(direction);
+    setTransferVehicleId(defaultVeh);
+    setTransferToVehicleId(otherVeh ? String(otherVeh) : defaultVeh);
+    setExecuteDirectTransfer(isAdmin);
     setTransferQty('');
     setTransferNotes('');
     setTransferError('');
@@ -163,26 +254,48 @@ export default function SideWarehousePage() {
       setTransferError('يرجى تحديد كمية صحيحة أكبر من صفر');
       return;
     }
+    if (!transferVehicleId) {
+      setTransferError('يرجى اختيار العربية المستهدفة');
+      return;
+    }
+    if (transferDirection === 'side_to_side' && (!transferToVehicleId || transferToVehicleId === transferVehicleId)) {
+      setTransferError('يرجى اختيار عربية مستلمة مختلفة عن العربية المحول منها');
+      return;
+    }
 
-    const fromWh = transferDirection === 'side_to_main' ? 'side' : 'main';
+    const fromWh = transferDirection === 'main_to_side' ? 'main' : 'side';
     const toWh = transferDirection === 'side_to_main' ? 'main' : 'side';
 
     setTransferSubmitting(true);
     try {
-      const res = await api.requestStock({
+      const payload = {
         product_id: selectedProduct.id,
         from_warehouse: fromWh,
         to_warehouse: toWh,
+        side_warehouse_id: Number(transferVehicleId),
+        to_side_warehouse_id: transferDirection === 'side_to_side' ? Number(transferToVehicleId) : Number(transferVehicleId),
         quantity: qty,
-        notes: transferNotes || (transferDirection === 'side_to_main' ? 'طلب كمية من المخزن الجانبي إلى المقر الرئيسي' : 'تحويل فائض للمخزن الجانبي')
-      });
+        notes: transferNotes || ''
+      };
 
-      if (res.success) {
-        setIsTransferModalOpen(false);
-        alert(`تم إرسال طلب صرف الكمية بنجاح إلى أمين المخازن للموافقة والصرف ⏳\nرقم الطلب: ${res.request?.request_number || ''}`);
-        loadData();
+      if (isAdmin && executeDirectTransfer) {
+        const res = await api.transferStock(payload);
+        if (res.success) {
+          setIsTransferModalOpen(false);
+          alert(`✅ ${res.message}`);
+          loadData(selectedVehicleId);
+        } else {
+          setTransferError(res.message || 'فشل في تنفيذ التحويل');
+        }
       } else {
-        setTransferError(res.message || 'فشل في إرسال طلب الصرف');
+        const res = await api.requestStock(payload);
+        if (res.success) {
+          setIsTransferModalOpen(false);
+          alert(`تم إرسال طلب صرف الكمية بنجاح إلى أمين المخازن للموافقة والصرف ⏳\nرقم الطلب: ${res.request?.request_number || ''}`);
+          loadData(selectedVehicleId);
+        } else {
+          setTransferError(res.message || 'فشل في إرسال طلب الصرف');
+        }
       }
     } catch (err) {
       setTransferError(err.message || 'حدث خطأ في الاتصال');
@@ -246,24 +359,112 @@ export default function SideWarehousePage() {
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 bg-white p-5 rounded-2xl border border-slate-200 shadow-xs">
         <div className="flex items-center gap-3">
           <div className="p-3 bg-gradient-to-br from-indigo-500 to-indigo-700 text-white rounded-2xl shadow-md shadow-indigo-200">
-            <Boxes className="w-6 h-6" />
+            <Truck className="w-6 h-6" />
           </div>
           <div>
-            <h1 className="text-xl font-black text-slate-800">المخزن الجانبي (الاحتياطي)</h1>
+            <h1 className="text-xl font-black text-slate-800">المخازن الجانبية (العربيات والأسطول)</h1>
             <p className="text-xs text-slate-500 mt-0.5">
-              مستودع البضائع الاحتياطية — بضاعة لا تدخل في حسابات البيع المباشر أو أوامر المناديب إلا بالتحويل للمقر الرئيسي
+              إدارة أكثر من مخزن جانبي على شكل عربيات — متابعة رصيد كل عربية وتحويل البضاعة بينها وبين المقر أو خروجها في أوامر الشغل
             </p>
           </div>
         </div>
 
-        <button
-          onClick={loadData}
-          disabled={loading}
-          className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-bold text-xs flex items-center gap-1.5 transition-colors cursor-pointer self-start sm:self-auto"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-          <span>تحديث البيانات</span>
-        </button>
+        <div className="flex items-center gap-2 self-start sm:self-auto">
+          {isAdmin && (
+            <button
+              onClick={handleOpenAddVehicle}
+              className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-bold text-xs flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              <span>إضافة عربية / مخزن</span>
+            </button>
+          )}
+          <button
+            onClick={() => loadData(selectedVehicleId)}
+            disabled={loading}
+            className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-bold text-xs flex items-center gap-1.5 transition-colors cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <span>تحديث البيانات</span>
+          </button>
+        </div>
+      </div>
+
+      {/* 1.5 Vehicles Strip Selector */}
+      <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs space-y-2.5">
+        <div className="flex items-center justify-between text-xs">
+          <span className="font-bold text-slate-700 flex items-center gap-1.5">
+            <Truck className="w-4 h-4 text-indigo-600" />
+            <span>عربيات المخزن الجانبي ({vehicles.length}):</span>
+          </span>
+          <span className="text-[11px] text-slate-400">اضغط على أي عربية لعرض جردها الخاص</span>
+        </div>
+        <div className="flex flex-wrap gap-2.5">
+          <button
+            type="button"
+            onClick={() => setSelectedVehicleId('all')}
+            className={`px-3.5 py-2.5 rounded-xl border text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
+              selectedVehicleId === 'all'
+                ? 'bg-indigo-600 text-white border-indigo-600 shadow-md shadow-indigo-500/20'
+                : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
+            }`}
+          >
+            <Boxes className="w-4 h-4" />
+            <span>جميع العربيات (الإجمالي)</span>
+          </button>
+
+          {vehicles.map((v) => {
+            const isSel = String(selectedVehicleId) === String(v.id);
+            return (
+              <div
+                key={v.id}
+                onClick={() => setSelectedVehicleId(String(v.id))}
+                className={`px-3.5 py-2 rounded-xl border text-xs transition-all cursor-pointer flex items-center gap-3 ${
+                  isSel
+                    ? 'bg-indigo-50 border-indigo-500 text-indigo-950 ring-2 ring-indigo-300 shadow-xs'
+                    : 'bg-white hover:bg-slate-50 border-slate-200 text-slate-800'
+                }`}
+              >
+                <div>
+                  <div className="font-black flex items-center gap-1.5">
+                    <span>🚐 {v.name}</span>
+                    {v.plate_number && (
+                      <span className="text-[10px] font-mono bg-slate-100 text-slate-600 px-1.5 py-0.5 rounded border border-slate-200">
+                        {v.plate_number}
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[10px] text-slate-500 mt-0.5 flex items-center gap-2">
+                    <span>{v.total_items || 0} صنف • {v.total_pieces || 0} قطعة</span>
+                    {v.driver_name && <span>• السائق: {v.driver_name}</span>}
+                  </div>
+                </div>
+                {isAdmin && (
+                  <div className="flex items-center gap-1 border-r border-slate-200 pr-2">
+                    <button
+                      type="button"
+                      onClick={(e) => handleOpenEditVehicle(v, e)}
+                      className="p-1 text-slate-400 hover:text-blue-600 rounded cursor-pointer"
+                      title="تعديل بيانات العربية"
+                    >
+                      <Edit className="w-3.5 h-3.5" />
+                    </button>
+                    {vehicles.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={(e) => handleDeleteVehicle(v, e)}
+                        className="p-1 text-slate-400 hover:text-rose-600 rounded cursor-pointer"
+                        title="حذف العربية"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
       </div>
 
       {/* 2. KPI Summary Cards */}
@@ -487,20 +688,23 @@ export default function SideWarehousePage() {
                     <th className="py-3 px-4">الصنف والكود</th>
                     <th className="py-3 px-4">القسم / التصنيف</th>
                     <th className="py-3 px-4 text-center">المقر الرئيسي 🏢</th>
-                    <th className="py-3 px-4 text-center bg-indigo-50/50 text-indigo-900">المخزن الجانبي 🏬</th>
+                    <th className="py-3 px-4 text-center bg-indigo-50/50 text-indigo-900">
+                      {selectedVehicleId === 'all' ? 'إجمالي العربيات 🚐' : `رصيد العربية 🚐`}
+                    </th>
                     <th className="py-3 px-4 text-center">سعر التكلفة</th>
-                    <th className="py-3 px-4 text-center">القيمة بالمخزن</th>
+                    <th className="py-3 px-4 text-center">القيمة بالعربية</th>
                     <th className="py-3 px-4 text-center">إجراءات سريعة</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {filteredProducts.map((p) => {
-                    const sideQty = Number(p.side_stock_quantity) || 0;
+                    const sideQty = Number(p.vehicle_stock_quantity ?? p.side_stock_quantity) || 0;
                     const mainQty = Number(p.stock_quantity) || 0;
                     const minStock = Number(p.min_stock) || 5;
                     const isLowInMain = mainQty <= minStock;
                     const hasSideStock = sideQty > 0;
                     const totalVal = sideQty * (Number(p.purchase_price) || 0);
+                    const breakdown = Array.isArray(p.vehicle_breakdown) ? p.vehicle_breakdown : [];
 
                     return (
                       <tr key={p.id} className="hover:bg-slate-50/70 transition-colors">
@@ -537,7 +741,7 @@ export default function SideWarehousePage() {
                           )}
                         </td>
 
-                        {/* Side Warehouse Stock */}
+                        {/* Side Warehouse / Vehicle Stock */}
                         <td className="py-3 px-4 text-center bg-indigo-50/20">
                           <div className="flex items-center justify-center gap-1.5">
                             <span className={`font-mono font-black text-sm px-2.5 py-0.5 rounded-xl ${
@@ -548,13 +752,22 @@ export default function SideWarehousePage() {
                               {sideQty} {p.unit}
                             </span>
                           </div>
+                          {selectedVehicleId === 'all' && breakdown.length > 0 && (
+                            <div className="flex flex-wrap items-center justify-center gap-1 mt-1">
+                              {breakdown.map(vb => (
+                                <span key={vb.warehouse_id} className="text-[10px] bg-white border border-indigo-200 text-indigo-700 px-1.5 py-0.5 rounded font-bold">
+                                  🚐 {vb.vehicle_name}: {vb.quantity}
+                                </span>
+                              ))}
+                            </div>
+                          )}
                           {p.has_serial && sideQty > 0 && (
                             <button
                               onClick={() => handleOpenSerials(p)}
                               className="text-[10px] text-indigo-600 hover:text-indigo-800 font-bold mt-1 flex items-center justify-center gap-1 mx-auto cursor-pointer"
                             >
                               <Tag className="w-3 h-3" />
-                              <span>({p.side_serials_count || sideQty}) سيريال</span>
+                              <span>({p.vehicle_serials_count ?? p.side_serials_count ?? sideQty}) سيريال</span>
                             </button>
                           )}
                         </td>
@@ -660,9 +873,9 @@ export default function SideWarehousePage() {
                       </td>
                       <td className="py-3 px-4 text-center">
                         <span className="px-2 py-0.5 bg-slate-100 rounded-md text-[11px] font-bold text-slate-700">
-                          {r.from_warehouse === 'side' ? '🏬 المخزن الجانبي' : '🏢 المقر الرئيسي'}
+                          {r.from_warehouse === 'side' ? `🚐 ${r.side_vehicle_name || 'المخزن الجانبي'}` : '🏢 المقر الرئيسي'}
                           {' ➔ '}
-                          {r.to_warehouse === 'main' ? '🏢 المقر الرئيسي' : '🏬 المخزن الجانبي'}
+                          {r.to_warehouse === 'main' ? '🏢 المقر الرئيسي' : `🚐 ${r.side_vehicle_name || 'المخزن الجانبي'}`}
                         </span>
                       </td>
                       <td className="py-3 px-4">
@@ -773,9 +986,17 @@ export default function SideWarehousePage() {
                       </td>
                       <td className="py-3 px-4 text-center">
                         <span className="px-2 py-0.5 bg-slate-100 rounded-md text-[11px] font-bold text-slate-700">
-                          {t.from_warehouse === 'side' ? '🏬 المخزن الجانبي' : t.from_warehouse === 'main' ? '🏢 المقر الرئيسي' : t.from_warehouse}
+                          {t.from_warehouse === 'side'
+                            ? `🚐 ${t.side_vehicle_name || 'عربية / جانبى'}`
+                            : t.from_warehouse === 'main'
+                            ? '🏢 المقر الرئيسي'
+                            : t.from_warehouse}
                           {' ➔ '}
-                          {t.to_warehouse === 'main' ? '🏢 المقر الرئيسي' : t.to_warehouse === 'side' ? '🏬 المخزن الجانبي' : t.to_warehouse}
+                          {t.to_warehouse === 'main'
+                            ? '🏢 المقر الرئيسي'
+                            : t.to_warehouse === 'side'
+                            ? `🚐 ${t.to_side_vehicle_name || (t.from_warehouse !== 'side' ? t.side_vehicle_name : null) || 'عربية / جانبى'}`
+                            : t.to_warehouse}
                         </span>
                       </td>
                       <td className="py-3 px-4 text-center">
@@ -806,7 +1027,7 @@ export default function SideWarehousePage() {
         </div>
       )}
 
-      {/* MODAL 1: TRANSFER STOCK */}
+      {/* MODAL 1: TRANSFER STOCK BETWEEN MAIN & VEHICLES */}
       <Modal
         isOpen={isTransferModalOpen}
         onClose={() => setIsTransferModalOpen(false)}
@@ -829,9 +1050,12 @@ export default function SideWarehousePage() {
               </span>
             </div>
             <div className="bg-white p-2 rounded-xl border border-indigo-100">
-              <span className="text-[11px] text-slate-500 font-bold block">🏬 المخزن الجانبي (احتياطي):</span>
+              <span className="text-[11px] text-slate-500 font-bold block">🚐 رصيد العربية المختارة:</span>
               <span className="text-base font-black font-mono text-indigo-700">
-                {selectedProduct?.side_stock_quantity || 0} {selectedProduct?.unit}
+                {(() => {
+                  const vb = (selectedProduct?.vehicle_breakdown || []).find(b => String(b.warehouse_id) === String(transferVehicleId));
+                  return vb ? vb.quantity : 0;
+                })()} {selectedProduct?.unit}
               </span>
             </div>
           </div>
@@ -853,11 +1077,8 @@ export default function SideWarehousePage() {
                     onChange={() => setTransferDirection('side_to_main')}
                     className="text-blue-600"
                   />
-                  <span className="font-bold text-slate-800">📥 طلب بضاعة من المخزن الجانبي إلى المقر الرئيسي</span>
+                  <span className="font-bold text-slate-800">📥 من العربية إلى المقر الرئيسي</span>
                 </div>
-                <span className="text-[10px] font-mono text-indigo-700 font-bold bg-indigo-50 px-2 py-0.5 rounded">
-                  متاح: {selectedProduct?.side_stock_quantity || 0}
-                </span>
               </label>
 
               <label className={`p-2.5 rounded-xl border flex items-center justify-between cursor-pointer transition-all ${
@@ -873,13 +1094,74 @@ export default function SideWarehousePage() {
                     onChange={() => setTransferDirection('main_to_side')}
                     className="text-indigo-600"
                   />
-                  <span className="font-bold text-slate-800">📤 تحويل فائض من المقر الرئيسي إلى المخزن الجانبي</span>
+                  <span className="font-bold text-slate-800">📤 من المقر الرئيسي إلى العربية</span>
                 </div>
-                <span className="text-[10px] font-mono text-blue-700 font-bold bg-blue-50 px-2 py-0.5 rounded">
-                  متاح: {selectedProduct?.stock_quantity || 0}
-                </span>
               </label>
+
+              {vehicles.length > 1 && (
+                <label className={`p-2.5 rounded-xl border flex items-center justify-between cursor-pointer transition-all ${
+                  transferDirection === 'side_to_side'
+                    ? 'border-emerald-500 bg-emerald-50/60 ring-2 ring-emerald-200'
+                    : 'border-slate-200 hover:bg-slate-50'
+                }`}>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="radio"
+                      name="modalDir"
+                      checked={transferDirection === 'side_to_side'}
+                      onChange={() => setTransferDirection('side_to_side')}
+                      className="text-emerald-600"
+                    />
+                    <span className="font-bold text-slate-800">🚐 تحويل مباشر من عربية إلى عربية أخرى</span>
+                  </div>
+                </label>
+              )}
             </div>
+          </div>
+
+          {/* Vehicle Selectors */}
+          <div className={transferDirection === 'side_to_side' ? 'grid grid-cols-2 gap-2' : ''}>
+            <div>
+              <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                {transferDirection === 'main_to_side' ? 'العربية المستلمة *' : transferDirection === 'side_to_side' ? 'من عربية *' : 'من عربية *'}
+              </label>
+              <select
+                value={transferVehicleId}
+                onChange={(e) => setTransferVehicleId(e.target.value)}
+                required
+                className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-800"
+              >
+                {vehicles.map(v => {
+                  const vb = (selectedProduct?.vehicle_breakdown || []).find(b => String(b.warehouse_id) === String(v.id));
+                  return (
+                    <option key={v.id} value={v.id}>
+                      🚐 {v.name} (متاح: {vb ? vb.quantity : 0})
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+
+            {transferDirection === 'side_to_side' && (
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">إلى عربية *</label>
+                <select
+                  value={transferToVehicleId}
+                  onChange={(e) => setTransferToVehicleId(e.target.value)}
+                  required
+                  className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-800"
+                >
+                  {vehicles.filter(v => String(v.id) !== String(transferVehicleId)).map(v => {
+                    const vb = (selectedProduct?.vehicle_breakdown || []).find(b => String(b.warehouse_id) === String(v.id));
+                    return (
+                      <option key={v.id} value={v.id}>
+                        🚐 {v.name} (الحالي: {vb ? vb.quantity : 0})
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+            )}
           </div>
 
           <div>
@@ -887,7 +1169,6 @@ export default function SideWarehousePage() {
             <input
               type="number"
               min="1"
-              max={transferDirection === 'side_to_main' ? (selectedProduct?.side_stock_quantity || 0) : (selectedProduct?.stock_quantity || 0)}
               required
               placeholder="أدخل عدد القطع..."
               value={transferQty}
@@ -900,17 +1181,29 @@ export default function SideWarehousePage() {
             <label className="block text-[11px] font-bold text-slate-700 mb-1">ملاحظات التحويل (اختياري)</label>
             <input
               type="text"
-              placeholder="سبب التحويل، اسم المستلم..."
+              placeholder="سبب التحويل، اسم السائق / المستلم..."
               value={transferNotes}
               onChange={(e) => setTransferNotes(e.target.value)}
               className="w-full p-2 bg-slate-50 border border-slate-300 rounded-xl text-xs outline-none focus:border-blue-500"
             />
           </div>
 
-          <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-xl text-[11px] text-amber-800 flex items-center gap-2">
-            <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0" />
-            <span>سيتم إرسال طلب صرف معلق لأمين المخازن، ولن تتغير الأرصدة إلا بعد اعتماده وصرفه.</span>
-          </div>
+          {isAdmin ? (
+            <label className="p-2.5 bg-emerald-50 border border-emerald-200 rounded-xl text-[11px] text-emerald-900 flex items-center justify-between gap-2 cursor-pointer">
+              <span className="font-bold">⚡ تنفيذ التحويل ونقل الرصيد فوراً (بدون انتظار أمين المخزن)</span>
+              <input
+                type="checkbox"
+                checked={executeDirectTransfer}
+                onChange={(e) => setExecuteDirectTransfer(e.target.checked)}
+                className="w-4 h-4 text-emerald-600 rounded"
+              />
+            </label>
+          ) : (
+            <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-xl text-[11px] text-amber-800 flex items-center gap-2">
+              <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0" />
+              <span>سيتم إرسال طلب صرف معلق لأمين المخازن، ولن تتغير الأرصدة إلا بعد اعتماده وصرفه.</span>
+            </div>
+          )}
 
           <div className="flex justify-end gap-2 pt-2">
             <button
@@ -923,10 +1216,91 @@ export default function SideWarehousePage() {
             <button
               type="submit"
               disabled={transferSubmitting}
-              className="px-5 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl font-bold shadow-md cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
+              className={`px-5 py-2 text-white rounded-xl font-bold shadow-md cursor-pointer disabled:opacity-50 flex items-center gap-1.5 ${
+                isAdmin && executeDirectTransfer ? 'bg-indigo-600 hover:bg-indigo-700' : 'bg-amber-600 hover:bg-amber-700'
+              }`}
             >
               <Send className="w-3.5 h-3.5" />
-              <span>{transferSubmitting ? 'جاري إرسال الطلب...' : 'إرسال طلب الصرف لأمين المخازن ⏳'}</span>
+              <span>
+                {transferSubmitting
+                  ? 'جاري التنفيذ...'
+                  : (isAdmin && executeDirectTransfer ? 'تأكيد ونقل الكمية فوراً ✓' : 'إرسال طلب الصرف لأمين المخازن ⏳')}
+              </span>
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* MODAL 3: ADD / EDIT VEHICLE */}
+      <Modal
+        isOpen={isVehicleModalOpen}
+        onClose={() => setIsVehicleModalOpen(false)}
+        title={editingVehicle ? `تعديل بيانات العربية: ${editingVehicle.name}` : 'إضافة عربية جديدة كمخزن جانبي'}
+        maxWidth="max-w-md"
+      >
+        <form onSubmit={handleSaveVehicle} className="space-y-3 text-xs">
+          {vehicleError && (
+            <div className="p-2.5 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl font-bold">
+              {vehicleError}
+            </div>
+          )}
+          <div>
+            <label className="block font-bold text-slate-700 mb-1">اسم العربية / المخزن الجانبي *</label>
+            <input
+              type="text"
+              required
+              placeholder="مثال: عربية 1 - نيسان جامبو"
+              value={vehicleForm.name}
+              onChange={(e) => setVehicleForm({ ...vehicleForm, name: e.target.value })}
+              className="w-full p-2.5 bg-white border border-slate-300 rounded-xl font-bold"
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="block font-bold text-slate-700 mb-1">رقم اللوحة (اختياري)</label>
+              <input
+                type="text"
+                placeholder="مثال: أ ب ج 1234"
+                value={vehicleForm.plate_number}
+                onChange={(e) => setVehicleForm({ ...vehicleForm, plate_number: e.target.value })}
+                className="w-full p-2.5 bg-white border border-slate-300 rounded-xl font-bold"
+              />
+            </div>
+            <div>
+              <label className="block font-bold text-slate-700 mb-1">السائق المسؤول (اختياري)</label>
+              <input
+                type="text"
+                placeholder="اسم السائق..."
+                value={vehicleForm.driver_name}
+                onChange={(e) => setVehicleForm({ ...vehicleForm, driver_name: e.target.value })}
+                className="w-full p-2.5 bg-white border border-slate-300 rounded-xl font-bold"
+              />
+            </div>
+          </div>
+          <div>
+            <label className="block font-bold text-slate-700 mb-1">ملاحظات</label>
+            <textarea
+              rows="2"
+              placeholder="خط السير المعتاد أو مواصفات العربية..."
+              value={vehicleForm.notes}
+              onChange={(e) => setVehicleForm({ ...vehicleForm, notes: e.target.value })}
+              className="w-full p-2.5 bg-white border border-slate-300 rounded-xl"
+            />
+          </div>
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setIsVehicleModalOpen(false)}
+              className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-xl font-bold cursor-pointer"
+            >
+              إلغاء
+            </button>
+            <button
+              type="submit"
+              disabled={vehicleSubmitting}
+              className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-bold shadow-md cursor-pointer disabled:opacity-50"
+            >
+              {vehicleSubmitting ? 'جاري الحفظ...' : (editingVehicle ? 'حفظ التعديلات' : 'إضافة العربية ✓')}
             </button>
           </div>
         </form>

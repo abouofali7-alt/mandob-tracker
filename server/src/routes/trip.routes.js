@@ -8,6 +8,7 @@ const {
   getAttendanceSettings,
   resolveEffectiveShift
 } = require('../utils/shiftTime');
+const { getVehicleProductQty, adjustVehicleProductStock } = require('../utils/vehicleStock');
 
 // POST /api/trips/dispatch (Admin assigns custody and customers/orders and starts trip)
 router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
@@ -26,7 +27,11 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
     maintenance_status = 'received',
     customer_location_id = null,
     customer_location_name = null,
-    customer_location_address = null
+    customer_location_address = null,
+    vehicle_id = null,
+    stock_source = 'main',
+    linked_invoice_id = null,
+    linked_invoice_number = ''
   } = req.body;
   // items: [{ product_id, quantity }]
   // customer_ids: [1, 2, 3] (Optional or Required assigned order destinations)
@@ -44,7 +49,7 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
 
   const primaryRepId = Number(repList.find(r => r.is_primary)?.rep_id || repList[0].rep_id);
 
-  if (order_type !== 'service' && (!items || !items.length)) {
+  if (order_type !== 'service' && !linked_invoice_id && (!items || !items.length)) {
     return res.status(400).json({ success: false, message: 'يرجى تحديد الأصناف وقطع الغيار المسلمة للمندوب' });
   }
 
@@ -115,17 +120,37 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
       }
     }
 
-    // Verify stock availability & serial numbers for all items
+    // Resolve vehicle if specified
+    let resolvedVehicleId = vehicle_id ? Number(vehicle_id) : null;
+    let resolvedVehicleName = '';
+    if (resolvedVehicleId) {
+      const veh = await db.getAsync('SELECT id, name, plate_number FROM side_warehouses WHERE id = ?', [resolvedVehicleId]);
+      if (!veh) {
+        return res.status(400).json({ success: false, message: 'العربية المختارة غير موجودة في المخازن الجانبية' });
+      }
+      resolvedVehicleName = `${veh.name}${veh.plate_number ? ` (${veh.plate_number})` : ''}`;
+    }
+    const effectiveStockSource = (stock_source === 'vehicle' && resolvedVehicleId) ? 'vehicle' : 'main';
+
+    // Verify stock availability & serial numbers for non-invoice custody items
     for (const item of items) {
       const prod = await db.getAsync('SELECT name, stock_quantity, has_serial FROM products WHERE id = ?', [item.product_id]);
       if (!prod) {
         return res.status(400).json({ success: false, message: `المنتج رقم ${item.product_id} غير موجود` });
       }
+      if (item.from_invoice) continue;
+
       const qty = Number(item.quantity);
-      if (prod.stock_quantity < qty) {
+      const availQty = effectiveStockSource === 'vehicle'
+        ? await getVehicleProductQty(resolvedVehicleId, item.product_id)
+        : Number(prod.stock_quantity || 0);
+
+      if (availQty < qty) {
         return res.status(400).json({ 
           success: false, 
-          message: `الكمية المطلوبة من (${prod.name}) تتجاوز رصيد المخزن المتاح (${prod.stock_quantity})` 
+          message: effectiveStockSource === 'vehicle'
+            ? `الكمية المطلوبة من (${prod.name}) تتجاوز الرصيد المتاح في ${resolvedVehicleName} (${availQty})`
+            : `الكمية المطلوبة من (${prod.name}) تتجاوز رصيد المخزن الرئيسي المتاح (${availQty})`
         });
       }
 
@@ -201,9 +226,9 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
         rep_id, status, work_order_status, category, notes, order_type, 
         maintenance_notes, service_fee, total_amount, device_model, serial_number, 
         maintenance_status, customer_location_id, customer_location_name, customer_location_address,
-        assigned_reps_json
+        assigned_reps_json, vehicle_id, vehicle_name, stock_source, linked_invoice_id, linked_invoice_number
       ) 
-      VALUES (?, 'pending_start', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      VALUES (?, 'pending_start', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         primaryRepId, 
         validCategory,
@@ -218,40 +243,60 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
         resCustLocId,
         resCustLocName,
         resCustLocAddress,
-        JSON.stringify(repList)
+        JSON.stringify(repList),
+        resolvedVehicleId,
+        resolvedVehicleName,
+        effectiveStockSource,
+        linked_invoice_id ? Number(linked_invoice_id) : null,
+        linked_invoice_number ? String(linked_invoice_number).trim() : ''
       ]
     );
     const tripId = tripResult.lastID;
 
-    // Insert Trip Items & deduct from warehouse stock
+    if (linked_invoice_id) {
+      try {
+        await db.runAsync(
+          `UPDATE invoices SET linked_work_order_id = ?, work_order_request_status = 'converted' WHERE id = ?`,
+          [tripId, Number(linked_invoice_id)]
+        );
+      } catch (e) {}
+    }
+
+    // Insert Trip Items & deduct from chosen warehouse/vehicle stock (skip from_invoice items)
     for (const item of items) {
       const qty = Number(item.quantity);
+      const isFromInvoice = Boolean(item.from_invoice);
       const cleanSerials = (item.serial_numbers && Array.isArray(item.serial_numbers))
         ? item.serial_numbers.map(s => String(s).trim())
         : null;
       const serialsJson = cleanSerials && cleanSerials.length > 0 ? JSON.stringify(cleanSerials) : null;
 
       await db.runAsync(
-        `INSERT INTO trip_items (trip_id, product_id, quantity_given, quantity_sold, quantity_returned, difference, serial_numbers)
-         VALUES (?, ?, ?, 0, 0, 0, ?)`,
-        [tripId, item.product_id, qty, serialsJson]
+        `INSERT INTO trip_items (trip_id, product_id, quantity_given, quantity_sold, quantity_returned, difference, serial_numbers, from_invoice)
+         VALUES (?, ?, ?, ?, 0, 0, ?, ?)`,
+        [tripId, item.product_id, qty, isFromInvoice ? qty : 0, serialsJson, isFromInvoice ? 1 : 0]
       );
 
-      // Deduct from warehouse
-      await db.runAsync(
-        `UPDATE products SET stock_quantity = stock_quantity - ? WHERE id = ?`,
-        [qty, item.product_id]
-      );
-
-      // Update product_serials to 'with_rep' linked to this trip
-      if (cleanSerials && cleanSerials.length > 0) {
-        for (const sn of cleanSerials) {
+      if (!isFromInvoice) {
+        if (effectiveStockSource === 'vehicle' && resolvedVehicleId) {
+          await adjustVehicleProductStock(resolvedVehicleId, item.product_id, -qty);
+        } else {
           await db.runAsync(
-            `UPDATE product_serials 
-             SET status = 'with_rep', used_trip_id = ?, notes = COALESCE(notes || ' ', '') || ?
-             WHERE product_id = ? AND serial_number = ?`,
-            [tripId, `خرج في عهدة أمر شغل #${tripId}`, item.product_id, sn]
+            `UPDATE products SET stock_quantity = stock_quantity - ? WHERE id = ?`,
+            [qty, item.product_id]
           );
+        }
+
+        // Update product_serials to 'with_rep' linked to this trip
+        if (cleanSerials && cleanSerials.length > 0) {
+          for (const sn of cleanSerials) {
+            await db.runAsync(
+              `UPDATE product_serials 
+               SET status = 'with_rep', used_trip_id = ?, notes = COALESCE(notes || ' ', '') || ?
+               WHERE product_id = ? AND serial_number = ?`,
+              [tripId, `خرج في عهدة أمر شغل #${tripId}`, item.product_id, sn]
+            );
+          }
         }
       }
     }
@@ -709,11 +754,11 @@ router.post('/:id/settle', verifyToken, requireAdmin, async (req, res) => {
       const returnedQty = Number(ret.quantity_returned || 0);
 
       const item = await db.getAsync(
-        'SELECT quantity_given, quantity_sold FROM trip_items WHERE trip_id = ? AND product_id = ?',
+        'SELECT quantity_given, quantity_sold, from_invoice FROM trip_items WHERE trip_id = ? AND product_id = ?',
         [tripId, pId]
       );
 
-      if (item) {
+      if (item && !item.from_invoice) {
         const expectedRemaining = item.quantity_given - item.quantity_sold;
         const diff = returnedQty - expectedRemaining;
 
@@ -724,12 +769,16 @@ router.post('/:id/settle', verifyToken, requireAdmin, async (req, res) => {
           [returnedQty, diff, tripId, pId]
         );
 
-        // Return actual returned items back to warehouse stock
+        // Return actual returned items back to source warehouse / vehicle stock
         if (returnedQty > 0) {
-          await db.runAsync(
-            `UPDATE products SET stock_quantity = stock_quantity + ? WHERE id = ?`,
-            [returnedQty, pId]
-          );
+          if (trip.stock_source === 'vehicle' && trip.vehicle_id) {
+            await adjustVehicleProductStock(trip.vehicle_id, pId, returnedQty);
+          } else {
+            await db.runAsync(
+              `UPDATE products SET stock_quantity = stock_quantity + ? WHERE id = ?`,
+              [returnedQty, pId]
+            );
+          }
         }
       }
     }
@@ -995,13 +1044,29 @@ router.put('/:id', verifyToken, requireAdmin, async (req, res) => {
     service_fee,
     notes,
     status,
-    items
+    items,
+    vehicle_id
   } = req.body;
 
   try {
     const existingTrip = await db.getAsync('SELECT * FROM trips WHERE id = ?', [tripId]);
     if (!existingTrip) {
       return res.status(404).json({ success: false, message: 'أمر الشغل غير موجود' });
+    }
+
+    let updatedVehicleId = existingTrip.vehicle_id || null;
+    let updatedVehicleName = existingTrip.vehicle_name || '';
+    if (vehicle_id !== undefined) {
+      if (vehicle_id) {
+        const veh = await db.getAsync('SELECT id, name, plate_number FROM side_warehouses WHERE id = ?', [Number(vehicle_id)]);
+        if (veh) {
+          updatedVehicleId = veh.id;
+          updatedVehicleName = `${veh.name}${veh.plate_number ? ` (${veh.plate_number})` : ''}`;
+        }
+      } else {
+        updatedVehicleId = null;
+        updatedVehicleName = '';
+      }
     }
 
     const validCategory = category && ['maintenance', 'installation', 'setup', 'inspection'].includes(category)
@@ -1033,7 +1098,9 @@ router.put('/:id', verifyToken, requireAdmin, async (req, res) => {
         total_amount = ?,
         notes = COALESCE(?, notes),
         status = COALESCE(?, status),
-        assigned_reps_json = COALESCE(?, assigned_reps_json)
+        assigned_reps_json = COALESCE(?, assigned_reps_json),
+        vehicle_id = ?,
+        vehicle_name = ?
       WHERE id = ?
     `, [
       primaryRepId,
@@ -1048,6 +1115,8 @@ router.put('/:id', verifyToken, requireAdmin, async (req, res) => {
       notes !== undefined ? notes : null,
       status !== undefined ? status : null,
       assigned_reps ? JSON.stringify(assigned_reps) : null,
+      updatedVehicleId,
+      updatedVehicleName,
       tripId
     ]);
 
@@ -1095,22 +1164,35 @@ router.put('/:id', verifyToken, requireAdmin, async (req, res) => {
 
     // If items provided and trip is not yet settled, adjust inventory carefully
     if (items && Array.isArray(items) && existingTrip.status !== 'settled') {
-      // 1. Restore previous quantities to stock
-      const oldItems = await db.allAsync('SELECT product_id, quantity_given FROM trip_items WHERE trip_id = ?', [tripId]);
+      // 1. Restore previous non-invoice quantities to source stock
+      const oldItems = await db.allAsync('SELECT product_id, quantity_given, from_invoice FROM trip_items WHERE trip_id = ?', [tripId]);
       for (const oldIt of oldItems) {
-        await db.runAsync('UPDATE products SET stock_quantity = stock_quantity + ? WHERE id = ?', [oldIt.quantity_given, oldIt.product_id]);
+        if (!oldIt.from_invoice) {
+          if (existingTrip.stock_source === 'vehicle' && existingTrip.vehicle_id) {
+            await adjustVehicleProductStock(existingTrip.vehicle_id, oldIt.product_id, oldIt.quantity_given);
+          } else {
+            await db.runAsync('UPDATE products SET stock_quantity = stock_quantity + ? WHERE id = ?', [oldIt.quantity_given, oldIt.product_id]);
+          }
+        }
       }
       await db.runAsync('DELETE FROM trip_items WHERE trip_id = ?', [tripId]);
 
-      // 2. Insert new items and deduct from stock
+      // 2. Insert new items and deduct non-invoice items from stock
       for (const it of items) {
         const qty = Number(it.quantity || it.quantity_given || 0);
+        const isFromInv = Boolean(it.from_invoice);
         if (qty > 0) {
           await db.runAsync(
-            'INSERT INTO trip_items (trip_id, product_id, quantity_given, quantity_sold, quantity_returned, difference) VALUES (?, ?, ?, 0, 0, 0)',
-            [tripId, it.product_id, qty]
+            'INSERT INTO trip_items (trip_id, product_id, quantity_given, quantity_sold, quantity_returned, difference, from_invoice) VALUES (?, ?, ?, ?, 0, 0, ?)',
+            [tripId, it.product_id, qty, isFromInv ? qty : 0, isFromInv ? 1 : 0]
           );
-          await db.runAsync('UPDATE products SET stock_quantity = stock_quantity - ? WHERE id = ?', [qty, it.product_id]);
+          if (!isFromInv) {
+            if (existingTrip.stock_source === 'vehicle' && existingTrip.vehicle_id) {
+              await adjustVehicleProductStock(existingTrip.vehicle_id, it.product_id, -qty);
+            } else {
+              await db.runAsync('UPDATE products SET stock_quantity = stock_quantity - ? WHERE id = ?', [qty, it.product_id]);
+            }
+          }
         }
       }
     }

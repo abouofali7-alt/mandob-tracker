@@ -377,7 +377,13 @@ export const api = {
   }),
   lookupSerial: (serial) => apiFetch(`/api/purchases/serials/lookup/${encodeURIComponent(serial)}`),
   lookupProductSerial: (serial) => apiFetch(`/api/products/serial-lookup/${encodeURIComponent(serial)}`),
-  getInStockSerials: (productId, warehouse = '') => apiFetch(`/api/purchases/serials/in-stock/${productId}${warehouse ? `?warehouse=${warehouse}` : ''}`),
+  getInStockSerials: (productId, warehouse = '', sideWarehouseId = '') => {
+    const q = new URLSearchParams();
+    if (warehouse) q.append('warehouse', warehouse);
+    if (sideWarehouseId) q.append('side_warehouse_id', sideWarehouseId);
+    const qs = q.toString();
+    return apiFetch(`/api/purchases/serials/in-stock/${productId}${qs ? `?${qs}` : ''}`);
+  },
   checkSerialsAvailability: (data) => apiFetch('/api/purchases/serials/check-availability', {
     method: 'POST',
     body: JSON.stringify(data)
@@ -612,8 +618,20 @@ export const api = {
     body: JSON.stringify(data)
   }),
 
-  // Multi-Warehouse & Side Warehouse
-  getSideWarehouse: () => apiFetch('/api/warehouse/side'),
+  // Multi-Warehouse & Side Warehouse Vehicles (العربيات)
+  getSideVehicles: () => apiFetch('/api/warehouse/vehicles'),
+  createSideVehicle: (data) => apiFetch('/api/warehouse/vehicles', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  updateSideVehicle: (id, data) => apiFetch(`/api/warehouse/vehicles/${id}`, {
+    method: 'PUT',
+    body: JSON.stringify(data)
+  }),
+  deleteSideVehicle: (id) => apiFetch(`/api/warehouse/vehicles/${id}`, {
+    method: 'DELETE'
+  }),
+  getSideWarehouse: (vehicleId = '') => apiFetch(`/api/warehouse/side${vehicleId && vehicleId !== 'all' ? `?vehicle_id=${encodeURIComponent(vehicleId)}` : ''}`),
   getLowStockAlerts: () => apiFetch('/api/warehouse/low-stock-alerts'),
   transferStock: (data) => apiFetch('/api/warehouse/transfer', {
     method: 'POST',

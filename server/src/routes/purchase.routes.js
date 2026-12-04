@@ -766,10 +766,10 @@ router.get('/serials/lookup/:serial', verifyToken, async (req, res) => {
 router.get('/serials/in-stock/:productId', verifyToken, async (req, res) => {
   try {
     const { productId } = req.params;
-    const { warehouse } = req.query; // optional 'main' | 'side'
+    const { warehouse, side_warehouse_id } = req.query; // optional 'main' | 'side', optional vehicle id
 
     let query = `
-      SELECT serial_number, warehouse, created_at
+      SELECT serial_number, warehouse, side_warehouse_id, created_at
       FROM product_serials
       WHERE product_id = ? AND status = 'in_stock'
     `;
@@ -781,6 +781,10 @@ router.get('/serials/in-stock/:productId', verifyToken, async (req, res) => {
       } else {
         query += " AND warehouse = ?";
         params.push(warehouse);
+        if (warehouse === 'side' && side_warehouse_id && side_warehouse_id !== 'all') {
+          query += " AND (side_warehouse_id = ? OR side_warehouse_id IS NULL)";
+          params.push(Number(side_warehouse_id));
+        }
       }
     }
 

@@ -9,6 +9,8 @@ export default function TripDispatchPage({ setActiveTab }) {
   const [reps, setReps] = useState([]);
   const [products, setProducts] = useState([]);
   const [customers, setCustomers] = useState([]);
+  const [vehicles, setVehicles] = useState([]);
+  const [selectedVehicleId, setSelectedVehicleId] = useState('');
   const [category, setCategory] = useState('maintenance');
   const [selectedRepId, setSelectedRepId] = useState('');
   const [selectedCustomers, setSelectedCustomers] = useState([]);
@@ -21,15 +23,17 @@ export default function TripDispatchPage({ setActiveTab }) {
 
   const loadData = async () => {
     try {
-      const [repsRes, prodRes, custRes] = await Promise.all([
+      const [repsRes, prodRes, custRes, vehRes] = await Promise.all([
         api.getReps(),
         api.getProducts(),
-        api.getCustomers()
+        api.getCustomers(),
+        api.getSideVehicles().catch(() => ({ success: false }))
       ]);
 
       if (repsRes.success) setReps(repsRes.reps || []);
       if (prodRes.success) setProducts(prodRes.products || []);
       if (custRes.success) setCustomers(custRes.customers || []);
+      if (vehRes.success) setVehicles(vehRes.vehicles || []);
     } catch (err) {
       console.error(err);
     } finally {
@@ -152,13 +156,15 @@ export default function TripDispatchPage({ setActiveTab }) {
         items: itemsPayload,
         customer_ids: customerIdsPayload,
         notes,
-        category
+        category,
+        vehicle_id: selectedVehicleId ? Number(selectedVehicleId) : null
       });
       if (res.success) {
         setSuccessMsg('✅ تم تسليم العهدة وتثبيت العملاء بنجاح! الرحلة الآن بانتظار خروج المندوب وبدء الرحلة.');
         setDispatchItems([]);
         setSelectedCustomers([]);
         setSelectedRepId('');
+        setSelectedVehicleId('');
         setNotes('');
         loadData();
         setTimeout(() => {
@@ -314,6 +320,28 @@ export default function TripDispatchPage({ setActiveTab }) {
                 </div>
               )}
             </div>
+
+            {/* Vehicle Selection */}
+            {vehicles.length > 0 && (
+              <div className="bg-indigo-50/70 p-4 rounded-2xl border border-indigo-200">
+                <label className="block text-xs font-bold text-indigo-900 mb-1.5 flex items-center gap-2">
+                  <Truck className="w-4 h-4 text-indigo-600" />
+                  <span>العربية المصاحبة للرحلة (اختياري)</span>
+                </label>
+                <select
+                  value={selectedVehicleId}
+                  onChange={(e) => setSelectedVehicleId(e.target.value)}
+                  className="w-full p-2.5 bg-white border border-indigo-200 rounded-xl text-xs font-bold text-slate-800 focus:ring-2 focus:ring-indigo-500"
+                >
+                  <option value="">-- بدون تحديد عربية معينة --</option>
+                  {vehicles.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      🚐 {v.name} {v.plate_number ? `(${v.plate_number})` : ''} {v.driver_name ? `- ${v.driver_name}` : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             {/* STEP 2: Choose Customer / Order Location */}
             <div className="bg-slate-50/70 p-4 rounded-2xl border border-slate-200 space-y-3">

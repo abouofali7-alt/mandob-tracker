@@ -654,7 +654,8 @@ router.post('/direct', verifyToken, async (req, res) => {
     customer_location_name,
     customer_location_address,
     confirmed_reserved_stock = false,
-    action_token
+    action_token,
+    invoice_mode = 'regular'
   } = req.body;
 
   if (!items || !items.length) {
@@ -1040,12 +1041,16 @@ router.post('/direct', verifyToken, async (req, res) => {
       }
     }
 
+    const isWorkOrderMode = invoice_mode === 'work_order';
+    const isAdminIssuer = req.user && req.user.role === 'admin';
+    const workOrderRequestStatus = isWorkOrderMode ? (isAdminIssuer ? 'ready' : 'pending_approval') : null;
+
     // 6-8. Insert Invoice, deduct stock/serials & update customer balance inside an atomic transaction
     const invoiceId = await db.runInTransaction(async (tx) => {
       const invoiceResult = await tx.runAsync(
         `INSERT INTO invoices 
-         (invoice_number, trip_id, rep_id, customer_id, total_amount, subtotal, discount_amount, discount_notes, payment_status, paid_amount, remaining_amount, payment_method, due_date, notes, service_fee, device_model, serial_number, is_direct_sale, sale_type, customer_location_id, customer_location_name, customer_location_address)
-         VALUES (?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`,
+         (invoice_number, trip_id, rep_id, customer_id, total_amount, subtotal, discount_amount, discount_notes, payment_status, paid_amount, remaining_amount, payment_method, due_date, notes, service_fee, device_model, serial_number, is_direct_sale, sale_type, customer_location_id, customer_location_name, customer_location_address, invoice_mode, work_order_request_status)
+         VALUES (?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`,
         [
           invoiceNumber,
           req.user.id,
@@ -1066,7 +1071,9 @@ router.post('/direct', verifyToken, async (req, res) => {
           sale_type || 'retail',
           directLocId,
           directLocName,
-          directLocAddress
+          directLocAddress,
+          isWorkOrderMode ? 'work_order' : 'regular',
+          workOrderRequestStatus
         ]
       );
 
@@ -1177,6 +1184,8 @@ router.post('/direct', verifyToken, async (req, res) => {
       trip_id: 0,
       is_direct_sale: 1,
       sale_type: sale_type === 'wholesale' ? 'wholesale' : 'retail',
+      invoice_mode: isWorkOrderMode ? 'work_order' : 'regular',
+      work_order_request_status: workOrderRequestStatus,
       rep_id: req.user.id,
       rep_name: rep?.name || 'الكاشير / الإدارة',
       customer_id: targetCustomerId,
@@ -1221,13 +1230,77 @@ router.post('/direct', verifyToken, async (req, res) => {
       io.emit('new-invoice', completeInvoice);
     }
 
+    // If Non-Admin Cashier converted invoice to Work Order, create Manager Approval Request automatically
+    let workOrderRequestId = null;
+    if (isWorkOrderMode && !isAdminIssuer) {
+      const custDisplay = customerRecord?.business_name || customerRecord?.name || 'عميل';
+      const reqTitle = `طلب تنفيذ أمر شغل لفاتورة #${invoiceNumber} (${custDisplay})`;
+      const draftPayload = {
+        invoice_id: invoiceId,
+        invoice_number: invoiceNumber,
+        customer_id: targetCustomerId,
+        customer_name: customerRecord?.name || '',
+        business_name: customerRecord?.business_name || '',
+        customer_location_id: directLocId || null,
+        customer_location_name: directLocName || '',
+        total_amount: netTotal,
+        notes: notes || '',
+        items: validatedItems.map(vi => ({
+          product_id: vi.product_id,
+          product_name: vi.product_name,
+          quantity: vi.quantity,
+          unit_price: vi.unit_price,
+          serial_numbers: vi.serial_numbers || []
+        }))
+      };
+      const reqIns = await db.runAsync(
+        `INSERT INTO manager_action_requests
+         (user_id, user_name, user_role, action_type, resource_name, resource_id, resource_title, reason, status, new_values)
+         VALUES (?, ?, ?, 'work_order', 'work_order_from_invoice', ?, ?, ?, 'pending', ?)`,
+        [
+          req.user.id,
+          rep?.name || req.user.username || 'كاشير',
+          req.user.role || 'cashier',
+          String(invoiceId),
+          reqTitle,
+          notes || `تحويل فاتورة #${invoiceNumber} لأمر شغل (${custDisplay}) بقيمة ${netTotal} ج.م`,
+          JSON.stringify(draftPayload)
+        ]
+      );
+      workOrderRequestId = reqIns.lastID;
+
+      if (io) {
+        const reqPayload = {
+          id: workOrderRequestId,
+          user_id: req.user.id,
+          user_name: rep?.name || req.user.username || 'كاشير',
+          user_role: req.user.role || 'cashier',
+          action_type: 'work_order',
+          resource_name: 'work_order_from_invoice',
+          resource_id: String(invoiceId),
+          resource_title: reqTitle,
+          reason: notes || `تحويل فاتورة #${invoiceNumber} لأمر شغل`,
+          status: 'pending',
+          new_values: JSON.stringify(draftPayload),
+          created_at: new Date().toISOString()
+        };
+        io.emit('manager-action-request', reqPayload);
+        io.emit('action-request-new', reqPayload);
+      }
+    }
+
     // Check if customer hit their target invoices milestone
     await checkAndTriggerCustomerMilestone(targetCustomerId, io);
 
     res.status(201).json({
       success: true,
-      message: 'تم إصدار الفاتورة المباشرة وخصم المخزون بنجاح',
-      invoice: completeInvoice
+      message: isWorkOrderMode && !isAdminIssuer
+        ? 'تم إصدار الفاتورة وإرسال طلب تنفيذ أمر الشغل للمدير العام للموافقة بنجاح'
+        : isWorkOrderMode && isAdminIssuer
+        ? 'تم إصدار الفاتورة وجاهز الآن لتحويلها وفتح صفحة أمر الشغل'
+        : 'تم إصدار الفاتورة المباشرة وخصم المخزون بنجاح',
+      invoice: completeInvoice,
+      work_order_action_request_id: workOrderRequestId
     });
 
   } catch (err) {

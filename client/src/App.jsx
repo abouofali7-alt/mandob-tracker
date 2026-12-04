@@ -93,6 +93,7 @@ function MainApp() {
   const [adminTab, setAdminTab] = useState('dashboard');
   const [repTab, setRepTab] = useState('rep-home');
   const [targetCustomerForInvoice, setTargetCustomerForInvoice] = useState(null);
+  const [pendingWorkOrderFromInvoice, setPendingWorkOrderFromInvoice] = useState(null);
 
   // Today Attendance & Overtime State
   const [todayAttendance, setTodayAttendance] = useState(null);
@@ -185,7 +186,14 @@ function MainApp() {
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col md:flex-row transition-colors duration-200" style={{ fontFamily: 'var(--app-font)' }}>
       {isAdmin && <AdminDiscountModal />}
-      {isAdmin && <AdminActionApprovalModal />}
+      {isAdmin && (
+        <AdminActionApprovalModal
+          onApproveWorkOrder={(draft) => {
+            setPendingWorkOrderFromInvoice(draft);
+            setAdminTab('work-plan');
+          }}
+        />
+      )}
       {isAdmin && <AdminOvertimeApprovalModal />}
 
       {/* 1. Account Lockout Gate (Clocked Out / On Leave) */}
@@ -296,7 +304,12 @@ function MainApp() {
                 )}
                 {adminTab === 'sales' && (
                   <ErrorBoundary>
-                    <SalesPage />
+                    <SalesPage
+                      onConvertToWorkOrder={(draft) => {
+                        setPendingWorkOrderFromInvoice(draft);
+                        setAdminTab('work-plan');
+                      }}
+                    />
                   </ErrorBoundary>
                 )}
                 {adminTab === 'returns' && (
@@ -311,7 +324,11 @@ function MainApp() {
                 )}
                 {adminTab === 'work-plan' && (
                   <ErrorBoundary>
-                    <WorkPlanPage setActiveTab={setAdminTab} />
+                    <WorkPlanPage
+                      setActiveTab={setAdminTab}
+                      pendingWorkOrderDraft={pendingWorkOrderFromInvoice}
+                      onConsumeWorkOrderDraft={() => setPendingWorkOrderFromInvoice(null)}
+                    />
                   </ErrorBoundary>
                 )}
                 {adminTab === 'mapbox-tracking' && (

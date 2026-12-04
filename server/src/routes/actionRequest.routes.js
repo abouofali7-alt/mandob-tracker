@@ -12,7 +12,7 @@ router.post('/request', verifyToken, async (req, res) => {
   try {
     const { action_type, resource_name, resource_id, resource_title, reason, old_values, new_values } = req.body;
 
-    const validTypes = ['add', 'create', 'edit', 'delete', 'sell_reserved_stock', 'clock_out', 'discount', 'rep_expense', 'leave', 'overtime', 'cash_transfer'];
+    const validTypes = ['add', 'create', 'edit', 'delete', 'sell_reserved_stock', 'clock_out', 'discount', 'rep_expense', 'leave', 'overtime', 'cash_transfer', 'work_order'];
     if (!action_type || !validTypes.includes(action_type)) {
       return res.status(400).json({ success: false, message: 'نوع الإجراء غير صالح (يجب أن يكون إضافة أو تعديل أو حذف أو خصم أو مصروف أو إجازة أو وقت إضافي أو تحويل أموال)' });
     }

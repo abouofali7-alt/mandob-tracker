@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { db } = require('../config/db');
 const { verifyToken, requireAdmin, requireAdminOrActionToken } = require('../middleware/auth');
+const { resolveSideVehicleId, adjustVehicleProductStock } = require('../utils/vehicleStock');
 
 // GET /api/products (available for admin & rep)
 router.get('/', verifyToken, async (req, res) => {
@@ -646,7 +647,7 @@ router.delete('/:id', verifyToken, requireAdminOrActionToken, async (req, res) =
 
 // POST /api/products/:id/adjust-stock (Admin only)
 router.post('/:id/adjust-stock', verifyToken, requireAdmin, async (req, res) => {
-  const { adjustment, reason, warehouse = 'main' } = req.body; // adjustment can be positive or negative
+  const { adjustment, reason, warehouse = 'main', side_warehouse_id } = req.body; // adjustment can be positive or negative
   const productId = req.params.id;
 
   try {
@@ -656,17 +657,20 @@ router.post('/:id/adjust-stock', verifyToken, requireAdmin, async (req, res) => 
     }
 
     const targetWh = warehouse === 'side' ? 'side' : 'main';
-    const currentQty = targetWh === 'main' ? Number(product.stock_quantity) : Number(product.side_stock_quantity);
-    const newStock = currentQty + Number(adjustment);
-
-    if (newStock < 0) {
-      return res.status(400).json({ success: false, message: 'الكمية المطلوبة تتجاوز الرصيد المتاح' });
-    }
-
+    let targetVehicleId = null;
     if (targetWh === 'main') {
+      const newStock = Number(product.stock_quantity) + Number(adjustment);
+      if (newStock < 0) {
+        return res.status(400).json({ success: false, message: 'الكمية المطلوبة تتجاوز الرصيد المتاح' });
+      }
       await db.runAsync('UPDATE products SET stock_quantity = ? WHERE id = ?', [newStock, productId]);
     } else {
-      await db.runAsync('UPDATE products SET side_stock_quantity = ? WHERE id = ?', [newStock, productId]);
+      targetVehicleId = await resolveSideVehicleId(side_warehouse_id);
+      try {
+        await adjustVehicleProductStock(targetVehicleId, productId, Number(adjustment));
+      } catch (adjErr) {
+        return res.status(400).json({ success: false, message: adjErr.message });
+      }
     }
 
     // Log in inventory_transfers
@@ -675,14 +679,15 @@ router.post('/:id/adjust-stock', verifyToken, requireAdmin, async (req, res) => 
       const randNum = Math.floor(1000 + Math.random() * 9000);
       await db.runAsync(`
         INSERT INTO inventory_transfers 
-        (transfer_number, product_id, from_warehouse, to_warehouse, quantity, transfer_type, notes, user_id)
-        VALUES (?, ?, ?, ?, ?, 'adjustment', ?, ?)
+        (transfer_number, product_id, from_warehouse, to_warehouse, quantity, transfer_type, side_warehouse_id, notes, user_id)
+        VALUES (?, ?, ?, ?, ?, 'adjustment', ?, ?, ?)
       `, [
         `ADJ-${dateStr}-${randNum}`, 
         productId, 
         Number(adjustment) < 0 ? targetWh : 'adjustment', 
         Number(adjustment) > 0 ? targetWh : 'adjustment', 
         Math.abs(Number(adjustment)), 
+        targetVehicleId,
         reason || 'تسوية رصيد', 
         req.user?.id || 1
       ]);

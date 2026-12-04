@@ -75,13 +75,14 @@ export const getTripRequiredAmount = (trip) => {
   return 0;
 };
 
-export default function WorkPlanPage({ setActiveTab }) {
+export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onConsumeWorkOrderDraft }) {
   // Main Data States
   const [activeTrips, setActiveTrips] = useState([]);
   const [historyTrips, setHistoryTrips] = useState([]);
   const [reps, setReps] = useState([]);
   const [products, setProducts] = useState([]);
   const [customers, setCustomers] = useState([]);
+  const [vehicles, setVehicles] = useState([]);
   const [mapboxToken, setMapboxToken] = useState(DEFAULT_MAPBOX_TOKEN);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -128,8 +129,11 @@ export default function WorkPlanPage({ setActiveTab }) {
     }
   }, [orderCustomer]);
 
-  const [orderType, setOrderType] = useState('service'); // 'service' | 'products' | 'both'
-  const [workOrderCategory, setWorkOrderCategory] = useState('maintenance'); // 'maintenance' | 'installation' | 'setup' | 'inspection'
+  const [workOrderCategory, setWorkOrderCategory] = useState(''); // '' | 'maintenance' | 'installation' | 'setup' | 'inspection'
+  const [selectedVehicleId, setSelectedVehicleId] = useState('');
+  const [stockSource, setStockSource] = useState('main'); // 'main' | 'vehicle'
+  const [vehicleStockMap, setVehicleStockMap] = useState({}); // { productId: quantity }
+  const [linkedInvoiceDraft, setLinkedInvoiceDraft] = useState(null);
   const [assignedRepsList, setAssignedRepsList] = useState([]); // [{ rep_id, name, phone, employment_type, commission_type, commission_value, is_primary }]
   const [maintenanceNotes, setMaintenanceNotes] = useState('');
   const [serviceFee, setServiceFee] = useState('');
@@ -186,13 +190,14 @@ export default function WorkPlanPage({ setActiveTab }) {
     else setRefreshing(true);
 
     try {
-      const [activeRes, histRes, repsRes, prodRes, custRes, cfgRes] = await Promise.all([
+      const [activeRes, histRes, repsRes, prodRes, custRes, cfgRes, vehRes] = await Promise.all([
         api.getActiveTrips(),
         api.getTripHistory(),
         api.getReps(),
         api.getProducts(),
         api.getCustomers(),
-        api.getTrackingConfig().catch(() => ({ success: false }))
+        api.getTrackingConfig().catch(() => ({ success: false })),
+        api.getSideVehicles().catch(() => ({ success: false, vehicles: [] }))
       ]);
 
       if (activeRes.success) setActiveTrips(activeRes.trips || []);
@@ -201,6 +206,7 @@ export default function WorkPlanPage({ setActiveTab }) {
       if (prodRes.success) setProducts(prodRes.products || []);
       if (custRes.success) setCustomers(custRes.customers || []);
       if (cfgRes?.success && cfgRes.mapboxToken) setMapboxToken(cfgRes.mapboxToken);
+      if (vehRes?.success) setVehicles(vehRes.vehicles || []);
     } catch (err) {
       console.error('Error loading work plan data:', err);
     } finally {
@@ -253,14 +259,36 @@ export default function WorkPlanPage({ setActiveTab }) {
     return acc + ((p?.unit_price || 0) * (it.quantity || 1));
   }, 0);
 
+  // Fetch selected vehicle stock map when stockSource === 'vehicle'
+  useEffect(() => {
+    if (stockSource === 'vehicle' && selectedVehicleId) {
+      api.getSideWarehouse(selectedVehicleId)
+        .then(res => {
+          if (res?.success && Array.isArray(res.products)) {
+            const map = {};
+            res.products.forEach(p => {
+              map[p.id] = Number(p.vehicle_stock_quantity ?? 0);
+            });
+            setVehicleStockMap(map);
+          }
+        })
+        .catch(() => setVehicleStockMap({}));
+    } else {
+      setVehicleStockMap({});
+    }
+  }, [stockSource, selectedVehicleId]);
+
   // Open New Work Order Modal
   const openNewWorkOrderModal = () => {
     setOrderCustomer(null);
     setOrderCustomerLocationId('');
     setCustSearchTerm('');
-    setWorkOrderCategory('maintenance');
+    setWorkOrderCategory('');
+    setSelectedVehicleId('');
+    setStockSource('main');
+    setVehicleStockMap({});
+    setLinkedInvoiceDraft(null);
     setAssignedRepsList([]);
-    setOrderType('service');
     setMaintenanceNotes('');
     setServiceFee('');
     setSelectedServiceId('');
@@ -277,6 +305,36 @@ export default function WorkPlanPage({ setActiveTab }) {
     setPlanSuccess('');
     setIsNewPlanOpen(true);
   };
+
+  // Pre-fill New Work Order modal when redirected from POS Cashier or Manager Approval
+  useEffect(() => {
+    if (!pendingWorkOrderDraft || loading) return;
+    openNewWorkOrderModal();
+    setLinkedInvoiceDraft(pendingWorkOrderDraft);
+
+    const matchedCust = customers.find(c => Number(c.id) === Number(pendingWorkOrderDraft.customer_id));
+    if (matchedCust) {
+      setOrderCustomer(matchedCust);
+    } else if (pendingWorkOrderDraft.customer_id) {
+      setOrderCustomer({
+        id: pendingWorkOrderDraft.customer_id,
+        name: pendingWorkOrderDraft.customer_name || 'عميل',
+        business_name: pendingWorkOrderDraft.business_name || '',
+        locations: []
+      });
+    }
+    if (pendingWorkOrderDraft.customer_location_id) {
+      setTimeout(() => {
+        setOrderCustomerLocationId(String(pendingWorkOrderDraft.customer_location_id));
+      }, 0);
+    }
+    if (pendingWorkOrderDraft.notes) {
+      setNewPlanNotes(pendingWorkOrderDraft.notes);
+    }
+    if (onConsumeWorkOrderDraft) {
+      onConsumeWorkOrderDraft();
+    }
+  }, [pendingWorkOrderDraft, loading, customers]);
 
   // Handlers for Multi-Rep Assignment & Commission in New Work Order
   const handleAddRepToOrder = (repId) => {
@@ -555,6 +613,15 @@ export default function WorkPlanPage({ setActiveTab }) {
     }
   };
 
+  // Helper: available quantity for extra custody items based on stockSource ('main' | 'vehicle')
+  const getAvailableStockForPlan = (prod) => {
+    if (!prod) return 0;
+    if (stockSource === 'vehicle' && selectedVehicleId) {
+      return Number(vehicleStockMap[prod.id] ?? 0);
+    }
+    return Number(prod.stock_quantity || 0);
+  };
+
   // In-stock serials cache: { [productId]: string[] }
   const [inStockSerialsMap, setInStockSerialsMap] = useState({});
   const [loadingSerialsFor, setLoadingSerialsFor] = useState({});
@@ -563,7 +630,9 @@ export default function WorkPlanPage({ setActiveTab }) {
     if (inStockSerialsMap[productId] || loadingSerialsFor[productId]) return;
     setLoadingSerialsFor(prev => ({ ...prev, [productId]: true }));
     try {
-      const res = await api.getInStockSerials(productId, 'main');
+      const wh = (stockSource === 'vehicle' && selectedVehicleId) ? 'side' : 'main';
+      const vehId = (stockSource === 'vehicle' && selectedVehicleId) ? selectedVehicleId : '';
+      const res = await api.getInStockSerials(productId, wh, vehId);
       if (res && res.success) {
         setInStockSerialsMap(prev => ({ ...prev, [productId]: res.serials || [] }));
       }
@@ -583,10 +652,11 @@ export default function WorkPlanPage({ setActiveTab }) {
       loadSerialsForProduct(pId);
     }
 
+    const maxAvail = getAvailableStockForPlan(prod);
     setNewPlanItems(prev => {
       const exists = prev.find(i => i.product_id === pId);
       if (exists) {
-        const nextQty = Math.min(prod.stock_quantity, exists.quantity + 1);
+        const nextQty = Math.min(maxAvail, exists.quantity + 1);
         return prev.map(i => i.product_id === pId ? { ...i, quantity: nextQty } : i);
       }
       return [...prev, { product_id: pId, quantity: 1, serial_numbers: [] }];
@@ -599,7 +669,7 @@ export default function WorkPlanPage({ setActiveTab }) {
 
   const handleUpdateItemQty = (productId, newQty) => {
     const prod = products.find(p => p.id === productId);
-    const maxQty = prod ? prod.stock_quantity : 9999;
+    const maxQty = prod ? Math.max(1, getAvailableStockForPlan(prod)) : 9999;
     const clampedQty = Math.max(1, Math.min(maxQty, Number(newQty) || 1));
     setNewPlanItems(prev => prev.map(i => {
       if (i.product_id === productId) {
@@ -691,37 +761,33 @@ export default function WorkPlanPage({ setActiveTab }) {
       return;
     }
 
-    if (orderType === 'service' && !maintenanceNotes.trim()) {
-      setPlanError('يرجى كتابة تفاصيل ووصف عطل الصيانة المطلوب تنفيذه');
+    if (!workOrderCategory) {
+      setPlanError('يرجى الضغط على نوع أمر الشغل (صيانة / تركيب / تجهيزات / معاينات) لفتح الكارت وتحديد التفاصيل');
       return;
     }
 
-    if (orderType === 'products' && newPlanItems.length === 0) {
-      setPlanError('يرجى تسليم صنف أو قطعة غيار واحدة على الأقل للمندوب');
+    const invoiceItemsCount = (linkedInvoiceDraft?.items || []).length;
+    const hasPhysicalItems = newPlanItems.length > 0 || invoiceItemsCount > 0;
+    const hasServiceDetails = Boolean(maintenanceNotes.trim()) || Number(serviceFee || 0) > 0;
+
+    if (workOrderCategory === 'maintenance' && !maintenanceNotes.trim() && !hasPhysicalItems) {
+      setPlanError('يرجى كتابة تفاصيل الصيانة المطلوبة أو تحديد أصناف / قطع غيار');
       return;
     }
 
-    if (orderType === 'both') {
-      if (!maintenanceNotes.trim()) {
-        setPlanError('يرجى كتابة تفاصيل ووصف الصيانة');
-        return;
-      }
-      if (newPlanItems.length === 0) {
-        setPlanError('يرجى تحديد الأصناف المسلمة مع الصيانة');
-        return;
-      }
+    if (!hasServiceDetails && !hasPhysicalItems) {
+      setPlanError('يرجى إدخال تفاصيل التنفيذ أو إضافة أصناف لأمر الشغل');
+      return;
     }
 
-    // Validate that serialized items have all serials assigned
-    if (orderType === 'products' || orderType === 'both') {
-      for (const item of newPlanItems) {
-        const prod = products.find(p => p.id === item.product_id);
-        if (prod && prod.has_serial === 1) {
-          const serials = item.serial_numbers || [];
-          if (serials.length !== item.quantity) {
-            setPlanError(`يرجى تحديد كافة السيريالات المطلوبة (${item.quantity}) للصنف (${prod.name}) - تم تحديد ${serials.length} فقط`);
-            return;
-          }
+    // Validate that extra serialized items have all serials assigned
+    for (const item of newPlanItems) {
+      const prod = products.find(p => p.id === item.product_id);
+      if (prod && prod.has_serial === 1) {
+        const serials = item.serial_numbers || [];
+        if (serials.length !== item.quantity) {
+          setPlanError(`يرجى تحديد كافة السيريالات المطلوبة (${item.quantity}) للصنف (${prod.name}) - تم تحديد ${serials.length} فقط`);
+          return;
         }
       }
     }
@@ -749,11 +815,25 @@ export default function WorkPlanPage({ setActiveTab }) {
     setSubmittingPlan(true);
     try {
       const customerIds = [orderCustomer.id];
-      const itemsPayload = orderType === 'service' ? [] : newPlanItems.map(i => ({
+      const invoiceItemsPayload = (linkedInvoiceDraft?.items || []).map(i => ({
         product_id: i.product_id,
         quantity: i.quantity,
-        serial_numbers: i.serial_numbers || []
+        serial_numbers: i.serial_numbers || [],
+        from_invoice: true
       }));
+      const extraItemsPayload = newPlanItems.map(i => ({
+        product_id: i.product_id,
+        quantity: i.quantity,
+        serial_numbers: i.serial_numbers || [],
+        from_invoice: false
+      }));
+      const itemsPayload = [...invoiceItemsPayload, ...extraItemsPayload];
+
+      const computedOrderType = (hasServiceDetails && itemsPayload.length > 0)
+        ? 'both'
+        : itemsPayload.length > 0
+        ? 'products'
+        : 'service';
 
       const selectedLoc = orderCustomer?.locations?.find(l => String(l.id) === String(orderCustomerLocationId));
       const locId = selectedLoc?.id || (orderCustomerLocationId ? Number(orderCustomerLocationId) : null);
@@ -769,7 +849,7 @@ export default function WorkPlanPage({ setActiveTab }) {
         items: itemsPayload,
         customer_ids: customerIds,
         notes: newPlanNotes,
-        order_type: orderType,
+        order_type: computedOrderType,
         maintenance_notes: maintenanceNotes,
         service_fee: Number(serviceFee || 0),
         device_model: deviceModel.trim(),
@@ -777,7 +857,11 @@ export default function WorkPlanPage({ setActiveTab }) {
         maintenance_status: maintenanceStatus,
         customer_location_id: locId,
         customer_location_name: locName,
-        customer_location_address: locAddress
+        customer_location_address: locAddress,
+        vehicle_id: selectedVehicleId ? Number(selectedVehicleId) : null,
+        stock_source: (stockSource === 'vehicle' && selectedVehicleId) ? 'vehicle' : 'main',
+        linked_invoice_id: linkedInvoiceDraft?.invoice_id || null,
+        linked_invoice_number: linkedInvoiceDraft?.invoice_number || ''
       });
 
       if (res.success) {
@@ -843,7 +927,7 @@ export default function WorkPlanPage({ setActiveTab }) {
 
     const initReturns = {};
     (trip.items || []).forEach(item => {
-      const expected = Math.max(0, item.quantity_given - item.quantity_sold);
+      const expected = item.from_invoice === 1 ? 0 : Math.max(0, item.quantity_given - item.quantity_sold);
       initReturns[item.product_id] = expected;
     });
     setSettleReturns(initReturns);
@@ -1349,6 +1433,16 @@ export default function WorkPlanPage({ setActiveTab }) {
                           <Calendar className="w-3 h-3 text-slate-400" />
                           <span>{new Date(trip.created_at).toLocaleDateString('ar-EG')}</span>
                         </span>
+                        {trip.vehicle_name && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-800 border border-indigo-200 font-bold text-[10px]">
+                            🚐 العربية: {trip.vehicle_name}
+                          </span>
+                        )}
+                        {trip.linked_invoice_number && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold text-[10px] font-mono">
+                            🧾 فاتورة #{trip.linked_invoice_number}
+                          </span>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -1786,13 +1880,117 @@ export default function WorkPlanPage({ setActiveTab }) {
                 )}
               </div>
 
+              {/* Linked Invoice Banner when converted from Cashier */}
+              {linkedInvoiceDraft && (
+                <div className="p-3.5 bg-gradient-to-r from-emerald-50 to-teal-50 border-2 border-emerald-300 rounded-2xl space-y-2">
+                  <div className="flex items-center justify-between flex-wrap gap-2">
+                    <div className="flex items-center gap-2 text-xs font-black text-emerald-900">
+                      <FileCheck className="w-4 h-4 text-emerald-600" />
+                      <span>🧾 فاتورة كاشير محولة لأمر شغل: #{linkedInvoiceDraft.invoice_number}</span>
+                    </div>
+                    <span className="text-xs font-mono font-black text-emerald-700 bg-white px-2.5 py-0.5 rounded-lg border border-emerald-200">
+                      إجمالي الفاتورة: {Number(linkedInvoiceDraft.total_amount || 0).toLocaleString()} ج.م
+                    </span>
+                  </div>
+                  {linkedInvoiceDraft.items && linkedInvoiceDraft.items.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      {linkedInvoiceDraft.items.map((it, idx) => (
+                        <span key={idx} className="text-[11px] font-bold bg-white text-slate-800 px-2.5 py-1 rounded-lg border border-emerald-200">
+                          {it.product_name} × {it.quantity}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <div className="text-[10px] text-emerald-800 font-bold">
+                    ✓ أصناف هذه الفاتورة مخصومة ومفوترة مسبقاً — اختر التصنيف والعربية والمندوب بالأسفل لاعتماد أمر الشغل فوراً.
+                  </div>
+                </div>
+              )}
+
+              {/* ------------------------------------------------------------- */}
+              {/* تحديد العربية الخارجة مع أمر الشغل ومصدر سحب الأصناف            */}
+              {/* ------------------------------------------------------------- */}
+              <div className="bg-indigo-50/50 p-3.5 rounded-2xl border border-indigo-200 space-y-2.5">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <label className="text-xs font-bold text-indigo-950 flex items-center gap-1.5">
+                    <Truck className="w-4 h-4 text-indigo-600" />
+                    <span>العربية الخارجة مع أمر الشغل (المخزن الجانبي)</span>
+                  </label>
+                  {selectedVehicleId && (
+                    <span className="text-[10px] bg-indigo-100 text-indigo-800 px-2 py-0.5 rounded-full font-bold">
+                      تم تحديد عربية ✓
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <select
+                    value={selectedVehicleId}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setSelectedVehicleId(val);
+                      if (!val) setStockSource('main');
+                      setInStockSerialsMap({});
+                      setNewPlanItems(prev => prev.map(it => ({ ...it, serial_numbers: [] })));
+                    }}
+                    className="w-full p-2.5 bg-white border border-indigo-200 rounded-xl text-xs font-bold text-slate-800 outline-none focus:ring-2 focus:ring-indigo-500"
+                  >
+                    <option value="">-- بدون تحديد عربية معينة (المقر الرئيسي) --</option>
+                    {vehicles.map(v => (
+                      <option key={v.id} value={v.id}>
+                        🚐 {v.name} {v.plate_number ? `(${v.plate_number})` : ''} — رصيد: {v.total_pieces || 0} قطعة
+                      </option>
+                    ))}
+                  </select>
+
+                  {selectedVehicleId && (
+                    <div className="flex items-center gap-1.5 bg-white p-1 rounded-xl border border-indigo-200 text-[11px] font-bold">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStockSource('main');
+                          setInStockSerialsMap({});
+                          setNewPlanItems(prev => prev.map(it => ({ ...it, serial_numbers: [] })));
+                        }}
+                        className={`flex-1 py-1.5 px-2 rounded-lg transition-all cursor-pointer ${
+                          stockSource === 'main' ? 'bg-slate-900 text-white shadow-xs' : 'text-slate-600 hover:bg-slate-100'
+                        }`}
+                      >
+                        🏢 سحب من المقر
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStockSource('vehicle');
+                          setInStockSerialsMap({});
+                          setNewPlanItems(prev => prev.map(it => ({ ...it, serial_numbers: [] })));
+                        }}
+                        className={`flex-1 py-1.5 px-2 rounded-lg transition-all cursor-pointer ${
+                          stockSource === 'vehicle' ? 'bg-indigo-600 text-white shadow-xs' : 'text-slate-600 hover:bg-slate-100'
+                        }`}
+                      >
+                        🚐 سحب من العربية
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+
               {/* ------------------------------------------------------------- */}
               {/* تصنيف وقسم أمر الشغل (صيانة / تركيب / تجهيزات / معاينات)     */}
+              {/* عند الضغط على أي اختيار يفتح الكارت الخاص به مباشرة             */}
               {/* ------------------------------------------------------------- */}
               <div className="bg-slate-50 p-3.5 rounded-2xl border border-slate-200 space-y-2">
-                <label className="block text-xs font-bold text-slate-800">
-                  قسم وتصنيف أمر الشغل *
-                </label>
+                <div className="flex items-center justify-between">
+                  <label className="block text-xs font-bold text-slate-800">
+                    2. اختر نوع وقسم أمر الشغل (يفتح الكارت الخاص باختيارك) *
+                  </label>
+                  {!workOrderCategory && (
+                    <span className="text-[10px] font-bold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">
+                      اضغط للاختيار
+                    </span>
+                  )}
+                </div>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                   {WORK_ORDER_CATEGORIES.map((cat) => {
                     const isSelected = workOrderCategory === cat.id;
@@ -1801,95 +1999,40 @@ export default function WorkPlanPage({ setActiveTab }) {
                         key={cat.id}
                         type="button"
                         onClick={() => setWorkOrderCategory(cat.id)}
-                        className={`p-2.5 rounded-xl border text-xs font-bold transition-all flex items-center justify-center gap-2 cursor-pointer ${
+                        className={`p-3 rounded-xl border text-xs font-bold transition-all flex flex-col items-center justify-center gap-1 cursor-pointer ${
                           isSelected
                             ? 'bg-blue-600 text-white border-blue-600 shadow-md shadow-blue-600/20 ring-2 ring-blue-400'
                             : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
                         }`}
                       >
-                        <span className="text-sm">{cat.icon}</span>
+                        <span className="text-base">{cat.icon}</span>
                         <span>{cat.label}</span>
+                        <span className={`text-[9px] font-normal ${isSelected ? 'text-blue-100' : 'text-slate-400'}`}>
+                          {cat.desc}
+                        </span>
                       </button>
                     );
                   })}
                 </div>
               </div>
 
-              {/* ------------------------------------------------------------- */}
-              {/* STEP 2: اختيار نوع أمر الشغل (صيانة ولا أصناف ولا الاثنين)       */}
-              {/* ------------------------------------------------------------- */}
-              <div>
-                <label className="text-xs font-bold text-slate-800 block mb-2">
-                  2. نوع أمر الشغل المطلوب تنفيذه *
-                </label>
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => setOrderType('service')}
-                    className={`p-3 rounded-2xl border text-right transition-all cursor-pointer ${
-                      orderType === 'service'
-                        ? 'border-indigo-600 bg-indigo-50/80 text-indigo-900 ring-2 ring-indigo-300 shadow-xs'
-                        : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2 font-bold text-xs mb-1">
-                      <Wrench className="w-4 h-4 text-indigo-600" />
-                      <span>خدمة صيانة فقط</span>
-                    </div>
-                    <p className="text-[10px] text-slate-500 leading-relaxed">
-                      إصلاح عطل، فحص دوري، أو تركيب مصنعية بدون بضاعة مادية.
-                    </p>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setOrderType('products')}
-                    className={`p-3 rounded-2xl border text-right transition-all cursor-pointer ${
-                      orderType === 'products'
-                        ? 'border-blue-600 bg-blue-50/80 text-blue-900 ring-2 ring-blue-300 shadow-xs'
-                        : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2 font-bold text-xs mb-1">
-                      <Package className="w-4 h-4 text-blue-600" />
-                      <span>أصناف / بضاعة فقط</span>
-                    </div>
-                    <p className="text-[10px] text-slate-500 leading-relaxed">
-                      تسليم كراتين ومنتجات من المخزن أو توريد قطع غيار بدون صيانة.
-                    </p>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setOrderType('both')}
-                    className={`p-3 rounded-2xl border text-right transition-all cursor-pointer ${
-                      orderType === 'both'
-                        ? 'border-purple-600 bg-purple-50/80 text-purple-900 ring-2 ring-purple-300 shadow-xs'
-                        : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2 font-bold text-xs mb-1">
-                      <Sparkles className="w-4 h-4 text-purple-600" />
-                      <span>صيانة + أصناف معاً</span>
-                    </div>
-                    <p className="text-[10px] text-slate-500 leading-relaxed">
-                      صيانة وتركيب مع تسليم قطع غيار أو بضاعة مرافقة للأمر.
-                    </p>
-                  </button>
-                </div>
-              </div>
-
-              {/* Maintenance Fields (when orderType is 'service' or 'both') */}
-              {(orderType === 'service' || orderType === 'both') && (
-                <div className="bg-indigo-50/60 p-4 rounded-2xl border border-indigo-200 space-y-3">
+              {/* Dynamic Category-Specific Card (opens based on selected category button) */}
+              {workOrderCategory && (
+                <div className={`p-4 rounded-2xl border space-y-3 animate-fade-in ${
+                  workOrderCategory === 'maintenance' ? 'bg-indigo-50/60 border-indigo-200' :
+                  workOrderCategory === 'installation' ? 'bg-emerald-50/60 border-emerald-200' :
+                  workOrderCategory === 'setup' ? 'bg-purple-50/60 border-purple-200' :
+                  'bg-amber-50/60 border-amber-200'
+                }`}>
                   <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-indigo-900 flex items-center gap-1.5">
-                      <Wrench className="w-4 h-4 text-indigo-600" />
-                      <span>تفاصيل خدمة الصيانة والمصنعية</span>
+                    <span className="text-xs font-black text-slate-900 flex items-center gap-1.5">
+                      {workOrderCategory === 'maintenance' && <><Wrench className="w-4 h-4 text-indigo-600" /><span>🔧 كارت تفاصيل الصيانة والمصنعية</span></>}
+                      {workOrderCategory === 'installation' && <><Sparkles className="w-4 h-4 text-emerald-600" /><span>🛠️ كارت تفاصيل التركيب والتشغيل</span></>}
+                      {workOrderCategory === 'setup' && <><Package className="w-4 h-4 text-purple-600" /><span>📦 كارت تفاصيل التجهيزات والتمديدات</span></>}
+                      {workOrderCategory === 'inspection' && <><Search className="w-4 h-4 text-amber-600" /><span>🔍 كارت تفاصيل المعاينة ورفع المقاسات</span></>}
                     </span>
                     {availableServices.length > 0 && (
-                      <span className="text-[10px] text-indigo-600">
+                      <span className="text-[10px] text-slate-600 font-bold">
                         ({availableServices.length} خدمات مسجلة متاحة)
                       </span>
                     )}
@@ -1921,91 +2064,117 @@ export default function WorkPlanPage({ setActiveTab }) {
                     </div>
                   )}
 
-                  {/* Device Specs & Serial Number Inputs */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                  {/* Device & Serial Inputs (shown prominently for Maintenance & Installation) */}
+                  {(workOrderCategory === 'maintenance' || workOrderCategory === 'installation') && (
+                    <>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                        <div>
+                          <label className="text-[11px] font-bold text-slate-700 block mb-1">
+                            {workOrderCategory === 'maintenance' ? 'مواصفات وموديل الجهاز' : 'النظام / الجهاز المطلوب تركيبه'}
+                          </label>
+                          <input
+                            type="text"
+                            placeholder={workOrderCategory === 'maintenance' ? 'مثال: لابتوب Dell G15 / مكيف شارب' : 'مثال: كاميرات هيك فيجن / جهاز بصمة / سيستم كامل'}
+                            value={deviceModel}
+                            onChange={(e) => setDeviceModel(e.target.value)}
+                            className="w-full p-2 bg-white border border-slate-300 rounded-xl text-xs focus:ring-2 focus:ring-indigo-500"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="text-[11px] font-bold text-slate-700 block mb-1">
+                            الرقم التسلسلي (السيريال S/N)
+                          </label>
+                          <div className="relative">
+                            <input
+                              type="text"
+                              placeholder="مثال: SN-2024-8899 (اختياري)"
+                              value={serialNumber}
+                              onChange={(e) => handleSerialChange(e.target.value)}
+                              className="w-full p-2 bg-white border border-slate-300 rounded-xl text-xs font-mono font-bold focus:ring-2 focus:ring-indigo-500 text-left"
+                              dir="ltr"
+                            />
+                            {checkingSerial && (
+                              <div className="absolute left-2.5 top-1/2 -translate-y-1/2">
+                                <div className="w-3.5 h-3.5 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin"></div>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Smart Device History Alert if found */}
+                      {deviceSerialHistoryInfo && (
+                        <div className="p-3 bg-gradient-to-r from-blue-100 to-indigo-100 border border-blue-300 text-blue-900 rounded-2xl text-xs flex items-center justify-between gap-2 shadow-xs">
+                          <div className="flex items-center gap-2">
+                            <div className="w-7 h-7 rounded-xl bg-blue-600 text-white flex items-center justify-center shrink-0 font-bold">
+                              <History className="w-4 h-4" />
+                            </div>
+                            <div>
+                              <div className="font-bold text-blue-950">
+                                جهاز مسجل مسبقاً! (تمت له {deviceSerialHistoryInfo.total_orders_count} عمليات صيانة سابقة)
+                              </div>
+                              <div className="text-[11px] text-blue-800">
+                                العميل السابق: {deviceSerialHistoryInfo.customer?.customer_name || 'مسجل'} • الموديل: {deviceSerialHistoryInfo.device_model || 'غير محدد'}
+                              </div>
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => setBarcodeTripModal(deviceSerialHistoryInfo.history[0])}
+                            className="px-3 py-1.5 bg-blue-700 hover:bg-blue-800 text-white font-bold rounded-xl text-[11px] shrink-0 transition-colors shadow-xs cursor-pointer flex items-center gap-1"
+                          >
+                            <QrCode className="w-3.5 h-3.5" />
+                            <span>عرض كارت وسجل الجهاز</span>
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )}
+
+                  {/* Site / Subject input for Setup & Inspection */}
+                  {(workOrderCategory === 'setup' || workOrderCategory === 'inspection') && (
                     <div>
                       <label className="text-[11px] font-bold text-slate-700 block mb-1">
-                        مواصفات وموديل الجهاز
+                        {workOrderCategory === 'inspection' ? 'نوع المعاينة / الموقع المستهدف' : 'بند التجهيز / المكان المطلوب تجهيزه'}
                       </label>
                       <input
                         type="text"
-                        placeholder="مثال: لابتوب Dell G15 / مكيف شارب 1.5 حصان"
+                        placeholder={workOrderCategory === 'inspection' ? 'مثال: معاينة موقع ورفع مقاسات كاميرات / معاينة تكييف...' : 'مثال: تمديد شبكة سويتشات وكابلات الدور الأول...'}
                         value={deviceModel}
                         onChange={(e) => setDeviceModel(e.target.value)}
                         className="w-full p-2 bg-white border border-slate-300 rounded-xl text-xs focus:ring-2 focus:ring-indigo-500"
                       />
                     </div>
-
-                    <div>
-                      <label className="text-[11px] font-bold text-slate-700 block mb-1">
-                        الرقم التسلسلي (السيريال S/N) *
-                      </label>
-                      <div className="relative">
-                        <input
-                          type="text"
-                          placeholder="مثال: SN-2024-8899"
-                          value={serialNumber}
-                          onChange={(e) => handleSerialChange(e.target.value)}
-                          className="w-full p-2 bg-white border border-slate-300 rounded-xl text-xs font-mono font-bold focus:ring-2 focus:ring-indigo-500 text-left"
-                          dir="ltr"
-                        />
-                        {checkingSerial && (
-                          <div className="absolute left-2.5 top-1/2 -translate-y-1/2">
-                            <div className="w-3.5 h-3.5 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin"></div>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Smart Device History Alert if found */}
-                  {deviceSerialHistoryInfo && (
-                    <div className="p-3 bg-gradient-to-r from-blue-100 to-indigo-100 border border-blue-300 text-blue-900 rounded-2xl text-xs flex items-center justify-between gap-2 shadow-xs">
-                      <div className="flex items-center gap-2">
-                        <div className="w-7 h-7 rounded-xl bg-blue-600 text-white flex items-center justify-center shrink-0 font-bold">
-                          <History className="w-4 h-4" />
-                        </div>
-                        <div>
-                          <div className="font-bold text-blue-950">
-                            جهاز مسجل مسبقاً! (تمت له {deviceSerialHistoryInfo.total_orders_count} عمليات صيانة سابقة)
-                          </div>
-                          <div className="text-[11px] text-blue-800">
-                            العميل السابق: {deviceSerialHistoryInfo.customer?.customer_name || 'مسجل'} • الموديل: {deviceSerialHistoryInfo.device_model || 'غير محدد'}
-                          </div>
-                        </div>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => setBarcodeTripModal(deviceSerialHistoryInfo.history[0])}
-                        className="px-3 py-1.5 bg-blue-700 hover:bg-blue-800 text-white font-bold rounded-xl text-[11px] shrink-0 transition-colors shadow-xs cursor-pointer flex items-center gap-1"
-                      >
-                        <QrCode className="w-3.5 h-3.5" />
-                        <span>عرض كارت وسجل الجهاز</span>
-                      </button>
-                    </div>
                   )}
 
-                  {/* Maintenance Initial Status */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="text-[11px] font-bold text-slate-700 block mb-1">حالة استلام الصيانة</label>
-                      <select
-                        value={maintenanceStatus}
-                        onChange={(e) => setMaintenanceStatus(e.target.value)}
-                        className="w-full p-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-indigo-900"
-                      >
-                        <option value="received">📥 استلام الجهاز من العميل</option>
-                        <option value="under_inspection">🔍 قيد الفحص والتشخيص</option>
-                        <option value="in_progress">⚙️ جاري الإصلاح</option>
-                        <option value="waiting_parts">⏳ بانتظار قطع غيار</option>
-                        <option value="repaired">✅ تم الإصلاح بنجاح</option>
-                        <option value="delivered">🚚 تم التسليم للعميل</option>
-                      </select>
-                    </div>
+                    {workOrderCategory === 'maintenance' && (
+                      <div>
+                        <label className="text-[11px] font-bold text-slate-700 block mb-1">حالة استلام الصيانة</label>
+                        <select
+                          value={maintenanceStatus}
+                          onChange={(e) => setMaintenanceStatus(e.target.value)}
+                          className="w-full p-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-indigo-900"
+                        >
+                          <option value="received">📥 استلام الجهاز من العميل</option>
+                          <option value="under_inspection">🔍 قيد الفحص والتشخيص</option>
+                          <option value="in_progress">⚙️ جاري الإصلاح</option>
+                          <option value="waiting_parts">⏳ بانتظار قطع غيار</option>
+                          <option value="repaired">✅ تم الإصلاح بنجاح</option>
+                          <option value="delivered">🚚 تم التسليم للعميل</option>
+                        </select>
+                      </div>
+                    )}
 
-                    <div>
-                      <label className="text-[11px] font-bold text-slate-700 block mb-1">تكلفة خدمة الصيانة / المصنعية المقدرة (ج.م)</label>
+                    <div className={workOrderCategory !== 'maintenance' ? 'sm:col-span-2' : ''}>
+                      <label className="text-[11px] font-bold text-slate-700 block mb-1">
+                        {workOrderCategory === 'maintenance' ? 'تكلفة خدمة الصيانة / المصنعية (ج.م)' :
+                         workOrderCategory === 'installation' ? 'أجرة / تكلفة التركيب (ج.م - اختياري)' :
+                         workOrderCategory === 'setup' ? 'تكلفة / رسوم التجهيز (ج.م - اختياري)' :
+                         'رسوم المعاينة (ج.م - اختياري)'}
+                      </label>
                       <input
                         type="number"
                         step="any"
@@ -2019,39 +2188,37 @@ export default function WorkPlanPage({ setActiveTab }) {
                   </div>
 
                   <div>
-                    <label className="text-[11px] font-bold text-slate-700 block mb-1">وصف العطل أو الخدمة المطلوبة بالتفصيل *</label>
+                    <label className="text-[11px] font-bold text-slate-700 block mb-1">
+                      {workOrderCategory === 'maintenance' ? 'وصف العطل أو الصيانة المطلوبة بالتفصيل' :
+                       workOrderCategory === 'installation' ? 'تفاصيل وتعليمات التركيب المطلوبة' :
+                       workOrderCategory === 'setup' ? 'تفاصيل التجهيزات والخامات المطلوبة' :
+                       'تفاصيل المعاينة والنقاط المطلوب فحصها'}
+                    </label>
                     <textarea
-                      required
                       value={maintenanceNotes}
                       onChange={(e) => setMaintenanceNotes(e.target.value)}
-                      placeholder="اكتب العطل أو الصيانة المطلوبة (مثال: صيانة دورية، فحص تسريب، تغيير طلمبة...)"
+                      placeholder={
+                        workOrderCategory === 'maintenance' ? 'اكتب العطل أو الصيانة المطلوبة...' :
+                        workOrderCategory === 'installation' ? 'اكتب تفاصيل التركيب وموقع الأجهزة...' :
+                        workOrderCategory === 'setup' ? 'اكتب تفاصيل التجهيز والتمديدات...' :
+                        'اكتب المطلوب معاينته أو رفع مقاساته...'
+                      }
                       rows="2"
                       className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
                     ></textarea>
                   </div>
-
-                  <div>
-                    <label className="text-[11px] font-bold text-slate-700 block mb-1">تكلفة خدمة الصيانة / المصنعية المقدرة (ج.م)</label>
-                    <input
-                      type="number"
-                      step="any"
-                      min="0"
-                      placeholder="0.00"
-                      value={serviceFee}
-                      onChange={(e) => setServiceFee(e.target.value)}
-                      className="w-48 p-2 bg-white border border-slate-300 rounded-xl font-bold font-mono text-emerald-600 text-xs focus:ring-2 focus:ring-indigo-500"
-                    />
-                  </div>
                 </div>
               )}
 
-              {/* Physical Products Selection with SearchableSelect & Serials (when orderType is 'products' or 'both') */}
-              {(orderType === 'products' || orderType === 'both') && (
+              {/* Physical Products Selection (always available cleanly from Main Warehouse or Selected Vehicle!) */}
+              {workOrderCategory && (
                 <div className="bg-slate-50 p-4 rounded-2xl border border-slate-200 space-y-3">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between flex-wrap gap-2">
                     <label className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
                       <Package className="w-4 h-4 text-blue-600" />
-                      <span>2. الأصناف وقطع الغيار المسلّمة للعهدة *</span>
+                      <span>
+                        الأصناف وقطع الغيار الإضافية ({stockSource === 'vehicle' && selectedVehicleId ? 'من مخزون العربية المختارة' : 'من المخزن الرئيسي'}) — اختياري
+                      </span>
                     </label>
                     <span className="text-[11px] text-slate-500 font-mono bg-white px-2.5 py-0.5 rounded-full border border-slate-200">
                       {newPlanItems.length} أصناف مختارة
@@ -2061,35 +2228,39 @@ export default function WorkPlanPage({ setActiveTab }) {
                   {/* Dropdown with search at top for choosing products */}
                   <div className="space-y-1">
                     <label className="text-[11px] font-bold text-slate-600 block">
-                      اختر صنفاً أو قطعة غيار من المخزن لإضافتها لأمر الشغل:
+                      اختر صنفاً أو قطعة غيار لإضافتها لعهدة أمر الشغل:
                     </label>
                     <SearchableSelect
-                      options={availablePhysicalProducts.map(p => ({
-                        value: p.id,
-                        label: p.name,
-                        sublabel: `كود: ${p.code} • المتاح بالمخزن: ${p.stock_quantity} ${p.unit} • السعر: ${p.unit_price} ج.م`,
-                        badge: p.has_serial ? 'مسلسل (سيريال)' : null,
-                        disabled: p.stock_quantity <= 0
-                      }))}
+                      options={availablePhysicalProducts.map(p => {
+                        const avail = getAvailableStockForPlan(p);
+                        return {
+                          value: p.id,
+                          label: p.name,
+                          sublabel: `كود: ${p.code} • المتاح (${stockSource === 'vehicle' && selectedVehicleId ? 'العربية' : 'المقر'}): ${avail} ${p.unit} • السعر: ${p.unit_price} ج.م`,
+                          badge: p.has_serial ? 'مسلسل (سيريال)' : null,
+                          disabled: avail <= 0
+                        };
+                      })}
                       value=""
                       onChange={(productId) => {
                         if (productId) handleAddProductToPlan(productId);
                       }}
-                      placeholder="-- اضغط للبحث واختيار صنف من المخزن --"
+                      placeholder="-- اضغط للبحث واختيار صنف --"
                       searchPlaceholder="🔍 ابحث بالاسم، الكود، الباركود..."
                     />
                   </div>
 
                   {/* Selected Items List */}
                   {newPlanItems.length === 0 ? (
-                    <div className="p-4 bg-white border border-dashed border-slate-300 rounded-xl text-center text-xs text-slate-400">
-                      لم يتم إضافة أي أصناف بعد. اختر صنفاً من القائمة المنسدلة أعلاه لتسليمه في العهدة.
+                    <div className="p-3 bg-white border border-dashed border-slate-300 rounded-xl text-center text-[11px] text-slate-400">
+                      لم يتم إضافة أصناف إضافية بعد (اختياري — لو الأمر يتطلب قطع غيار أو بضاعة اخترها من القائمة أعلاه).
                     </div>
                   ) : (
                     <div className="space-y-2.5">
                       {newPlanItems.map(item => {
                         const prod = products.find(p => p.id === item.product_id);
                         if (!prod) return null;
+                        const availQty = getAvailableStockForPlan(prod);
                         const isSerialized = prod.has_serial === 1;
                         const selectedSerials = item.serial_numbers || [];
                         const serialsInStock = inStockSerialsMap[item.product_id] || [];
@@ -2113,7 +2284,7 @@ export default function WorkPlanPage({ setActiveTab }) {
                                     )}
                                   </div>
                                   <div className="text-[10px] text-slate-400 font-mono">
-                                    كود: {prod.code} • المتاح: {prod.stock_quantity} {prod.unit} • السعر: {prod.unit_price} ج.م
+                                    كود: {prod.code} • المتاح: {availQty} {prod.unit} • السعر: {prod.unit_price} ج.م
                                   </div>
                                 </div>
                               </div>
@@ -2132,7 +2303,7 @@ export default function WorkPlanPage({ setActiveTab }) {
                                   <input
                                     type="number"
                                     min="1"
-                                    max={prod.stock_quantity}
+                                    max={Math.max(1, availQty)}
                                     value={item.quantity}
                                     onChange={(e) => handleUpdateItemQty(item.product_id, e.target.value)}
                                     className="w-12 text-center py-1 bg-white text-xs font-bold font-mono focus:outline-hidden"
@@ -2141,7 +2312,7 @@ export default function WorkPlanPage({ setActiveTab }) {
                                     type="button"
                                     onClick={() => handleUpdateItemQty(item.product_id, item.quantity + 1)}
                                     className="px-2 py-1 text-slate-600 hover:bg-slate-200 font-bold text-xs cursor-pointer"
-                                    disabled={item.quantity >= prod.stock_quantity}
+                                    disabled={item.quantity >= availQty}
                                   >
                                     +
                                   </button>
@@ -2193,7 +2364,6 @@ export default function WorkPlanPage({ setActiveTab }) {
                                   </div>
                                 </div>
 
-                                {/* Serial Quick Scan Barcode Input */}
                                 <div className="flex items-center gap-1.5">
                                   <input
                                     type="text"
@@ -2209,12 +2379,11 @@ export default function WorkPlanPage({ setActiveTab }) {
                                   />
                                 </div>
 
-                                {/* Available Serials Pills */}
                                 {isLoadingSerials ? (
-                                  <div className="text-[11px] text-slate-400 py-1">جاري تحميل السيريالات المتاحة بالمخزن...</div>
+                                  <div className="text-[11px] text-slate-400 py-1">جاري تحميل السيريالات المتاحة...</div>
                                 ) : serialsInStock.length === 0 ? (
                                   <div className="text-[11px] text-rose-600 font-semibold py-1">
-                                    ⚠️ لا توجد سيريالات متاحة في المخزن الرئيسي لهذا الصنف!
+                                    ⚠️ لا توجد سيريالات متاحة في {stockSource === 'vehicle' && selectedVehicleId ? 'العربية المختارة' : 'المخزن الرئيسي'} لهذا الصنف!
                                   </div>
                                 ) : (
                                   <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto p-1 bg-white rounded-lg border border-slate-200">
@@ -2969,31 +3138,45 @@ export default function WorkPlanPage({ setActiveTab }) {
                       </thead>
                       <tbody className="divide-y divide-slate-100 font-mono text-xs">
                         {settleTripModal.items.map((item) => {
-                          const expected = Math.max(0, item.quantity_given - item.quantity_sold);
-                          const actualReturned = Number(settleReturns[item.product_id] || 0);
-                          const diff = actualReturned - expected;
+                          const isFromInv = Number(item.from_invoice) === 1;
+                          const expected = isFromInv ? 0 : Math.max(0, item.quantity_given - item.quantity_sold);
+                          const actualReturned = isFromInv ? 0 : Number(settleReturns[item.product_id] || 0);
+                          const diff = isFromInv ? 0 : (actualReturned - expected);
 
                           return (
-                            <tr key={item.product_id} className="hover:bg-slate-50/50">
-                              <td className="p-2 font-sans font-bold text-slate-900">{item.product_name}</td>
+                            <tr key={item.product_id} className={`hover:bg-slate-50/50 ${isFromInv ? 'bg-emerald-50/30' : ''}`}>
+                              <td className="p-2 font-sans font-bold text-slate-900">
+                                <div>{item.product_name}</div>
+                                {isFromInv && (
+                                  <span className="inline-block mt-0.5 text-[10px] px-1.5 py-0.5 bg-emerald-100 text-emerald-800 rounded font-bold">
+                                    🧾 من فاتورة الكاشير (مخصوم مسبقاً)
+                                  </span>
+                                )}
+                              </td>
                               <td className="p-2 text-center text-slate-600">{item.quantity_given}</td>
                               <td className="p-2 text-center text-emerald-600 font-bold">{item.quantity_sold}</td>
                               <td className="p-2 text-center text-blue-600 font-bold">{expected}</td>
                               <td className="p-2 text-center">
-                                <input
-                                  type="number"
-                                  min="0"
-                                  max={item.quantity_given}
-                                  value={settleReturns[item.product_id] ?? expected}
-                                  onChange={(e) => setSettleReturns({
-                                    ...settleReturns,
-                                    [item.product_id]: parseInt(e.target.value, 10) || 0
-                                  })}
-                                  className="w-16 p-1 text-center bg-white border border-slate-300 rounded-lg font-bold text-slate-900 focus:ring-2 focus:ring-blue-500"
-                                />
+                                {isFromInv ? (
+                                  <span className="text-[11px] font-bold text-slate-400">0 (غير مرتجع)</span>
+                                ) : (
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    max={item.quantity_given}
+                                    value={settleReturns[item.product_id] ?? expected}
+                                    onChange={(e) => setSettleReturns({
+                                      ...settleReturns,
+                                      [item.product_id]: parseInt(e.target.value, 10) || 0
+                                    })}
+                                    className="w-16 p-1 text-center bg-white border border-slate-300 rounded-lg font-bold text-slate-900 focus:ring-2 focus:ring-blue-500"
+                                  />
+                                )}
                               </td>
                               <td className="p-2 text-center">
-                                {diff === 0 ? (
+                                {isFromInv ? (
+                                  <span className="text-emerald-700 font-bold text-[11px]">مباع بالفاتورة ✅</span>
+                                ) : diff === 0 ? (
                                   <span className="text-emerald-600 font-bold">مطابق ✅</span>
                                 ) : diff < 0 ? (
                                   <span className="text-rose-600 font-bold">عجز ({Math.abs(diff)}) ❌</span>

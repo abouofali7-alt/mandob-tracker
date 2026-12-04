@@ -2,10 +2,134 @@ const express = require('express');
 const router = express.Router();
 const { db } = require('../config/db');
 const { verifyToken, requireAdmin } = require('../middleware/auth');
+const {
+  resolveSideVehicleId,
+  getVehicleProductQty,
+  adjustVehicleProductStock
+} = require('../utils/vehicleStock');
 
-// GET /api/warehouse/side - Get side warehouse products & stats
+// Helper: Fetch all vehicles with stock stats
+async function getVehiclesWithStats() {
+  const vehicles = await db.allAsync(`
+    SELECT sw.*,
+      COUNT(CASE WHEN sws.quantity > 0 THEN 1 END) as total_items,
+      COALESCE(SUM(CASE WHEN sws.quantity > 0 THEN sws.quantity ELSE 0 END), 0) as total_pieces,
+      COALESCE(SUM(CASE WHEN sws.quantity > 0 THEN sws.quantity * COALESCE(p.purchase_price, 0) ELSE 0 END), 0) as total_cost_value,
+      COALESCE(SUM(CASE WHEN sws.quantity > 0 THEN sws.quantity * COALESCE(p.unit_price, 0) ELSE 0 END), 0) as total_sales_value
+    FROM side_warehouses sw
+    LEFT JOIN side_warehouse_stock sws ON sws.warehouse_id = sw.id
+    LEFT JOIN products p ON sws.product_id = p.id
+    GROUP BY sw.id
+    ORDER BY sw.is_active DESC, sw.id ASC
+  `);
+  return vehicles;
+}
+
+// =============================================================
+// VEHICLES (عربيات المخزن الجانبي) CRUD
+// =============================================================
+
+// GET /api/warehouse/vehicles
+router.get('/vehicles', verifyToken, async (req, res) => {
+  try {
+    const vehicles = await getVehiclesWithStats();
+    res.json({ success: true, vehicles });
+  } catch (err) {
+    console.error('Error fetching side vehicles:', err);
+    res.status(500).json({ success: false, message: 'خطأ في جلب قائمة عربيات المخزن الجانبي' });
+  }
+});
+
+// POST /api/warehouse/vehicles (Admin only)
+router.post('/vehicles', verifyToken, requireAdmin, async (req, res) => {
+  const { name, plate_number = '', driver_name = '', notes = '' } = req.body;
+  if (!name || !name.trim()) {
+    return res.status(400).json({ success: false, message: 'اسم العربية / المخزن الجانبي مطلوب' });
+  }
+  try {
+    const ins = await db.runAsync(
+      `INSERT INTO side_warehouses (name, plate_number, driver_name, notes, is_active) VALUES (?, ?, ?, ?, 1)`,
+      [name.trim(), String(plate_number || '').trim(), String(driver_name || '').trim(), String(notes || '').trim()]
+    );
+    const created = await db.getAsync('SELECT * FROM side_warehouses WHERE id = ?', [ins.lastID]);
+    res.status(201).json({ success: true, message: 'تمت إضافة العربية كمخزن جانبي بنجاح', vehicle: created });
+  } catch (err) {
+    console.error('Error creating side vehicle:', err);
+    res.status(500).json({ success: false, message: 'خطأ في إضافة العربية: ' + err.message });
+  }
+});
+
+// PUT /api/warehouse/vehicles/:id (Admin only)
+router.put('/vehicles/:id', verifyToken, requireAdmin, async (req, res) => {
+  const { id } = req.params;
+  const { name, plate_number, driver_name, notes, is_active } = req.body;
+  try {
+    const existing = await db.getAsync('SELECT * FROM side_warehouses WHERE id = ?', [id]);
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'العربية غير موجودة' });
+    }
+    const nextName = name !== undefined ? String(name).trim() : existing.name;
+    if (!nextName) {
+      return res.status(400).json({ success: false, message: 'اسم العربية مطلوب' });
+    }
+    await db.runAsync(
+      `UPDATE side_warehouses SET name = ?, plate_number = ?, driver_name = ?, notes = ?, is_active = ? WHERE id = ?`,
+      [
+        nextName,
+        plate_number !== undefined ? String(plate_number).trim() : existing.plate_number,
+        driver_name !== undefined ? String(driver_name).trim() : existing.driver_name,
+        notes !== undefined ? String(notes).trim() : existing.notes,
+        is_active !== undefined ? (is_active ? 1 : 0) : existing.is_active,
+        id
+      ]
+    );
+    const updated = await db.getAsync('SELECT * FROM side_warehouses WHERE id = ?', [id]);
+    res.json({ success: true, message: 'تم تحديث بيانات العربية بنجاح', vehicle: updated });
+  } catch (err) {
+    console.error('Error updating side vehicle:', err);
+    res.status(500).json({ success: false, message: 'خطأ في تحديث بيانات العربية: ' + err.message });
+  }
+});
+
+// DELETE /api/warehouse/vehicles/:id (Admin only)
+router.delete('/vehicles/:id', verifyToken, requireAdmin, async (req, res) => {
+  const { id } = req.params;
+  try {
+    const existing = await db.getAsync('SELECT * FROM side_warehouses WHERE id = ?', [id]);
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'العربية غير موجودة' });
+    }
+    const countAll = await db.getAsync('SELECT COUNT(*) as cnt FROM side_warehouses');
+    if ((countAll?.cnt || 0) <= 1) {
+      return res.status(400).json({ success: false, message: 'يجب الإبقاء على عربية مخزن واحدة على الأقل في النظام' });
+    }
+    const stockSum = await db.getAsync(
+      'SELECT COALESCE(SUM(quantity), 0) as qty FROM side_warehouse_stock WHERE warehouse_id = ?',
+      [id]
+    );
+    if ((stockSum?.qty || 0) > 0) {
+      return res.status(400).json({
+        success: false,
+        message: `لا يمكن حذف العربية لأنها تحتوي على (${stockSum.qty}) قطعة. قم بتحويل البضاعة أولاً للمقر الرئيسي أو لعربية أخرى.`
+      });
+    }
+    await db.runAsync('DELETE FROM side_warehouse_stock WHERE warehouse_id = ?', [id]);
+    await db.runAsync('DELETE FROM side_warehouses WHERE id = ?', [id]);
+    res.json({ success: true, message: 'تم حذف العربية بنجاح' });
+  } catch (err) {
+    console.error('Error deleting side vehicle:', err);
+    res.status(500).json({ success: false, message: 'خطأ في حذف العربية: ' + err.message });
+  }
+});
+
+// GET /api/warehouse/side - Get side warehouse (all vehicles or specific ?vehicle_id=) products & stats
 router.get('/side', verifyToken, async (req, res) => {
   try {
+    const vehicleIdParam = req.query.vehicle_id;
+    const selectedVehicleId = (vehicleIdParam && vehicleIdParam !== 'all') ? Number(vehicleIdParam) : null;
+
+    const vehicles = await getVehiclesWithStats();
+
     const products = await db.allAsync(`
       SELECT p.*,
         (SELECT COUNT(*) FROM product_serials WHERE product_id = p.id AND status = 'in_stock' AND warehouse = 'side') as side_serials_count,
@@ -15,33 +139,70 @@ router.get('/side', verifyToken, async (req, res) => {
       ORDER BY p.side_stock_quantity DESC, p.name ASC
     `);
 
-    // Summary KPIs
+    const allVehicleStocks = await db.allAsync(`
+      SELECT sws.warehouse_id, sws.product_id, sws.quantity, sw.name as vehicle_name, sw.plate_number
+      FROM side_warehouse_stock sws
+      JOIN side_warehouses sw ON sws.warehouse_id = sw.id
+      WHERE sws.quantity > 0
+    `);
+
+    const vehicleStocksByProduct = {};
+    for (const row of allVehicleStocks) {
+      if (!vehicleStocksByProduct[row.product_id]) vehicleStocksByProduct[row.product_id] = [];
+      vehicleStocksByProduct[row.product_id].push(row);
+    }
+
+    let serialCountsByProduct = {};
+    if (selectedVehicleId) {
+      const sRows = await db.allAsync(
+        `SELECT product_id, COUNT(*) as cnt FROM product_serials
+         WHERE status = 'in_stock' AND warehouse = 'side' AND side_warehouse_id = ?
+         GROUP BY product_id`,
+        [selectedVehicleId]
+      );
+      sRows.forEach(r => { serialCountsByProduct[r.product_id] = Number(r.cnt) || 0; });
+    }
+
+    // Attach per-vehicle stock & compute KPIs scoped to selectedVehicleId (or all vehicles)
     let totalItems = 0;
     let totalPieces = 0;
     let totalCostValue = 0;
     let totalSalesValue = 0;
     let lowStockAlertsCount = 0;
 
-    for (const p of products) {
-      const sideQty = Number(p.side_stock_quantity) || 0;
+    const enrichedProducts = products.map(p => {
+      const breakdown = vehicleStocksByProduct[p.id] || [];
+      const totalAllVehiclesQty = Number(p.side_stock_quantity) || 0;
+      const scopedQty = selectedVehicleId
+        ? Number((breakdown.find(b => Number(b.warehouse_id) === selectedVehicleId) || {}).quantity || 0)
+        : totalAllVehiclesQty;
+
       const mainQty = Number(p.stock_quantity) || 0;
       const minStock = Number(p.min_stock) || 5;
 
-      if (sideQty > 0) {
+      if (scopedQty > 0) {
         totalItems++;
-        totalPieces += sideQty;
-        totalCostValue += sideQty * (Number(p.purchase_price) || 0);
-        totalSalesValue += sideQty * (Number(p.unit_price) || 0);
+        totalPieces += scopedQty;
+        totalCostValue += scopedQty * (Number(p.purchase_price) || 0);
+        totalSalesValue += scopedQty * (Number(p.unit_price) || 0);
       }
-
-      if (mainQty <= minStock && sideQty > 0) {
+      if (mainQty <= minStock && totalAllVehiclesQty > 0) {
         lowStockAlertsCount++;
       }
-    }
+
+      return {
+        ...p,
+        vehicle_stock_quantity: scopedQty,
+        vehicle_serials_count: selectedVehicleId ? (serialCountsByProduct[p.id] || 0) : (Number(p.side_serials_count) || 0),
+        vehicle_breakdown: breakdown
+      };
+    });
 
     res.json({
       success: true,
-      products,
+      vehicles,
+      selected_vehicle_id: selectedVehicleId || 'all',
+      products: enrichedProducts,
       kpis: {
         totalItems,
         totalPieces,
@@ -84,15 +245,124 @@ router.get('/low-stock-alerts', verifyToken, async (req, res) => {
   }
 });
 
-// POST /api/warehouse/transfer - Transfer stock between warehouses (Admin only)
+// Shared helper: move stock & serials between Main <-> Side Vehicle or Vehicle <-> Vehicle
+async function executeStockMove({
+  product,
+  fromWarehouse,
+  toWarehouse,
+  fromVehicleId = null,
+  toVehicleId = null,
+  qty,
+  serialNumbers = null
+}) {
+  if (fromWarehouse === 'main' && toWarehouse === 'side') {
+    const targetVId = await resolveSideVehicleId(toVehicleId);
+    await db.runAsync('UPDATE products SET stock_quantity = stock_quantity - ? WHERE id = ?', [qty, product.id]);
+    await adjustVehicleProductStock(targetVId, product.id, qty);
+
+    if (product.has_serial) {
+      if (serialNumbers && Array.isArray(serialNumbers) && serialNumbers.length > 0) {
+        for (const s of serialNumbers) {
+          await db.runAsync(
+            `UPDATE product_serials SET warehouse = 'side', side_warehouse_id = ? WHERE product_id = ? AND serial_number = ? AND status = 'in_stock'`,
+            [targetVId, product.id, String(s).trim()]
+          );
+        }
+      } else {
+        const availableSerials = await db.allAsync(
+          `SELECT id FROM product_serials WHERE product_id = ? AND status = 'in_stock' AND (warehouse = 'main' OR warehouse IS NULL) LIMIT ?`,
+          [product.id, qty]
+        );
+        for (const s of availableSerials) {
+          await db.runAsync(`UPDATE product_serials SET warehouse = 'side', side_warehouse_id = ? WHERE id = ?`, [targetVId, s.id]);
+        }
+      }
+    }
+    return { fromVehicleId: null, toVehicleId: targetVId };
+  }
+
+  if (fromWarehouse === 'side' && toWarehouse === 'main') {
+    const srcVId = await resolveSideVehicleId(fromVehicleId);
+    await adjustVehicleProductStock(srcVId, product.id, -qty);
+    await db.runAsync('UPDATE products SET stock_quantity = stock_quantity + ? WHERE id = ?', [qty, product.id]);
+
+    if (product.has_serial) {
+      if (serialNumbers && Array.isArray(serialNumbers) && serialNumbers.length > 0) {
+        for (const s of serialNumbers) {
+          await db.runAsync(
+            `UPDATE product_serials SET warehouse = 'main', side_warehouse_id = NULL WHERE product_id = ? AND serial_number = ? AND status = 'in_stock'`,
+            [product.id, String(s).trim()]
+          );
+        }
+      } else {
+        const availableSerials = await db.allAsync(
+          `SELECT id FROM product_serials WHERE product_id = ? AND status = 'in_stock' AND warehouse = 'side' AND (side_warehouse_id = ? OR side_warehouse_id IS NULL) LIMIT ?`,
+          [product.id, srcVId, qty]
+        );
+        for (const s of availableSerials) {
+          await db.runAsync(`UPDATE product_serials SET warehouse = 'main', side_warehouse_id = NULL WHERE id = ?`, [s.id]);
+        }
+      }
+    }
+    return { fromVehicleId: srcVId, toVehicleId: null };
+  }
+
+  if (fromWarehouse === 'side' && toWarehouse === 'side') {
+    const srcVId = await resolveSideVehicleId(fromVehicleId);
+    const dstVId = await resolveSideVehicleId(toVehicleId);
+    if (srcVId === dstVId) {
+      throw new Error('يجب أن تكون العربية المحول منها مختلفة عن العربية المستلمة');
+    }
+    await adjustVehicleProductStock(srcVId, product.id, -qty);
+    await adjustVehicleProductStock(dstVId, product.id, qty);
+
+    if (product.has_serial) {
+      if (serialNumbers && Array.isArray(serialNumbers) && serialNumbers.length > 0) {
+        for (const s of serialNumbers) {
+          await db.runAsync(
+            `UPDATE product_serials SET warehouse = 'side', side_warehouse_id = ? WHERE product_id = ? AND serial_number = ? AND status = 'in_stock'`,
+            [dstVId, product.id, String(s).trim()]
+          );
+        }
+      } else {
+        const availableSerials = await db.allAsync(
+          `SELECT id FROM product_serials WHERE product_id = ? AND status = 'in_stock' AND warehouse = 'side' AND (side_warehouse_id = ? OR side_warehouse_id IS NULL) LIMIT ?`,
+          [product.id, srcVId, qty]
+        );
+        for (const s of availableSerials) {
+          await db.runAsync(`UPDATE product_serials SET warehouse = 'side', side_warehouse_id = ? WHERE id = ?`, [dstVId, s.id]);
+        }
+      }
+    }
+    return { fromVehicleId: srcVId, toVehicleId: dstVId };
+  }
+
+  throw new Error('مسار التحويل غير صالح');
+}
+
+// POST /api/warehouse/transfer - Transfer stock between Main Warehouse & Side Vehicles (Admin only)
 router.post('/transfer', verifyToken, requireAdmin, async (req, res) => {
-  const { product_id, from_warehouse, to_warehouse, quantity, notes, serial_numbers } = req.body;
+  const {
+    product_id,
+    from_warehouse,
+    to_warehouse,
+    side_warehouse_id = null,
+    to_side_warehouse_id = null,
+    quantity,
+    notes,
+    serial_numbers
+  } = req.body;
 
   if (!product_id || !from_warehouse || !to_warehouse || !quantity || Number(quantity) <= 0) {
     return res.status(400).json({ success: false, message: 'يرجى استكمال جميع بيانات التحويل المطلوبة وتحديد كمية أكبر من صفر' });
   }
 
-  if (from_warehouse === to_warehouse) {
+  const fromVId = from_warehouse === 'side' ? await resolveSideVehicleId(side_warehouse_id) : null;
+  const toVId = to_warehouse === 'side'
+    ? await resolveSideVehicleId(from_warehouse === 'side' ? to_side_warehouse_id : (to_side_warehouse_id || side_warehouse_id))
+    : null;
+
+  if (from_warehouse === to_warehouse && fromVId === toVId) {
     return res.status(400).json({ success: false, message: 'يجب أن يكون المخزن المحول منه مختلفاً عن المخزن المحول إليه' });
   }
 
@@ -104,90 +374,59 @@ router.post('/transfer', verifyToken, requireAdmin, async (req, res) => {
       return res.status(404).json({ success: false, message: 'المنتج غير موجود' });
     }
 
-    // Check available quantity in source warehouse
-    const currentSourceQty = from_warehouse === 'main' ? Number(product.stock_quantity) : Number(product.side_stock_quantity);
+    const currentSourceQty = from_warehouse === 'main'
+      ? Number(product.stock_quantity)
+      : await getVehicleProductQty(fromVId, product_id);
+
+    const fromVehicleObj = fromVId ? await db.getAsync('SELECT name FROM side_warehouses WHERE id = ?', [fromVId]) : null;
+    const toVehicleObj = toVId ? await db.getAsync('SELECT name FROM side_warehouses WHERE id = ?', [toVId]) : null;
+    const sourceName = from_warehouse === 'main' ? 'المقر الرئيسي' : (fromVehicleObj?.name || 'العربية');
+    const targetName = to_warehouse === 'main' ? 'المقر الرئيسي' : (toVehicleObj?.name || 'العربية');
+
     if (currentSourceQty < qty) {
-      const sourceName = from_warehouse === 'main' ? 'المقر الرئيسي' : 'المخزن الجانبي';
       return res.status(400).json({ 
         success: false, 
         message: `الرصيد المتاح في ${sourceName} (${currentSourceQty} قطعة) غير كافٍ لتحويل (${qty} قطعة)` 
       });
     }
 
-    // Generate Transfer Number
     const dateStr = new Date().toISOString().slice(2, 10).replace(/-/g, '');
     const randNum = Math.floor(1000 + Math.random() * 9000);
     const transferNumber = `TRF-${dateStr}-${randNum}`;
 
-    // Update product quantities
-    if (from_warehouse === 'main' && to_warehouse === 'side') {
-      await db.runAsync(`
-        UPDATE products 
-        SET stock_quantity = stock_quantity - ?,
-            side_stock_quantity = side_stock_quantity + ?
-        WHERE id = ?
-      `, [qty, qty, product_id]);
-    } else if (from_warehouse === 'side' && to_warehouse === 'main') {
-      await db.runAsync(`
-        UPDATE products 
-        SET side_stock_quantity = side_stock_quantity - ?,
-            stock_quantity = stock_quantity + ?
-        WHERE id = ?
-      `, [qty, qty, product_id]);
-    }
+    await executeStockMove({
+      product,
+      fromWarehouse: from_warehouse,
+      toWarehouse: to_warehouse,
+      fromVehicleId: fromVId,
+      toVehicleId: toVId,
+      qty,
+      serialNumbers: serial_numbers
+    });
 
-    // Transfer Serials if serials specified or product has serials
-    if (product.has_serial) {
-      if (serial_numbers && Array.isArray(serial_numbers) && serial_numbers.length > 0) {
-        for (const s of serial_numbers) {
-          await db.runAsync(`
-            UPDATE product_serials 
-            SET warehouse = ? 
-            WHERE product_id = ? AND serial_number = ? AND status = 'in_stock'
-          `, [to_warehouse, product_id, s.trim()]);
-        }
-      } else {
-        const sourceCond = from_warehouse === 'main' ? "(warehouse = 'main' OR warehouse IS NULL)" : "warehouse = 'side'";
-        const availableSerials = await db.allAsync(`
-          SELECT id, serial_number FROM product_serials 
-          WHERE product_id = ? AND status = 'in_stock' AND ${sourceCond}
-          LIMIT ?
-        `, [product_id, qty]);
-
-        for (const s of availableSerials) {
-          await db.runAsync(`
-            UPDATE product_serials 
-            SET warehouse = ? 
-            WHERE id = ?
-          `, [to_warehouse, s.id]);
-        }
-      }
-    }
-
-    // Insert Transfer Log
     await db.runAsync(`
       INSERT INTO inventory_transfers 
-      (transfer_number, product_id, from_warehouse, to_warehouse, quantity, transfer_type, notes, user_id)
-      VALUES (?, ?, ?, ?, ?, 'transfer', ?, ?)
-    `, [transferNumber, product_id, from_warehouse, to_warehouse, qty, notes || '', req.user?.id || 1]);
+      (transfer_number, product_id, from_warehouse, to_warehouse, side_warehouse_id, to_side_warehouse_id, quantity, transfer_type, notes, user_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'transfer', ?, ?)
+    `, [transferNumber, product_id, from_warehouse, to_warehouse, fromVId || toVId || null, toVId || null, qty, notes || `${sourceName} ← ${targetName}`, req.user?.id || 1]);
 
     const updatedProduct = await db.getAsync('SELECT * FROM products WHERE id = ?', [product_id]);
 
     res.json({
       success: true,
-      message: `تم تحويل ${qty} قطعة من ${from_warehouse === 'main' ? 'المقر الرئيسي' : 'المخزن الجانبي'} إلى ${to_warehouse === 'main' ? 'المقر الرئيسي' : 'المخزن الجانبي'} بنجاح`,
+      message: `تم تحويل ${qty} قطعة من ${sourceName} إلى ${targetName} بنجاح`,
       transfer_number: transferNumber,
       product: updatedProduct
     });
   } catch (err) {
     console.error('Error executing transfer:', err);
-    res.status(500).json({ success: false, message: 'خطأ في تنفيذ عملية التحويل' });
+    res.status(500).json({ success: false, message: err.message || 'خطأ في تنفيذ عملية التحويل' });
   }
 });
 
-// POST /api/warehouse/adjust - Adjust stock directly in specified warehouse (Admin only)
+// POST /api/warehouse/adjust - Adjust stock directly in specified warehouse / vehicle (Admin only)
 router.post('/adjust', verifyToken, requireAdmin, async (req, res) => {
-  const { product_id, warehouse = 'main', adjustment, reason } = req.body;
+  const { product_id, warehouse = 'main', side_warehouse_id = null, adjustment, reason } = req.body;
 
   if (!product_id || adjustment === undefined || Number(adjustment) === 0) {
     return res.status(400).json({ success: false, message: 'يرجى تحديد المنتج ومقدار التعديل' });
@@ -202,36 +441,34 @@ router.post('/adjust', verifyToken, requireAdmin, async (req, res) => {
       return res.status(404).json({ success: false, message: 'المنتج غير موجود' });
     }
 
-    const currentQty = targetWarehouse === 'main' ? Number(product.stock_quantity) : Number(product.side_stock_quantity);
-    const newQty = currentQty + adj;
-
-    if (newQty < 0) {
-      return res.status(400).json({ 
-        success: false, 
-        message: `الكمية الناتجة (${newQty}) لا يمكن أن تكون بالسالب. الرصيد المتاح: ${currentQty}` 
-      });
-    }
-
+    let resolvedVId = null;
+    let newQty = 0;
     if (targetWarehouse === 'main') {
+      const currentQty = Number(product.stock_quantity);
+      newQty = currentQty + adj;
+      if (newQty < 0) {
+        return res.status(400).json({ success: false, message: `الكمية الناتجة (${newQty}) لا يمكن أن تكون بالسالب. الرصيد المتاح: ${currentQty}` });
+      }
       await db.runAsync('UPDATE products SET stock_quantity = ? WHERE id = ?', [newQty, product_id]);
     } else {
-      await db.runAsync('UPDATE products SET side_stock_quantity = ? WHERE id = ?', [newQty, product_id]);
+      resolvedVId = await resolveSideVehicleId(side_warehouse_id);
+      newQty = await adjustVehicleProductStock(resolvedVId, product_id, adj);
     }
 
-    // Log adjustment in transfers
     const dateStr = new Date().toISOString().slice(2, 10).replace(/-/g, '');
     const randNum = Math.floor(1000 + Math.random() * 9000);
     const adjNumber = `ADJ-${dateStr}-${randNum}`;
 
     await db.runAsync(`
       INSERT INTO inventory_transfers 
-      (transfer_number, product_id, from_warehouse, to_warehouse, quantity, transfer_type, notes, user_id)
-      VALUES (?, ?, ?, ?, ?, 'adjustment', ?, ?)
+      (transfer_number, product_id, from_warehouse, to_warehouse, side_warehouse_id, quantity, transfer_type, notes, user_id)
+      VALUES (?, ?, ?, ?, ?, ?, 'adjustment', ?, ?)
     `, [
       adjNumber, 
       product_id, 
       adj < 0 ? targetWarehouse : 'adjustment', 
       adj > 0 ? targetWarehouse : 'adjustment', 
+      resolvedVId,
       Math.abs(adj), 
       reason || 'تسوية يدوية للرصيد', 
       req.user?.id || 1
@@ -240,12 +477,12 @@ router.post('/adjust', verifyToken, requireAdmin, async (req, res) => {
     const updatedProduct = await db.getAsync('SELECT * FROM products WHERE id = ?', [product_id]);
     res.json({
       success: true,
-      message: `تم تسوية رصيد ${targetWarehouse === 'main' ? 'المقر الرئيسي' : 'المخزن الجانبي'} بنجاح ليصبح ${newQty}`,
+      message: `تم تسوية رصيد ${targetWarehouse === 'main' ? 'المقر الرئيسي' : 'العربية / المخزن الجانبي'} بنجاح ليصبح ${newQty}`,
       product: updatedProduct
     });
   } catch (err) {
     console.error('Error adjusting stock:', err);
-    res.status(500).json({ success: false, message: 'خطأ في تسوية الرصيد' });
+    res.status(500).json({ success: false, message: err.message || 'خطأ في تسوية الرصيد' });
   }
 });
 
@@ -253,10 +490,13 @@ router.post('/adjust', verifyToken, requireAdmin, async (req, res) => {
 router.get('/transfers', verifyToken, async (req, res) => {
   try {
     const transfers = await db.allAsync(`
-      SELECT t.*, p.name as product_name, p.code as product_code, p.unit, u.name as user_name
+      SELECT t.*, p.name as product_name, p.code as product_code, p.unit, u.name as user_name,
+             sw1.name as side_vehicle_name, sw2.name as to_side_vehicle_name
       FROM inventory_transfers t
       JOIN products p ON t.product_id = p.id
       LEFT JOIN users u ON t.user_id = u.id
+      LEFT JOIN side_warehouses sw1 ON t.side_warehouse_id = sw1.id
+      LEFT JOIN side_warehouses sw2 ON t.to_side_warehouse_id = sw2.id
       ORDER BY t.id DESC
       LIMIT 200
     `);
@@ -326,7 +566,8 @@ router.post('/audits', verifyToken, requireAdmin, async (req, res) => {
         if (it.warehouse === 'main') {
           await db.runAsync('UPDATE products SET stock_quantity = ? WHERE id = ?', [it.actual_stock, it.product_id]);
         } else {
-          await db.runAsync('UPDATE products SET side_stock_quantity = ? WHERE id = ?', [it.actual_stock, it.product_id]);
+          const defVId = await resolveSideVehicleId(null);
+          await adjustVehicleProductStock(defVId, it.product_id, it.difference);
         }
 
         // Log in inventory transfers as settlement
@@ -408,13 +649,26 @@ router.get('/audits/:id', verifyToken, async (req, res) => {
 
 // POST /api/warehouse/request-stock - Submit request for stock transfer (requires Storekeeper approval)
 router.post('/request-stock', verifyToken, async (req, res) => {
-  const { product_id, from_warehouse = 'side', to_warehouse = 'main', quantity, notes } = req.body;
+  const {
+    product_id,
+    from_warehouse = 'side',
+    to_warehouse = 'main',
+    side_warehouse_id = null,
+    to_side_warehouse_id = null,
+    quantity,
+    notes
+  } = req.body;
 
   if (!product_id || !quantity || Number(quantity) <= 0) {
     return res.status(400).json({ success: false, message: 'يرجى تحديد المنتج والكمية المطلوبة أكبر من الصفر' });
   }
 
-  if (from_warehouse === to_warehouse) {
+  const fromVId = from_warehouse === 'side' ? await resolveSideVehicleId(side_warehouse_id) : null;
+  const toVId = to_warehouse === 'side'
+    ? await resolveSideVehicleId(from_warehouse === 'side' ? to_side_warehouse_id : (to_side_warehouse_id || side_warehouse_id))
+    : null;
+
+  if (from_warehouse === to_warehouse && fromVId === toVId) {
     return res.status(400).json({ success: false, message: 'يجب أن يكون المخزن المحول منه مختلفاً عن المخزن المستلم' });
   }
 
@@ -426,9 +680,15 @@ router.post('/request-stock', verifyToken, async (req, res) => {
       return res.status(404).json({ success: false, message: 'المنتج غير موجود' });
     }
 
-    const currentSourceQty = from_warehouse === 'main' ? Number(product.stock_quantity) : Number(product.side_stock_quantity);
+    const currentSourceQty = from_warehouse === 'main'
+      ? Number(product.stock_quantity)
+      : await getVehicleProductQty(fromVId, product_id);
+
+    const fromVehicleObj = fromVId ? await db.getAsync('SELECT name FROM side_warehouses WHERE id = ?', [fromVId]) : null;
+    const toVehicleObj = toVId ? await db.getAsync('SELECT name FROM side_warehouses WHERE id = ?', [toVId]) : null;
+
     if (currentSourceQty < qty) {
-      const sourceName = from_warehouse === 'main' ? 'المقر الرئيسي' : 'المخزن الجانبي (المستودع)';
+      const sourceName = from_warehouse === 'main' ? 'المقر الرئيسي' : (fromVehicleObj?.name || 'العربية / المخزن الجانبي');
       return res.status(400).json({
         success: false,
         message: `الرصيد المتاح في ${sourceName} (${currentSourceQty} قطعة) غير كافٍ لصرف الطلب (${qty} قطعة)`
@@ -443,9 +703,9 @@ router.post('/request-stock', verifyToken, async (req, res) => {
 
     const result = await db.runAsync(`
       INSERT INTO stock_requests 
-      (request_number, product_id, from_warehouse, to_warehouse, quantity, notes, requested_by_user_id, status)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')
-    `, [requestNumber, product_id, from_warehouse, to_warehouse, qty, notes || '', req.user.id]);
+      (request_number, product_id, from_warehouse, to_warehouse, side_warehouse_id, to_side_warehouse_id, quantity, notes, requested_by_user_id, status)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+    `, [requestNumber, product_id, from_warehouse, to_warehouse, fromVId || toVId || null, toVId || null, qty, notes || '', req.user.id]);
 
     const requestId = result.lastID;
 
@@ -458,6 +718,10 @@ router.post('/request-stock', verifyToken, async (req, res) => {
       unit: product.unit,
       from_warehouse,
       to_warehouse,
+      side_warehouse_id: fromVId || toVId || null,
+      to_side_warehouse_id: toVId || null,
+      from_vehicle_name: fromVehicleObj?.name || null,
+      to_vehicle_name: toVehicleObj?.name || null,
       quantity: qty,
       notes: notes || '',
       requested_by_user_id: req.user.id,
@@ -466,7 +730,6 @@ router.post('/request-stock', verifyToken, async (req, res) => {
       created_at: new Date().toISOString()
     };
 
-    // Emit live socket event to Storekeepers / Admins
     const io = req.app.get('io');
     if (io) {
       io.emit('new-stock-request', payload);
@@ -491,11 +754,15 @@ router.get('/stock-requests', verifyToken, async (req, res) => {
       SELECT sr.*, 
         p.name as product_name, p.code as product_code, p.unit, p.stock_quantity, p.side_stock_quantity, p.has_serial,
         u1.name as requester_name,
-        u2.name as storekeeper_name
+        u2.name as storekeeper_name,
+        sw1.name as side_vehicle_name,
+        sw2.name as to_side_vehicle_name
       FROM stock_requests sr
       JOIN products p ON sr.product_id = p.id
       LEFT JOIN users u1 ON sr.requested_by_user_id = u1.id
       LEFT JOIN users u2 ON sr.storekeeper_id = u2.id
+      LEFT JOIN side_warehouses sw1 ON sr.side_warehouse_id = sw1.id
+      LEFT JOIN side_warehouses sw2 ON sr.to_side_warehouse_id = sw2.id
       WHERE 1=1
     `;
     const params = [];
@@ -539,7 +806,15 @@ router.post('/stock-requests/:id/respond', verifyToken, async (req, res) => {
 
     if (action === 'approve') {
       const qty = Number(request.quantity);
-      const currentSourceQty = request.from_warehouse === 'main' ? Number(product.stock_quantity) : Number(product.side_stock_quantity);
+      const fromVId = request.from_warehouse === 'side' ? await resolveSideVehicleId(request.side_warehouse_id) : null;
+      const toVId = request.to_warehouse === 'side'
+        ? await resolveSideVehicleId(request.from_warehouse === 'side' ? request.to_side_warehouse_id : (request.to_side_warehouse_id || request.side_warehouse_id))
+        : null;
+
+      const currentSourceQty = request.from_warehouse === 'main'
+        ? Number(product.stock_quantity)
+        : await getVehicleProductQty(fromVId, request.product_id);
+
       if (currentSourceQty < qty) {
         return res.status(400).json({
           success: false,
@@ -547,59 +822,25 @@ router.post('/stock-requests/:id/respond', verifyToken, async (req, res) => {
         });
       }
 
-      // Update product stocks
-      if (request.from_warehouse === 'main' && request.to_warehouse === 'side') {
-        await db.runAsync(`
-          UPDATE products 
-          SET stock_quantity = stock_quantity - ?, side_stock_quantity = side_stock_quantity + ?
-          WHERE id = ?
-        `, [qty, qty, request.product_id]);
-      } else if (request.from_warehouse === 'side' && request.to_warehouse === 'main') {
-        await db.runAsync(`
-          UPDATE products 
-          SET side_stock_quantity = side_stock_quantity - ?, stock_quantity = stock_quantity + ?
-          WHERE id = ?
-        `, [qty, qty, request.product_id]);
-      }
+      await executeStockMove({
+        product,
+        fromWarehouse: request.from_warehouse,
+        toWarehouse: request.to_warehouse,
+        fromVehicleId: fromVId,
+        toVehicleId: toVId,
+        qty,
+        serialNumbers: serial_numbers
+      });
 
-      // Reallocate Serials
-      if (product.has_serial) {
-        if (serial_numbers && Array.isArray(serial_numbers) && serial_numbers.length > 0) {
-          for (const s of serial_numbers) {
-            await db.runAsync(`
-              UPDATE product_serials 
-              SET warehouse = ? 
-              WHERE product_id = ? AND serial_number = ? AND status = 'in_stock'
-            `, [request.to_warehouse, request.product_id, s.trim()]);
-          }
-        } else {
-          const sourceCond = request.from_warehouse === 'main' ? "(warehouse = 'main' OR warehouse IS NULL)" : "warehouse = 'side'";
-          const availableSerials = await db.allAsync(`
-            SELECT id, serial_number FROM product_serials 
-            WHERE product_id = ? AND status = 'in_stock' AND ${sourceCond}
-            LIMIT ?
-          `, [request.product_id, qty]);
-
-          for (const s of availableSerials) {
-            await db.runAsync(`
-              UPDATE product_serials 
-              SET warehouse = ? 
-              WHERE id = ?
-            `, [request.to_warehouse, s.id]);
-          }
-        }
-      }
-
-      // Record in inventory transfers
       const dateStr = new Date().toISOString().slice(2, 10).replace(/-/g, '');
       const randNum = Math.floor(1000 + Math.random() * 9000);
       const transferNumber = `TRF-${dateStr}-${randNum}`;
 
       await db.runAsync(`
         INSERT INTO inventory_transfers 
-        (transfer_number, product_id, from_warehouse, to_warehouse, quantity, transfer_type, notes, user_id)
-        VALUES (?, ?, ?, ?, ?, 'stock_request_approved', ?, ?)
-      `, [transferNumber, request.product_id, request.from_warehouse, request.to_warehouse, qty, `بناءً على طلب صرف رقم ${request.request_number} - ${notes || ''}`, req.user.id]);
+        (transfer_number, product_id, from_warehouse, to_warehouse, side_warehouse_id, to_side_warehouse_id, quantity, transfer_type, notes, user_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'stock_request_approved', ?, ?)
+      `, [transferNumber, request.product_id, request.from_warehouse, request.to_warehouse, fromVId || toVId || null, toVId || null, qty, `بناءً على طلب صرف رقم ${request.request_number} - ${notes || ''}`, req.user.id]);
 
       await db.runAsync(`
         UPDATE stock_requests 
@@ -607,7 +848,6 @@ router.post('/stock-requests/:id/respond', verifyToken, async (req, res) => {
         WHERE id = ?
       `, [req.user.id, notes || '', id]);
     } else {
-      // Reject
       await db.runAsync(`
         UPDATE stock_requests 
         SET status = 'rejected', storekeeper_id = ?, storekeeper_notes = ?, resolved_at = CURRENT_TIMESTAMP

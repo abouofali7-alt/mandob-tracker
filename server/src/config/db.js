@@ -7,7 +7,7 @@ const bcrypt = require('bcryptjs');
 
 let db;
 
-const SCHEMA_VERSION = '2026.12.03.1';
+const SCHEMA_VERSION = '2026.12.04.1';
 
 const rawTursoUrl = process.env.TURSO_DATABASE_URL ? process.env.TURSO_DATABASE_URL.trim() : '';
 const rawTursoAuthToken = process.env.TURSO_AUTH_TOKEN ? process.env.TURSO_AUTH_TOKEN.trim() : '';
@@ -1822,6 +1822,116 @@ async function initDB() {
   try {
     await db.runAsync("CREATE INDEX IF NOT EXISTS idx_piece_payouts_rep ON piece_rate_payouts(rep_id);");
     await db.runAsync("CREATE INDEX IF NOT EXISTS idx_piece_payouts_trip ON piece_rate_payouts(trip_id);");
+  } catch (e) {}
+
+  // 5. Multi-Vehicle Side Warehouses & Per-Vehicle Stock (v2026.12.04.1)
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS side_warehouses (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      plate_number TEXT DEFAULT '',
+      driver_name TEXT DEFAULT '',
+      notes TEXT DEFAULT '',
+      is_active INTEGER DEFAULT 1,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+  `);
+
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS side_warehouse_stock (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      warehouse_id INTEGER NOT NULL,
+      product_id INTEGER NOT NULL,
+      quantity INTEGER NOT NULL DEFAULT 0,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(warehouse_id, product_id),
+      FOREIGN KEY (warehouse_id) REFERENCES side_warehouses(id) ON DELETE CASCADE,
+      FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE
+    );
+  `);
+
+  try {
+    await db.runAsync("ALTER TABLE product_serials ADD COLUMN side_warehouse_id INTEGER;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE stock_requests ADD COLUMN side_warehouse_id INTEGER;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE stock_requests ADD COLUMN to_side_warehouse_id INTEGER;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE inventory_transfers ADD COLUMN side_warehouse_id INTEGER;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE inventory_transfers ADD COLUMN to_side_warehouse_id INTEGER;");
+  } catch (e) {}
+
+  // Seed default vehicle & migrate legacy single side_stock_quantity rows
+  try {
+    const vehicleCountRow = await db.getAsync("SELECT COUNT(*) as cnt FROM side_warehouses");
+    let defaultVehicleId = null;
+    if ((vehicleCountRow?.cnt || 0) === 0) {
+      const seedVeh = await db.runAsync(
+        "INSERT INTO side_warehouses (name, plate_number, driver_name, notes, is_active) VALUES ('عربية التوزيع 1', '', '', 'المخزن الجانبي الافتراضي', 1)"
+      );
+      defaultVehicleId = seedVeh.lastID;
+    } else {
+      const firstVeh = await db.getAsync("SELECT id FROM side_warehouses ORDER BY id ASC LIMIT 1");
+      defaultVehicleId = firstVeh?.id || 1;
+    }
+
+    if (defaultVehicleId) {
+      const legacyProducts = await db.allAsync("SELECT id, side_stock_quantity FROM products WHERE COALESCE(side_stock_quantity, 0) > 0");
+      for (const lp of legacyProducts) {
+        const existingSumRow = await db.getAsync(
+          "SELECT COALESCE(SUM(quantity), 0) as qty_sum FROM side_warehouse_stock WHERE product_id = ?",
+          [lp.id]
+        );
+        if ((existingSumRow?.qty_sum || 0) === 0) {
+          await db.runAsync(
+            `INSERT INTO side_warehouse_stock (warehouse_id, product_id, quantity, updated_at)
+             VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+             ON CONFLICT(warehouse_id, product_id) DO UPDATE SET quantity = excluded.quantity`,
+            [defaultVehicleId, lp.id, Number(lp.side_stock_quantity) || 0]
+          );
+        }
+      }
+      await db.runAsync(
+        "UPDATE product_serials SET side_warehouse_id = ? WHERE warehouse = 'side' AND side_warehouse_id IS NULL",
+        [defaultVehicleId]
+      );
+    }
+  } catch (e) {
+    console.error('Migration side_warehouses warning:', e);
+  }
+
+  // 6. Work Order Vehicle Assignment & POS Invoice -> Work Order Workflow Columns
+  try {
+    await db.runAsync("ALTER TABLE trips ADD COLUMN vehicle_id INTEGER;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE trips ADD COLUMN vehicle_name TEXT DEFAULT '';");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE trips ADD COLUMN stock_source TEXT DEFAULT 'main';");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE trips ADD COLUMN linked_invoice_id INTEGER;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE trips ADD COLUMN linked_invoice_number TEXT DEFAULT '';");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE trip_items ADD COLUMN from_invoice INTEGER DEFAULT 0;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN invoice_mode TEXT DEFAULT 'regular';");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN linked_work_order_id INTEGER;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN work_order_request_status TEXT;");
   } catch (e) {}
 
   await db.runAsync(`

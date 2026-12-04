@@ -4,7 +4,7 @@ import {
   Printer, CheckCircle2, User, UserPlus, Phone, MapPin, 
   CreditCard, DollarSign, Clock, Sparkles, Tag, X, ChevronDown, 
   AlertTriangle, RefreshCw, FileText, Check, ShieldCheck, ArrowRight,
-  ShieldAlert, Send, ShoppingBag
+  ShieldAlert, Send, ShoppingBag, Wrench
 } from 'lucide-react';
 import { api, socket } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
@@ -15,7 +15,7 @@ import { printInvoiceDocument } from '../../utils/invoicePrinter';
 import { useDebounce } from '../../hooks/useDebounce';
 import SearchableSelect from '../../components/SearchableSelect';
 
-export default function SalesPage() {
+export default function SalesPage({ onConvertToWorkOrder }) {
   // Data states
   const [products, setProducts] = useState([]);
   const [customers, setCustomers] = useState([]);
@@ -24,6 +24,7 @@ export default function SalesPage() {
   // Cart state: Array of { product, quantity, serial_numbers: [] }
   const [cart, setCart] = useState([]);
   const [saleType, setSaleType] = useState('retail'); // 'retail' | 'wholesale'
+  const [invoiceMode, setInvoiceMode] = useState('regular'); // 'regular' | 'work_order'
 
   const getItemEffectivePrice = (product) => {
     if (!product) return 0;
@@ -769,6 +770,11 @@ export default function SalesPage() {
       return;
     }
 
+    if (invoiceMode === 'work_order' && isWalkIn) {
+      setError('تحويل الفاتورة إلى أمر شغل يتطلب اختيار عميل مسجل (وليس عميل نقدي عام) لتحديد عنوان وتفاصيل التنفيذ');
+      return;
+    }
+
     if ((paymentStatus === 'credit' || paymentStatus === 'partial') && isWalkIn) {
       setError('البيع بالآجل أو الدفع الجزئي يتطلب اختيار عميل مسجل لتسجيل المديونية عليه');
       return;
@@ -844,7 +850,8 @@ export default function SalesPage() {
       payment_status: paymentStatus,
       paid_amount: calculatedPaidAmount,
       due_date: dueDate || null,
-      notes: invoiceNotes
+      notes: invoiceNotes,
+      invoice_mode: invoiceMode
     };
 
     try {
@@ -865,9 +872,38 @@ export default function SalesPage() {
       }
 
       if (res.success && res.invoice) {
-        setCompletedInvoice(res.invoice);
+        const wasWorkOrderMode = invoiceMode === 'work_order';
+        const woDraft = wasWorkOrderMode ? {
+          invoice_id: res.invoice.id,
+          invoice_number: res.invoice.invoice_number,
+          customer_id: res.invoice.customer_id,
+          customer_name: res.invoice.customer_name,
+          business_name: res.invoice.business_name,
+          customer_location_id: res.invoice.customer_location_id,
+          customer_location_name: res.invoice.customer_location_name,
+          total_amount: res.invoice.total_amount,
+          notes: res.invoice.notes || '',
+          items: (res.invoice.items || []).map(it => ({
+            product_id: it.product_id,
+            product_name: it.product_name,
+            quantity: it.quantity,
+            unit_price: it.unit_price,
+            serial_numbers: it.serial_numbers || []
+          }))
+        } : null;
+
         clearCart();
+        setInvoiceMode('regular');
         loadInitialData(); // Refresh stock & balances
+
+        if (wasWorkOrderMode && isAdmin && onConvertToWorkOrder && woDraft) {
+          onConvertToWorkOrder(woDraft);
+        } else {
+          setCompletedInvoice({
+            ...res.invoice,
+            _workOrderRequested: wasWorkOrderMode && !isAdmin
+          });
+        }
       } else {
         setError(res.message || 'فشل في حفظ الفاتورة');
       }
@@ -1317,6 +1353,59 @@ export default function SalesPage() {
           
           <form onSubmit={handleSubmitInvoice} className="bg-white p-4 sm:p-5 rounded-3xl border border-slate-200 shadow-md space-y-4">
             
+            {/* Invoice Mode Selector: Regular Invoice vs Work Order */}
+            <div className="bg-slate-50 p-2.5 rounded-2xl border border-slate-200/80 space-y-1.5">
+              <div className="flex items-center justify-between text-[11px] font-bold text-slate-700">
+                <span>نوع الفاتورة / الوجهة:</span>
+                <span className={`text-[10px] font-black px-2 py-0.5 rounded-full ${
+                  invoiceMode === 'work_order' ? 'bg-indigo-100 text-indigo-800' : 'bg-slate-200 text-slate-700'
+                }`}>
+                  {invoiceMode === 'work_order' ? '🔧 محولة لأمر شغل' : '🧾 فاتورة عادية'}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setInvoiceMode('regular')}
+                  className={`py-2 px-3 rounded-xl font-bold border transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                    invoiceMode === 'regular'
+                      ? 'bg-slate-900 border-slate-900 text-white shadow-xs'
+                      : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  <span>فاتورة عادية</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInvoiceMode('work_order');
+                    if (isWalkIn) setIsWalkIn(false);
+                  }}
+                  className={`py-2 px-3 rounded-xl font-bold border transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                    invoiceMode === 'work_order'
+                      ? 'bg-indigo-600 border-indigo-600 text-white shadow-xs'
+                      : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  <Wrench className="w-3.5 h-3.5" />
+                  <span>أمر شغل (تنفيذ)</span>
+                </button>
+              </div>
+              {invoiceMode === 'work_order' && (
+                <div className={`p-2 rounded-xl text-[10px] font-bold border ${
+                  isAdmin
+                    ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                    : 'bg-amber-50 text-amber-800 border-amber-200'
+                }`}>
+                  {isAdmin
+                    ? '🚀 عند الإتمام سيتم تحويل الفاتورة لأمر شغل وفتح صفحة أمر الشغل مباشرةً.'
+                    : '⏳ عند الإتمام سيتم إرسال طلب تنفيذ أمر الشغل للمدير العام للموافقة عليه.'}
+                </div>
+              )}
+            </div>
+
             {/* Sale Type Selector: Retail vs Wholesale */}
             <div className="bg-slate-50 p-2.5 rounded-2xl border border-slate-200/80 space-y-1.5">
               <div className="flex items-center justify-between text-[11px] font-bold text-slate-700">
@@ -2137,10 +2226,19 @@ export default function SalesPage() {
             <button
               type="submit"
               disabled={submitting || cart.length === 0}
-              className="w-full py-3.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 disabled:opacity-50 text-white font-black rounded-2xl text-xs sm:text-sm shadow-lg shadow-emerald-600/30 flex items-center justify-center gap-2 transition-all cursor-pointer active:scale-95"
+              className={`w-full py-3.5 disabled:opacity-50 text-white font-black rounded-2xl text-xs sm:text-sm shadow-lg flex items-center justify-center gap-2 transition-all cursor-pointer active:scale-95 ${
+                invoiceMode === 'work_order'
+                  ? 'bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 shadow-indigo-600/30'
+                  : 'bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 shadow-emerald-600/30'
+              }`}
             >
               {submitting ? (
                 <div className="w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin"></div>
+              ) : invoiceMode === 'work_order' ? (
+                <>
+                  <Wrench className="w-4 h-4" />
+                  <span>{isAdmin ? 'حفظ الفاتورة وفتح صفحة أمر الشغل 🚀' : 'حفظ الفاتورة وإرسال طلب أمر الشغل للمدير ⏳'}</span>
+                </>
               ) : (
                 <>
                   <Printer className="w-4 h-4" />
@@ -2163,10 +2261,19 @@ export default function SalesPage() {
             </div>
 
             <div>
-              <h2 className="text-lg font-black text-slate-900">تم تسجيل فاتورة البيع بنجاح!</h2>
+              <h2 className="text-lg font-black text-slate-900">
+                {completedInvoice._workOrderRequested
+                  ? 'تم حفظ الفاتورة وإرسال طلب تنفيذ أمر الشغل للمدير العام!'
+                  : 'تم تسجيل فاتورة البيع بنجاح!'}
+              </h2>
               <p className="text-xs text-slate-500 font-mono mt-0.5">
                 {completedInvoice.invoice_number}
               </p>
+              {completedInvoice._workOrderRequested && (
+                <div className="mt-2 p-2.5 bg-amber-50 border border-amber-200 rounded-xl text-[11px] font-bold text-amber-800">
+                  ⏳ طلب تنفيذ أمر الشغل قيد المراجعة الآن في شاشة المدير العام للموافقة والتوجيه.
+                </div>
+              )}
             </div>
 
             <div className="bg-slate-50 p-3.5 rounded-2xl border border-slate-200 text-xs text-right space-y-1.5">

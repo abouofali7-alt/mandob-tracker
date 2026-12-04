@@ -556,6 +556,27 @@ async function processManagerDecision({ request, action, admin_id, admin_name, a
       }
     }
   }
+
+  // 7. WORK ORDER EXECUTION FROM POS INVOICE
+  else if (request.action_type === 'work_order' || request.resource_name === 'work_order_from_invoice') {
+    const invId = Number(request.resource_id);
+    const nextInvStatus = action === 'reject' ? 'rejected' : 'approved';
+    if (invId > 0) {
+      await db.runAsync(
+        `UPDATE invoices SET work_order_request_status = ? WHERE id = ?`,
+        [nextInvStatus, invId]
+      );
+    }
+    if (io) {
+      io.emit('work-order-request-responded', {
+        request_id: request.id,
+        invoice_id: invId,
+        status: nextInvStatus,
+        admin_name: admin_name || 'المدير العام',
+        admin_notes: admin_notes || ''
+      });
+    }
+  }
 }
 
 module.exports = {
