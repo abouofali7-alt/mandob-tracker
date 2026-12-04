@@ -77,7 +77,8 @@ export default function ProductsPage() {
     status_note: '',
     bundle_items: [],
     commission_type: 'percent',
-    commission_value: ''
+    commission_value: '',
+    commission_base: 'sales'
   });
   const [selectedBundleProductToAdd, setSelectedBundleProductToAdd] = useState('');
   const [bundleProductAddQty, setBundleProductAddQty] = useState(1);
@@ -250,6 +251,7 @@ export default function ProductsPage() {
       status_note: product.status_note || '',
       commission_type: product.commission_type || 'percent',
       commission_value: product.commission_value !== undefined && product.commission_value !== null && Number(product.commission_value) > 0 ? String(product.commission_value) : '',
+      commission_base: product.commission_base || 'sales',
       bundle_items: (product.bundle_items || []).map(bi => ({
         product_id: bi.product_id,
         name: bi.name,
@@ -299,7 +301,8 @@ export default function ProductsPage() {
       status_note: '',
       bundle_items: [],
       commission_type: prev.commission_type || 'percent',
-      commission_value: prev.commission_value || ''
+      commission_value: prev.commission_value || '',
+      commission_base: prev.commission_base || 'sales'
     }));
     setSelectedBundleProductToAdd('');
     setBundleProductAddQty(1);
@@ -560,6 +563,7 @@ export default function ProductsPage() {
 
     const commType = ['percent', 'fixed', 'none'].includes(formData.commission_type) ? formData.commission_type : 'percent';
     const commValue = commType === 'none' ? 0 : (Number(formData.commission_value) || 0);
+    const commBase = ['sales', 'profit'].includes(formData.commission_base) ? formData.commission_base : 'sales';
 
     return {
       ...formData,
@@ -571,6 +575,7 @@ export default function ProductsPage() {
       wholesale_price: wholesaleP,
       commission_type: commType,
       commission_value: commValue,
+      commission_base: commBase,
       price_change_reason: formData.price_change_reason || (currentProduct ? 'تعديل بيانات المنتج' : 'إضافة منتج جديد')
     };
   };
@@ -1335,16 +1340,30 @@ export default function ProductsPage() {
                             <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border flex items-center gap-1 shadow-2xs ${
                               p.commission_type === 'fixed'
                                 ? 'bg-amber-50 text-amber-800 border-amber-300'
+                                : p.commission_base === 'profit'
+                                ? 'bg-indigo-50 text-indigo-800 border-indigo-300'
                                 : 'bg-emerald-50 text-emerald-800 border-emerald-300'
                             }`}>
                               <Award className="w-3 h-3 text-amber-600" />
-                              <span>{p.commission_value} {p.commission_type === 'fixed' ? 'ج.م' : '%'}</span>
-                            </span>
-                            {p.commission_type === 'percent' && p.unit_price > 0 && (
-                              <span className="text-[9px] font-mono text-slate-400 mt-0.5">
-                                (~{((Number(p.unit_price) * Number(p.commission_value)) / 100).toFixed(1)} ج.م)
+                              <span>
+                                {p.commission_value} {p.commission_type === 'fixed' ? 'ج.م' : '%'}
+                                {p.commission_type === 'percent' && (
+                                  <span className="text-[9px] mr-0.5 font-normal">
+                                    ({p.commission_base === 'profit' ? 'من المكسب' : 'من المبيعات'})
+                                  </span>
+                                )}
                               </span>
-                            )}
+                            </span>
+                            {p.commission_type === 'percent' && p.unit_price > 0 && (() => {
+                              const basis = p.commission_base === 'profit'
+                                ? Math.max(0, Number(p.unit_price) - Number(p.purchase_price || 0))
+                                : Number(p.unit_price);
+                              return (
+                                <span className="text-[9px] font-mono text-slate-400 mt-0.5">
+                                  (~{((basis * Number(p.commission_value)) / 100).toFixed(1)} ج.م)
+                                </span>
+                              );
+                            })()}
                           </div>
                         ) : (
                           <span className="text-slate-300 text-xs font-medium">بدون عمولة</span>
@@ -1982,7 +2001,7 @@ export default function ProductsPage() {
               </div>
               {formData.commission_type !== 'none' && Number(formData.commission_value || 0) > 0 && (
                 <span className="text-[11px] font-mono font-black text-amber-800 bg-amber-100/90 border border-amber-300 px-2 py-0.5 rounded-lg">
-                  {formData.commission_value} {formData.commission_type === 'fixed' ? 'ج.م' : '%'}
+                  {formData.commission_value} {formData.commission_type === 'fixed' ? 'ج.م' : (formData.commission_base === 'profit' ? '% من المكسب' : '% من المبيعات')}
                 </span>
               )}
             </div>
@@ -2024,13 +2043,46 @@ export default function ProductsPage() {
               </button>
             </div>
 
+            {/* Commission Calculation Base Selector (only for %) */}
+            {formData.commission_type === 'percent' && (
+              <div className="space-y-1">
+                <label className="block text-[11px] font-bold text-amber-900">احتساب نسبة العمولة من *</label>
+                <div className="grid grid-cols-2 gap-1.5 bg-white/80 p-1 rounded-xl border border-amber-200/70">
+                  <button
+                    type="button"
+                    onClick={() => setFormData({ ...formData, commission_base: 'sales' })}
+                    className={`py-1.5 px-2 rounded-lg text-[11px] font-bold transition-all cursor-pointer text-center ${
+                      (formData.commission_base || 'sales') === 'sales'
+                        ? 'bg-emerald-600 text-white shadow-xs'
+                        : 'text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    💰 من إجمالي المبيعات (سعر البيع)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFormData({ ...formData, commission_base: 'profit' })}
+                    className={`py-1.5 px-2 rounded-lg text-[11px] font-bold transition-all cursor-pointer text-center ${
+                      formData.commission_base === 'profit'
+                        ? 'bg-indigo-600 text-white shadow-xs'
+                        : 'text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    📈 من إجمالي المكسب (الربح)
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Commission Value Input & Live Preview */}
             {formData.commission_type !== 'none' && (
               <div className="space-y-2 pt-1">
                 <div>
                   <label className="block text-[11px] font-bold text-amber-900 mb-1">
                     {formData.commission_type === 'percent'
-                      ? 'نسبة العمولة من سعر البيع (%) *'
+                      ? (formData.commission_base === 'profit'
+                        ? 'نسبة العمولة من إجمالي المكسب (%) *'
+                        : 'نسبة العمولة من إجمالي المبيعات (%) *')
                       : 'مبلغ العمولة الثابت لكل قطعة / خدمة (ج.م) *'}
                   </label>
                   <div className="relative">
@@ -2050,23 +2102,29 @@ export default function ProductsPage() {
                 </div>
 
                 {/* Live Calculated Preview */}
-                <div className="p-2 bg-white/90 rounded-xl border border-amber-200 text-[11px] text-amber-950 flex items-center justify-between">
+                <div className="p-2 bg-white/90 rounded-xl border border-amber-200 text-[11px] text-amber-950 flex items-center justify-between flex-wrap gap-1">
                   <span className="font-bold flex items-center gap-1">
                     <Sparkles className="w-3.5 h-3.5 text-amber-500" />
                     <span>العمولة المحسوبة للموظف:</span>
                   </span>
                   <span className="font-mono font-black text-emerald-600">
-                    {formData.commission_type === 'percent' ? (
-                      <>
-                        {(
-                          (Number(formData.unit_price || 0) * Number(formData.commission_value || 0)) / 100
-                        ).toFixed(2)}{' '}
-                        ج.م{' '}
-                        <span className="text-[9px] text-slate-400 font-normal">
-                          (عند بيع بسعر {formData.unit_price || 0} ج.م)
-                        </span>
-                      </>
-                    ) : (
+                    {formData.commission_type === 'percent' ? (() => {
+                      const sellP = Number(formData.unit_price || 0);
+                      const costP = Number(currentProduct?.purchase_price || 0);
+                      const isProfit = formData.commission_base === 'profit';
+                      const basis = isProfit ? Math.max(0, sellP - costP) : sellP;
+                      const calc = (basis * Number(formData.commission_value || 0)) / 100;
+                      return (
+                        <>
+                          {calc.toFixed(2)} ج.م{' '}
+                          <span className="text-[9px] text-slate-500 font-normal">
+                            {isProfit
+                              ? `(من صافي ربح ${basis.toFixed(1)} ج.م = بيع ${sellP} - تكلفة ${costP})`
+                              : `(عند البيع بسعر ${sellP} ج.م)`}
+                          </span>
+                        </>
+                      );
+                    })() : (
                       <>
                         {Number(formData.commission_value || 0).toFixed(2)} ج.م{' '}
                         <span className="text-[9px] text-slate-400 font-normal">

@@ -3,6 +3,7 @@ const router = express.Router();
 const { db } = require('../config/db');
 const { verifyToken, requireAdminOrActionToken } = require('../middleware/auth');
 const { checkAndTriggerCustomerMilestone } = require('../utils/milestoneHelper');
+const { computeProductLineCommission } = require('../utils/productCommission');
 
 // Helper to calculate and record employee commissions based on employee settings
 async function calculateAndRecordEmployeeCommission({
@@ -36,19 +37,22 @@ async function calculateAndRecordEmployeeCommission({
         let totalItemComm = 0;
         const detailsList = [];
         for (const it of items) {
-          const p = await db.getAsync('SELECT id, name, unit_price, commission_type, commission_value FROM products WHERE id = ?', [it.product_id]);
+          const p = await db.getAsync(
+            'SELECT id, name, unit_price, purchase_price, commission_type, commission_value, commission_base FROM products WHERE id = ?',
+            [it.product_id]
+          );
           if (p && p.commission_value > 0 && p.commission_type !== 'none') {
             const qty = Number(it.quantity) || 1;
             const sellPrice = Number(it.unit_price !== undefined ? it.unit_price : (p.unit_price || 0));
-            let lineComm = 0;
-            if (p.commission_type === 'percent') {
-              lineComm = Math.round(((sellPrice * Number(p.commission_value)) / 100) * qty * 100) / 100;
-              detailsList.push(`${p.name} (${qty} × ${p.commission_value}% = ${lineComm} ج.م)`);
-            } else {
-              lineComm = Math.round((Number(p.commission_value) * qty) * 100) / 100;
-              detailsList.push(`${p.name} (${qty} × ${p.commission_value} ج.م = ${lineComm} ج.م)`);
+            const { amount: lineComm, detailText } = computeProductLineCommission({
+              product: p,
+              quantity: qty,
+              sellPrice
+            });
+            if (lineComm > 0) {
+              detailsList.push(detailText);
+              totalItemComm += lineComm;
             }
-            totalItemComm += lineComm;
           }
         }
 
@@ -198,13 +202,14 @@ async function calculateAndRecordEmployeeCommission({
         } else if (commType === 'item_commissions') {
           if (items && items.length > 0) {
             for (const it of items) {
-              const p = await db.getAsync('SELECT id, name, unit_price, item_type, commission_type, commission_value FROM products WHERE id = ?', [it.product_id]);
+              const p = await db.getAsync(
+                'SELECT id, name, unit_price, purchase_price, item_type, commission_type, commission_value, commission_base FROM products WHERE id = ?',
+                [it.product_id]
+              );
               if (p && p.item_type === 'service' && p.commission_value > 0 && p.commission_type !== 'none') {
                 const qty = Number(it.quantity) || 1;
                 const sellPrice = Number(it.unit_price !== undefined ? it.unit_price : (p.unit_price || 0));
-                let lineComm = p.commission_type === 'percent'
-                  ? Math.round(((sellPrice * Number(p.commission_value)) / 100) * qty * 100) / 100
-                  : Math.round((Number(p.commission_value) * qty) * 100) / 100;
+                const { amount: lineComm } = computeProductLineCommission({ product: p, quantity: qty, sellPrice });
                 commEarned += lineComm;
               }
             }

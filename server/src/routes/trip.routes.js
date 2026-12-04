@@ -9,6 +9,7 @@ const {
   resolveEffectiveShift
 } = require('../utils/shiftTime');
 const { getVehicleProductQty, adjustVehicleProductStock } = require('../utils/vehicleStock');
+const { computeProductLineCommission } = require('../utils/productCommission');
 
 // POST /api/trips/dispatch (Admin assigns custody and customers/orders and starts trip)
 router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
@@ -1339,19 +1340,19 @@ router.post('/:id/confirm', verifyToken, requireAdmin, async (req, res) => {
       if (r.commission_type === 'item_commissions') {
         try {
           const soldItems = await db.allAsync(`
-            SELECT ti.quantity_sold, p.unit_price, p.commission_type as p_comm_type, p.commission_value as p_comm_val
+            SELECT ti.quantity_sold, p.name, p.unit_price, p.purchase_price,
+                   p.commission_type as commission_type, p.commission_value as commission_value, p.commission_base as commission_base
             FROM trip_items ti
             JOIN products p ON p.id = ti.product_id
             WHERE ti.trip_id = ? AND ti.quantity_sold > 0
           `, [tripId]);
           for (const it of soldItems) {
-            if (it.p_comm_val > 0) {
-              if (it.p_comm_type === 'percent') {
-                commAmount += ((Number(it.unit_price) * Number(it.p_comm_val)) / 100) * Number(it.quantity_sold);
-              } else {
-                commAmount += Number(it.p_comm_val) * Number(it.quantity_sold);
-              }
-            }
+            const { amount } = computeProductLineCommission({
+              product: it,
+              quantity: it.quantity_sold,
+              sellPrice: it.unit_price
+            });
+            commAmount += amount;
           }
           commAmount = Math.round(commAmount * 100) / 100;
         } catch (commErr) {

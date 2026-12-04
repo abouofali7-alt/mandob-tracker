@@ -7,7 +7,7 @@ const bcrypt = require('bcryptjs');
 
 let db;
 
-const SCHEMA_VERSION = '2026.12.04.2';
+const SCHEMA_VERSION = '2026.12.04.3';
 
 const rawTursoUrl = process.env.TURSO_DATABASE_URL ? process.env.TURSO_DATABASE_URL.trim() : '';
 const rawTursoAuthToken = process.env.TURSO_AUTH_TOKEN ? process.env.TURSO_AUTH_TOKEN.trim() : '';
@@ -1935,6 +1935,9 @@ async function initDB() {
   } catch (e) {}
   try {
     await db.runAsync("ALTER TABLE purchase_items ADD COLUMN side_allocations_json TEXT;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN commission_base TEXT DEFAULT 'sales';");
   } catch (e) {}
 
   await db.runAsync(`
