@@ -59,6 +59,25 @@ router.get('/', verifyToken, async (req, res) => {
       }
     }
 
+    // Attach per-vehicle side warehouse stock breakdown for multi-vehicle transfers UI
+    try {
+      const vehStockRows = await db.allAsync(`
+        SELECT sws.product_id, sws.warehouse_id, sws.quantity, sw.name as vehicle_name, sw.plate_number
+        FROM side_warehouse_stock sws
+        JOIN side_warehouses sw ON sws.warehouse_id = sw.id
+        WHERE sws.quantity > 0
+        ORDER BY sw.id ASC
+      `);
+      const breakdownMap = {};
+      for (const r of vehStockRows) {
+        if (!breakdownMap[r.product_id]) breakdownMap[r.product_id] = [];
+        breakdownMap[r.product_id].push(r);
+      }
+      for (const p of products) {
+        p.vehicle_breakdown = breakdownMap[p.id] || [];
+      }
+    } catch (vbErr) {}
+
     res.json({ success: true, products });
   } catch (err) {
     console.error('Error in GET /api/products:', err);

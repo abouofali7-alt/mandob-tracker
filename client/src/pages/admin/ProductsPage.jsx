@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import JsBarcode from 'jsbarcode';
 import { api } from '../../services/api';
+import { useAuth } from '../../context/AuthContext';
 import Modal from '../../components/Modal';
 import StatusChangeModal from '../../components/StatusChangeModal';
 import ManagerActionModal from '../../components/ManagerActionModal';
@@ -14,11 +15,15 @@ import {
   AlertCircle, CheckCircle2, Wrench, Layers, Tag, Sparkles,
   FolderTree, Percent, DollarSign, Calendar, Eye, X, Clock, 
   ShieldCheck, ChevronDown, CornerDownLeft, GitBranch, ArrowRight, Building2, ArrowRightLeft, Boxes,
-  Barcode, ShoppingBag, Award
+  Barcode, ShoppingBag, Award, Truck, Send, ShieldAlert
 } from 'lucide-react';
 
 export default function ProductsPage() {
+  const { user } = useAuth();
+  const isAdmin = user?.role === 'admin';
+
   const [products, setProducts] = useState([]);
+  const [vehicles, setVehicles] = useState([]);
   const [categories, setCategories] = useState([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
@@ -41,10 +46,14 @@ export default function ProductsPage() {
 
   // Multi-Warehouse Transfer & Adjustment Modal State
   const [stockModalMode, setStockModalMode] = useState('transfer'); // 'transfer' | 'adjust'
-  const [transferDirection, setTransferDirection] = useState('side_to_main'); // 'side_to_main' | 'main_to_side'
+  const [transferDirection, setTransferDirection] = useState('side_to_main'); // 'side_to_main' | 'main_to_side' | 'side_to_side'
+  const [transferVehicleId, setTransferVehicleId] = useState('');
+  const [transferToVehicleId, setTransferToVehicleId] = useState('');
+  const [executeDirectTransfer, setExecuteDirectTransfer] = useState(true);
   const [transferQty, setTransferQty] = useState('');
   const [transferNotes, setTransferNotes] = useState('');
   const [adjustWarehouse, setAdjustWarehouse] = useState('main'); // 'main' | 'side'
+  const [adjustVehicleId, setAdjustVehicleId] = useState('');
   const [adjustReason, setAdjustReason] = useState('');
   const [stockSubmitting, setStockSubmitting] = useState(false);
 
@@ -150,12 +159,14 @@ export default function ProductsPage() {
   const loadData = async () => {
     try {
       setLoading(true);
-      const [prodRes, catRes] = await Promise.all([
+      const [prodRes, catRes, vehRes] = await Promise.all([
         api.getProducts(),
-        api.getCategories ? api.getCategories() : Promise.resolve({ success: false })
+        api.getCategories ? api.getCategories() : Promise.resolve({ success: false }),
+        api.getSideVehicles().catch(() => ({ success: false }))
       ]);
       if (prodRes.success) setProducts(prodRes.products || []);
       if (catRes.success) setCategories(catRes.categories || []);
+      if (vehRes.success) setVehicles(vehRes.vehicles || []);
     } catch (err) {
       console.error(err);
     } finally {
@@ -428,13 +439,23 @@ export default function ProductsPage() {
     }));
   };
 
-  const handleOpenStock = (product, defaultMode = 'transfer', defaultDirection = 'side_to_main') => {
+  const handleOpenStock = (product, defaultMode = 'transfer', defaultDirection = 'side_to_main', preferredVehicleId = '') => {
+    const breakdown = Array.isArray(product?.vehicle_breakdown) ? product.vehicle_breakdown : [];
+    const defaultVeh = preferredVehicleId
+      ? String(preferredVehicleId)
+      : (breakdown[0]?.warehouse_id ? String(breakdown[0].warehouse_id) : (vehicles[0]?.id ? String(vehicles[0].id) : ''));
+    const otherVeh = vehicles.find(v => String(v.id) !== defaultVeh)?.id;
+
     setCurrentProduct(product);
     setStockModalMode(defaultMode);
     setTransferDirection(defaultDirection);
+    setTransferVehicleId(defaultVeh);
+    setTransferToVehicleId(otherVeh ? String(otherVeh) : defaultVeh);
+    setExecuteDirectTransfer(isAdmin);
     setTransferQty('');
     setTransferNotes('');
     setAdjustWarehouse('main');
+    setAdjustVehicleId(defaultVeh);
     setStockAdjustment('');
     setAdjustReason('');
     setError('');
@@ -449,26 +470,56 @@ export default function ProductsPage() {
       setError('يرجى إدخال كمية صحيحة أكبر من صفر');
       return;
     }
+    if (vehicles.length > 0 && !transferVehicleId) {
+      setError('يرجى اختيار العربية / المخزن الجانبي المستهدف');
+      return;
+    }
+    if (transferDirection === 'side_to_side' && (!transferToVehicleId || transferToVehicleId === transferVehicleId)) {
+      setError('يرجى اختيار عربية مستلمة مختلفة عن العربية المحول منها');
+      return;
+    }
 
-    const fromWh = transferDirection === 'side_to_main' ? 'side' : 'main';
+    const fromWh = transferDirection === 'main_to_side' ? 'main' : 'side';
     const toWh = transferDirection === 'side_to_main' ? 'main' : 'side';
+
+    const payload = {
+      product_id: currentProduct.id,
+      from_warehouse: fromWh,
+      to_warehouse: toWh,
+      side_warehouse_id: transferVehicleId ? Number(transferVehicleId) : null,
+      to_side_warehouse_id: transferDirection === 'side_to_side'
+        ? Number(transferToVehicleId)
+        : (transferVehicleId ? Number(transferVehicleId) : null),
+      quantity: qty,
+      notes: transferNotes || (
+        transferDirection === 'side_to_main'
+          ? 'طلب كمية من العربية إلى المقر الرئيسي'
+          : transferDirection === 'side_to_side'
+          ? 'تحويل مباشر بين العربيات'
+          : 'تحويل فائض من المقر الرئيسي إلى العربية'
+      )
+    };
 
     setStockSubmitting(true);
     try {
-      const res = await api.requestStock({
-        product_id: currentProduct.id,
-        from_warehouse: fromWh,
-        to_warehouse: toWh,
-        quantity: qty,
-        notes: transferNotes || (transferDirection === 'side_to_main' ? 'طلب كمية من المخزن الجانبي للمقر الرئيسي' : 'تحويل فائض للمخزن الجانبي')
-      });
-
-      if (res.success) {
-        setIsStockModalOpen(false);
-        alert(`تم إرسال طلب صرف الكمية بنجاح إلى أمين المخازن للموافقة والصرف ⏳\nرقم الطلب: ${res.request?.request_number || ''}`);
-        loadData();
+      if (isAdmin && executeDirectTransfer) {
+        const res = await api.transferStock(payload);
+        if (res.success) {
+          setIsStockModalOpen(false);
+          alert(`✅ ${res.message}`);
+          loadData();
+        } else {
+          setError(res.message || 'فشل في تنفيذ التحويل');
+        }
       } else {
-        setError(res.message || 'فشل في إرسال طلب الصرف');
+        const res = await api.requestStock(payload);
+        if (res.success) {
+          setIsStockModalOpen(false);
+          alert(`تم إرسال طلب صرف الكمية بنجاح إلى أمين المخازن للموافقة والصرف ⏳\nرقم الطلب: ${res.request?.request_number || ''}`);
+          loadData();
+        } else {
+          setError(res.message || 'فشل في إرسال طلب الصرف');
+        }
       }
     } catch (err) {
       setError(err.message || 'حدث خطأ في الاتصال');
@@ -703,6 +754,7 @@ export default function ProductsPage() {
       const res = await api.adjustWarehouseStock({
         product_id: currentProduct.id,
         warehouse: adjustWarehouse,
+        side_warehouse_id: adjustWarehouse === 'side' && adjustVehicleId ? Number(adjustVehicleId) : null,
         adjustment: adj,
         reason: adjustReason || 'تسوية يدوية من لوحة الإدارة'
       });
@@ -1378,14 +1430,30 @@ export default function ProductsPage() {
                               </button>
                             </div>
                             {Number(p.side_stock_quantity) > 0 && (
-                              <button
-                                onClick={() => handleOpenStock(p, 'transfer', 'side_to_main')}
-                                className="text-[10px] font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 px-2 py-0.5 rounded-md flex items-center gap-1 font-mono transition-colors cursor-pointer"
-                                title="اضغط لتحويل كمية من المخزن الجانبي للمقر الرئيسي"
-                              >
-                                <span>🏬 مخزن: {p.side_stock_quantity}</span>
-                                <ArrowRight className="w-2.5 h-2.5 rotate-180" />
-                              </button>
+                              <div className="flex flex-wrap items-center justify-center gap-1">
+                                {(p.vehicle_breakdown && p.vehicle_breakdown.length > 0) ? (
+                                  p.vehicle_breakdown.map(vb => (
+                                    <button
+                                      key={vb.warehouse_id}
+                                      onClick={() => handleOpenStock(p, 'transfer', 'side_to_main', String(vb.warehouse_id))}
+                                      className="text-[10px] font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 px-2 py-0.5 rounded-md flex items-center gap-1 font-mono transition-colors cursor-pointer border border-indigo-200/70"
+                                      title={`اضغط لتحويل كمية من ${vb.vehicle_name}`}
+                                    >
+                                      <span>🚐 {vb.vehicle_name}: {vb.quantity}</span>
+                                      <ArrowRight className="w-2.5 h-2.5 rotate-180" />
+                                    </button>
+                                  ))
+                                ) : (
+                                  <button
+                                    onClick={() => handleOpenStock(p, 'transfer', 'side_to_main')}
+                                    className="text-[10px] font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 px-2 py-0.5 rounded-md flex items-center gap-1 font-mono transition-colors cursor-pointer"
+                                    title="اضغط لتحويل كمية من المخزن الجانبي للمقر الرئيسي"
+                                  >
+                                    <span>🏬 مخزن: {p.side_stock_quantity}</span>
+                                    <ArrowRight className="w-2.5 h-2.5 rotate-180" />
+                                  </button>
+                                )}
+                              </div>
                             )}
                           </div>
                         )}
@@ -2589,19 +2657,37 @@ export default function ProductsPage() {
       >
         <div className="space-y-4 text-xs">
           {/* Product Current Stock Overview */}
-          <div className="p-3 bg-slate-50 border border-slate-200 rounded-2xl grid grid-cols-2 gap-2 text-center">
-            <div className="bg-white p-2 rounded-xl border border-blue-100">
-              <span className="text-[11px] text-slate-500 font-bold block">🏢 المقر الرئيسي (للبيع):</span>
-              <span className="text-base font-black font-mono text-blue-700">
-                {currentProduct?.stock_quantity} {currentProduct?.unit}
-              </span>
+          <div className="p-3 bg-slate-50 border border-slate-200 rounded-2xl space-y-2 text-center">
+            <div className="grid grid-cols-2 gap-2">
+              <div className="bg-white p-2 rounded-xl border border-blue-100">
+                <span className="text-[11px] text-slate-500 font-bold block">🏢 المقر الرئيسي (للبيع):</span>
+                <span className="text-base font-black font-mono text-blue-700">
+                  {currentProduct?.stock_quantity} {currentProduct?.unit}
+                </span>
+              </div>
+              <div className="bg-white p-2 rounded-xl border border-indigo-100">
+                <span className="text-[11px] text-slate-500 font-bold block">
+                  {stockModalMode === 'transfer' && transferVehicleId
+                    ? `🚐 ${vehicles.find(v => String(v.id) === String(transferVehicleId))?.name || 'العربية المختارة'}:`
+                    : '🚐 إجمالي العربيات (الجانبي):'}
+                </span>
+                <span className="text-base font-black font-mono text-indigo-700">
+                  {stockModalMode === 'transfer' && transferVehicleId
+                    ? ((currentProduct?.vehicle_breakdown || []).find(b => String(b.warehouse_id) === String(transferVehicleId))?.quantity || 0)
+                    : (currentProduct?.side_stock_quantity || 0)}{' '}
+                  {currentProduct?.unit}
+                </span>
+              </div>
             </div>
-            <div className="bg-white p-2 rounded-xl border border-indigo-100">
-              <span className="text-[11px] text-slate-500 font-bold block">🏬 المخزن الجانبي (احتياطي):</span>
-              <span className="text-base font-black font-mono text-indigo-700">
-                {currentProduct?.side_stock_quantity || 0} {currentProduct?.unit}
-              </span>
-            </div>
+            {Array.isArray(currentProduct?.vehicle_breakdown) && currentProduct.vehicle_breakdown.length > 0 && (
+              <div className="flex flex-wrap items-center justify-center gap-1 pt-1">
+                {currentProduct.vehicle_breakdown.map(vb => (
+                  <span key={vb.warehouse_id} className="text-[10px] bg-white border border-indigo-200 text-indigo-800 px-2 py-0.5 rounded-lg font-bold">
+                    🚐 {vb.vehicle_name}: {vb.quantity}
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* Mode Tabs */}
@@ -2639,7 +2725,13 @@ export default function ProductsPage() {
           )}
 
           {/* MODE 1: STOCK TRANSFER */}
-          {stockModalMode === 'transfer' && (
+          {stockModalMode === 'transfer' && (() => {
+            const selectedVehStock = (currentProduct?.vehicle_breakdown || []).find(b => String(b.warehouse_id) === String(transferVehicleId))?.quantity || 0;
+            const maxQty = transferDirection === 'main_to_side'
+              ? (currentProduct?.stock_quantity || 0)
+              : selectedVehStock;
+
+            return (
             <form onSubmit={handleExecuteStockTransfer} className="space-y-3">
               <div>
                 <label className="block text-[11px] font-bold text-slate-700 mb-1.5">اتجاه التحويل *</label>
@@ -2657,10 +2749,10 @@ export default function ProductsPage() {
                         onChange={() => setTransferDirection('side_to_main')}
                         className="text-blue-600"
                       />
-                      <span className="font-bold text-slate-800">📥 طلب بضاعة من المخزن الجانبي إلى المقر الرئيسي</span>
+                      <span className="font-bold text-slate-800">📥 جاي من العربية إلى المقر الرئيسي</span>
                     </div>
                     <span className="text-[10px] font-mono text-indigo-700 font-bold bg-indigo-50 px-2 py-0.5 rounded">
-                      متاح: {currentProduct?.side_stock_quantity || 0}
+                      متاح: {selectedVehStock}
                     </span>
                   </label>
 
@@ -2677,21 +2769,87 @@ export default function ProductsPage() {
                         onChange={() => setTransferDirection('main_to_side')}
                         className="text-indigo-600"
                       />
-                      <span className="font-bold text-slate-800">📤 تحويل فائض من المقر الرئيسي إلى المخزن الجانبي</span>
+                      <span className="font-bold text-slate-800">📤 رايح من المقر الرئيسي إلى العربية</span>
                     </div>
                     <span className="text-[10px] font-mono text-blue-700 font-bold bg-blue-50 px-2 py-0.5 rounded">
                       متاح: {currentProduct?.stock_quantity || 0}
                     </span>
                   </label>
+
+                  {vehicles.length > 1 && (
+                    <label className={`p-2.5 rounded-xl border flex items-center justify-between cursor-pointer transition-all ${
+                      transferDirection === 'side_to_side'
+                        ? 'border-emerald-500 bg-emerald-50/60 ring-2 ring-emerald-200'
+                        : 'border-slate-200 hover:bg-slate-50'
+                    }`}>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="radio"
+                          name="transferDir"
+                          checked={transferDirection === 'side_to_side'}
+                          onChange={() => setTransferDirection('side_to_side')}
+                          className="text-emerald-600"
+                        />
+                        <span className="font-bold text-slate-800">🚐 تحويل مباشر من عربية إلى عربية أخرى</span>
+                      </div>
+                    </label>
+                  )}
                 </div>
               </div>
+
+              {/* Vehicle Selectors */}
+              {vehicles.length > 0 && (
+                <div className={transferDirection === 'side_to_side' ? 'grid grid-cols-2 gap-2' : ''}>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      {transferDirection === 'main_to_side' ? 'العربية المستلمة *' : 'من عربية *'}
+                    </label>
+                    <select
+                      value={transferVehicleId}
+                      onChange={(e) => setTransferVehicleId(e.target.value)}
+                      required
+                      className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-800"
+                    >
+                      {vehicles.map(v => {
+                        const vb = (currentProduct?.vehicle_breakdown || []).find(b => String(b.warehouse_id) === String(v.id));
+                        return (
+                          <option key={v.id} value={v.id}>
+                            🚐 {v.name} (متاح: {vb ? vb.quantity : 0})
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </div>
+
+                  {transferDirection === 'side_to_side' && (
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-700 mb-1">إلى عربية *</label>
+                      <select
+                        value={transferToVehicleId}
+                        onChange={(e) => setTransferToVehicleId(e.target.value)}
+                        required
+                        className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-800"
+                      >
+                        {vehicles.filter(v => String(v.id) !== String(transferVehicleId)).map(v => {
+                          const vb = (currentProduct?.vehicle_breakdown || []).find(b => String(b.warehouse_id) === String(v.id));
+                          return (
+                            <option key={v.id} value={v.id}>
+                              🚐 {v.name} (الحالي: {vb ? vb.quantity : 0})
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div>
                 <label className="block text-[11px] font-bold text-slate-700 mb-1">الكمية المراد نقلها *</label>
                 <input
                   type="number"
                   min="1"
-                  max={transferDirection === 'side_to_main' ? (currentProduct?.side_stock_quantity || 0) : (currentProduct?.stock_quantity || 0)}
+                  max={maxQty}
                   required
                   placeholder="أدخل عدد القطع المراد تحويلها..."
                   value={transferQty}
@@ -2711,6 +2869,23 @@ export default function ProductsPage() {
                 />
               </div>
 
+              {isAdmin ? (
+                <label className="p-2.5 bg-emerald-50 border border-emerald-200 rounded-xl text-[11px] text-emerald-900 flex items-center justify-between gap-2 cursor-pointer">
+                  <span className="font-bold">⚡ تنفيذ التحويل ونقل الرصيد فوراً (بدون انتظار أمين المخزن)</span>
+                  <input
+                    type="checkbox"
+                    checked={executeDirectTransfer}
+                    onChange={(e) => setExecuteDirectTransfer(e.target.checked)}
+                    className="w-4 h-4 text-emerald-600 rounded"
+                  />
+                </label>
+              ) : (
+                <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-xl text-[11px] text-amber-800 flex items-center gap-2">
+                  <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0" />
+                  <span>سيتم إرسال طلب صرف معلق لأمين المخازن، ولن تتغير الأرصدة إلا بعد اعتماده وصرفه.</span>
+                </div>
+              )}
+
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
@@ -2722,13 +2897,21 @@ export default function ProductsPage() {
                 <button
                   type="submit"
                   disabled={stockSubmitting}
-                  className="px-5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-bold shadow-md cursor-pointer disabled:opacity-50"
+                  className={`px-5 py-2 text-white rounded-xl font-bold shadow-md cursor-pointer disabled:opacity-50 flex items-center gap-1.5 ${
+                    isAdmin && executeDirectTransfer ? 'bg-indigo-600 hover:bg-indigo-700' : 'bg-amber-600 hover:bg-amber-700'
+                  }`}
                 >
-                  {stockSubmitting ? 'جاري التحويل...' : 'تأكيد تحويل البضاعة'}
+                  <Send className="w-3.5 h-3.5" />
+                  <span>
+                    {stockSubmitting
+                      ? 'جاري التنفيذ...'
+                      : (isAdmin && executeDirectTransfer ? 'تأكيد ونقل الكمية فوراً ✓' : 'إرسال طلب الصرف لأمين المخازن ⏳')}
+                  </span>
                 </button>
               </div>
             </form>
-          )}
+            );
+          })()}
 
           {/* MODE 2: DIRECT MANUAL ADJUSTMENT */}
           {stockModalMode === 'adjust' && (
@@ -2756,10 +2939,31 @@ export default function ProductsPage() {
                         : 'border-slate-200 bg-slate-50 text-slate-600'
                     }`}
                   >
-                    🏬 المخزن الجانبي
+                    🚐 مخزن جانبي (عربية)
                   </button>
                 </div>
               </div>
+
+              {adjustWarehouse === 'side' && vehicles.length > 0 && (
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">اختر العربية المستهدفة *</label>
+                  <select
+                    value={adjustVehicleId}
+                    onChange={(e) => setAdjustVehicleId(e.target.value)}
+                    required
+                    className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-800"
+                  >
+                    {vehicles.map(v => {
+                      const vb = (currentProduct?.vehicle_breakdown || []).find(b => String(b.warehouse_id) === String(v.id));
+                      return (
+                        <option key={v.id} value={v.id}>
+                          🚐 {v.name} (الحالي: {vb ? vb.quantity : 0})
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+              )}
 
               <div>
                 <label className="block text-[11px] font-bold text-slate-700 mb-1">
