@@ -112,15 +112,34 @@ router.get('/summary', verifyToken, requireAdmin, async (req, res) => {
     // 7.2 Stock Transfer Requests (Pending)
     let stockRequests = [];
     try {
-      stockRequests = await db.allAsync(`
+      const rawStockRequests = await db.allAsync(`
         SELECT sr.*, p.name as product_name, p.code as product_code, p.unit,
-               COALESCE(u.name, 'موظف') as requester_name
+               COALESCE(u.name, 'موظف') as requester_name,
+               sw1.name as side_vehicle_name,
+               sw2.name as to_side_vehicle_name
         FROM stock_requests sr
         JOIN products p ON sr.product_id = p.id
         LEFT JOIN users u ON sr.requested_by_user_id = u.id
+        LEFT JOIN side_warehouses sw1 ON sr.side_warehouse_id = sw1.id
+        LEFT JOIN side_warehouses sw2 ON sr.to_side_warehouse_id = sw2.id
         WHERE sr.status = 'pending'
         ORDER BY sr.id DESC
       `);
+      stockRequests = rawStockRequests.map((sr) => {
+        const fromLabel = sr.from_warehouse === 'main' ? 'المقر الرئيسي' : (sr.side_vehicle_name || 'المخزن الجانبي');
+        const toLabel = sr.to_warehouse === 'main'
+          ? 'المقر الرئيسي'
+          : (sr.to_side_vehicle_name || (sr.from_warehouse !== 'side' ? sr.side_vehicle_name : null) || 'المخزن الجانبي');
+        const directionType =
+          sr.from_warehouse === 'main' && sr.to_warehouse === 'side' ? 'outgoing_to_side' :
+          sr.from_warehouse === 'side' && sr.to_warehouse === 'main' ? 'incoming_to_main' : 'between_vehicles';
+        return {
+          ...sr,
+          from_label: fromLabel,
+          to_label: toLabel,
+          direction_type: directionType
+        };
+      });
     } catch (e) {}
 
     // 8. Active Reserved Offers (Awaiting final payment and invoice)

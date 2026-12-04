@@ -229,13 +229,51 @@ export default function SideWarehousePage() {
     }
   };
 
+  const getRouteDisplayMeta = (row) => {
+    const fromLabel =
+      row.from_label ||
+      (row.from_warehouse === 'main'
+        ? 'المقر الرئيسي'
+        : row.from_warehouse === 'side'
+        ? (row.side_vehicle_name || 'المخزن الجانبي')
+        : row.from_warehouse === 'supplier'
+        ? 'المورد'
+        : row.from_warehouse || '-');
+
+    const toLabel =
+      row.to_label ||
+      (row.to_warehouse === 'main'
+        ? 'المقر الرئيسي'
+        : row.to_warehouse === 'side'
+        ? (row.to_side_vehicle_name || (row.from_warehouse !== 'side' ? row.side_vehicle_name : null) || 'المخزن الجانبي')
+        : row.to_warehouse || '-');
+
+    const isOutgoingToSide = row.from_warehouse === 'main' && row.to_warehouse === 'side';
+    const isIncomingToMain = row.from_warehouse === 'side' && row.to_warehouse === 'main';
+    const isBetweenVehicles = row.from_warehouse === 'side' && row.to_warehouse === 'side';
+
+    let badge = { text: '🔄 حركة مخزن', cls: 'bg-slate-100 text-slate-700 border-slate-200' };
+    if (isOutgoingToSide) {
+      badge = { text: '📤 رايح / صرف من المقر إلى العربية', cls: 'bg-indigo-100 text-indigo-800 border-indigo-200' };
+    } else if (isIncomingToMain) {
+      badge = { text: '📥 جاي / وارد من العربية إلى المقر', cls: 'bg-emerald-100 text-emerald-800 border-emerald-200' };
+    } else if (isBetweenVehicles) {
+      badge = { text: '🚐 نقل بين عربيات', cls: 'bg-amber-100 text-amber-800 border-amber-200' };
+    } else if (row.from_warehouse === 'supplier') {
+      badge = { text: '📦 توريد مشتريات', cls: 'bg-blue-100 text-blue-800 border-blue-200' };
+    }
+
+    return { fromLabel, toLabel, badge };
+  };
+
   const handleOpenTransfer = (product, direction = 'side_to_main') => {
+    const targetProduct = product || products[0] || null;
     const defaultVeh = selectedVehicleId !== 'all'
       ? String(selectedVehicleId)
       : (vehicles[0]?.id ? String(vehicles[0].id) : '');
     const otherVeh = vehicles.find(v => String(v.id) !== defaultVeh)?.id;
 
-    setSelectedProduct(product);
+    setSelectedProduct(targetProduct);
     setTransferDirection(direction);
     setTransferVehicleId(defaultVeh);
     setTransferToVehicleId(otherVeh ? String(otherVeh) : defaultVeh);
@@ -249,6 +287,10 @@ export default function SideWarehousePage() {
   const handleExecuteTransfer = async (e) => {
     e.preventDefault();
     setTransferError('');
+    if (!selectedProduct) {
+      setTransferError('يرجى اختيار الصنف المراد نقله');
+      return;
+    }
     const qty = Number(transferQty);
     if (!qty || qty <= 0) {
       setTransferError('يرجى تحديد كمية صحيحة أكبر من صفر');
@@ -304,14 +346,19 @@ export default function SideWarehousePage() {
     }
   };
 
-  const handleRespondStockRequest = async (requestId, action) => {
+  const handleRespondStockRequest = async (reqObj, action) => {
+    const requestId = typeof reqObj === 'object' ? reqObj.id : reqObj;
+    const routeMeta = typeof reqObj === 'object' ? getRouteDisplayMeta(reqObj) : null;
     let notes = '';
     if (action === 'reject') {
       const reason = window.prompt('يرجى إدخال سبب رفض طلب الصرف (اختياري):');
       if (reason === null) return;
       notes = reason.trim();
     } else {
-      if (!window.confirm('هل أنت متأكد من الموافقة على صرف هذه الكمية وتحويلها للمقر الآن؟')) {
+      const routeMsg = routeMeta
+        ? `\nالاتجاه: ${routeMeta.badge.text}\nمن: ${routeMeta.fromLabel} ➔ إلى: ${routeMeta.toLabel}`
+        : '';
+      if (!window.confirm(`هل أنت متأكد من الموافقة على صرف الكمية (${reqObj.quantity || ''} ${reqObj.unit || ''}) للصنف "${reqObj.product_name || ''}"؟${routeMsg}`)) {
         return;
       }
     }
@@ -819,14 +866,24 @@ export default function SideWarehousePage() {
       {/* 4.5 Stock Requests & Storekeeper Approvals (When activeTab === 'requests') */}
       {activeTab === 'requests' && (
         <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-xs">
-          <div className="p-4 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+          <div className="p-4 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
             <h3 className="font-bold text-slate-800 text-sm flex items-center gap-2">
               <ShieldAlert className="w-4 h-4 text-amber-600" />
               <span>طلبات صرف وتحويل البضاعة بين المخازن (موافقات أمين المخازن)</span>
             </h3>
-            <span className="text-xs text-slate-500 font-mono">
-              إجمالي: {filteredRequests.length} طلب
-            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => handleOpenTransfer(null, 'main_to_side')}
+                className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer shadow-xs"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>طلب تحويل جديد</span>
+              </button>
+              <span className="text-xs text-slate-500 font-mono">
+                إجمالي: {filteredRequests.length} طلب
+              </span>
+            </div>
           </div>
 
           {filteredRequests.length === 0 ? (
@@ -853,7 +910,9 @@ export default function SideWarehousePage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {filteredRequests.map((r) => (
+                  {filteredRequests.map((r) => {
+                    const meta = getRouteDisplayMeta(r);
+                    return (
                     <tr key={r.id} className="hover:bg-slate-50/70 transition-colors">
                       <td className="py-3 px-4 font-mono font-bold text-indigo-700">
                         <div>{r.request_number}</div>
@@ -872,11 +931,16 @@ export default function SideWarehousePage() {
                         {r.quantity} {r.unit}
                       </td>
                       <td className="py-3 px-4 text-center">
-                        <span className="px-2 py-0.5 bg-slate-100 rounded-md text-[11px] font-bold text-slate-700">
-                          {r.from_warehouse === 'side' ? `🚐 ${r.side_vehicle_name || 'المخزن الجانبي'}` : '🏢 المقر الرئيسي'}
-                          {' ➔ '}
-                          {r.to_warehouse === 'main' ? '🏢 المقر الرئيسي' : `🚐 ${r.side_vehicle_name || 'المخزن الجانبي'}`}
-                        </span>
+                        <div className="inline-flex flex-col items-center gap-1">
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-black border ${meta.badge.cls}`}>
+                            {meta.badge.text}
+                          </span>
+                          <span className="px-2 py-0.5 bg-slate-100 rounded-md text-[11px] font-bold text-slate-700">
+                            {r.from_warehouse === 'main' ? '🏢 ' : '🚐 '}{meta.fromLabel}
+                            {' ➔ '}
+                            {r.to_warehouse === 'main' ? '🏢 ' : '🚐 '}{meta.toLabel}
+                          </span>
+                        </div>
                       </td>
                       <td className="py-3 px-4">
                         <div className="font-bold text-slate-700">{r.requester_name || 'مسؤول المخزون'}</div>
@@ -905,9 +969,9 @@ export default function SideWarehousePage() {
                             <button
                               type="button"
                               disabled={actionSubmitting}
-                              onClick={() => handleRespondStockRequest(r.id, 'approve')}
+                              onClick={() => handleRespondStockRequest(r, 'approve')}
                               className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold flex items-center gap-1 shadow-xs cursor-pointer transition-colors disabled:opacity-50"
-                              title="اعتماد وصرف الكمية وتحويلها للمقر فوراً"
+                              title={`اعتماد وصرف: ${meta.fromLabel} ➔ ${meta.toLabel}`}
                             >
                               <Check className="w-3.5 h-3.5" />
                               <span>موافقة وصرف</span>
@@ -915,7 +979,7 @@ export default function SideWarehousePage() {
                             <button
                               type="button"
                               disabled={actionSubmitting}
-                              onClick={() => handleRespondStockRequest(r.id, 'reject')}
+                              onClick={() => handleRespondStockRequest(r, 'reject')}
                               className="px-2.5 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-50"
                               title="رفض طلب الصرف"
                             >
@@ -933,7 +997,8 @@ export default function SideWarehousePage() {
                         )}
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -972,7 +1037,9 @@ export default function SideWarehousePage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {transfers.map((t) => (
+                  {transfers.map((t) => {
+                    const meta = getRouteDisplayMeta(t);
+                    return (
                     <tr key={t.id} className="hover:bg-slate-50/70">
                       <td className="py-3 px-4 font-mono font-bold text-indigo-700">
                         {t.transfer_number}
@@ -985,28 +1052,27 @@ export default function SideWarehousePage() {
                         {t.quantity} {t.unit}
                       </td>
                       <td className="py-3 px-4 text-center">
-                        <span className="px-2 py-0.5 bg-slate-100 rounded-md text-[11px] font-bold text-slate-700">
-                          {t.from_warehouse === 'side'
-                            ? `🚐 ${t.side_vehicle_name || 'عربية / جانبى'}`
-                            : t.from_warehouse === 'main'
-                            ? '🏢 المقر الرئيسي'
-                            : t.from_warehouse}
-                          {' ➔ '}
-                          {t.to_warehouse === 'main'
-                            ? '🏢 المقر الرئيسي'
-                            : t.to_warehouse === 'side'
-                            ? `🚐 ${t.to_side_vehicle_name || (t.from_warehouse !== 'side' ? t.side_vehicle_name : null) || 'عربية / جانبى'}`
-                            : t.to_warehouse}
-                        </span>
+                        <div className="inline-flex flex-col items-center gap-1">
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-black border ${meta.badge.cls}`}>
+                            {meta.badge.text}
+                          </span>
+                          <span className="px-2 py-0.5 bg-slate-100 rounded-md text-[11px] font-bold text-slate-700">
+                            {t.from_warehouse === 'main' ? '🏢 ' : t.from_warehouse === 'side' ? '🚐 ' : ''}{meta.fromLabel}
+                            {' ➔ '}
+                            {t.to_warehouse === 'main' ? '🏢 ' : t.to_warehouse === 'side' ? '🚐 ' : ''}{meta.toLabel}
+                          </span>
+                        </div>
                       </td>
                       <td className="py-3 px-4 text-center">
                         <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
                           t.transfer_type === 'transfer' ? 'bg-blue-50 text-blue-700' :
+                          t.transfer_type === 'stock_request_approved' ? 'bg-indigo-50 text-indigo-700' :
                           t.transfer_type === 'purchase_split' ? 'bg-emerald-50 text-emerald-700' :
                           t.transfer_type === 'settlement' ? 'bg-amber-50 text-amber-700' :
                           'bg-slate-100 text-slate-600'
                         }`}>
                           {t.transfer_type === 'transfer' ? 'تحويل بين مخازن' :
+                           t.transfer_type === 'stock_request_approved' ? 'صرف بطلب معتمد' :
                            t.transfer_type === 'purchase_split' ? 'توريد مشتريات' :
                            t.transfer_type === 'settlement' ? 'تسوية جرد' : 'تعديل رصيد'}
                         </span>
@@ -1019,7 +1085,8 @@ export default function SideWarehousePage() {
                         <div>{t.created_at ? new Date(t.created_at).toLocaleString('ar-EG') : '-'}</div>
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -1040,6 +1107,27 @@ export default function SideWarehousePage() {
               {transferError}
             </div>
           )}
+
+          {/* Product Selector (allows choosing or switching product directly inside modal) */}
+          <div>
+            <label className="block text-[11px] font-bold text-slate-700 mb-1">الصنف المطلوب تحويله *</label>
+            <select
+              value={selectedProduct?.id || ''}
+              onChange={(e) => {
+                const prod = products.find(p => String(p.id) === String(e.target.value)) || null;
+                setSelectedProduct(prod);
+              }}
+              required
+              className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-800"
+            >
+              <option value="">-- اختر الصنف --</option>
+              {products.map(p => (
+                <option key={p.id} value={p.id}>
+                  {p.name} ({p.code}) — المقر: {p.stock_quantity} | الجانبي: {p.side_stock_quantity || 0}
+                </option>
+              ))}
+            </select>
+          </div>
 
           {/* Current Stock Preview */}
           <div className="p-3 bg-slate-50 border border-slate-200 rounded-2xl grid grid-cols-2 gap-2 text-center">

@@ -10,13 +10,16 @@ import {
   ShoppingBag, Plus, Search, Printer, Calendar, DollarSign, 
   Tag, Package, Building2, CheckCircle2, Clock, AlertCircle, 
   Trash2, X, RefreshCw, FileText, Camera, QrCode, Layers, ArrowRight, MapPin,
-  AlertTriangle, ShieldAlert, Check
+  AlertTriangle, ShieldAlert, Check, Truck
 } from 'lucide-react';
+
+const parseSerialsText = (txt) => (txt ? String(txt).split(/[\n,]+/).map(s => s.trim()).filter(Boolean) : []);
 
 export default function PurchasesPage() {
   const [purchases, setPurchases] = useState([]);
   const [suppliers, setSuppliers] = useState([]);
   const [products, setProducts] = useState([]);
+  const [vehicles, setVehicles] = useState([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const debouncedSearch = useDebounce(search, 300);
@@ -31,7 +34,7 @@ export default function PurchasesPage() {
   const [loadingDetails, setLoadingDetails] = useState(false);
   const [isScannerOpen, setIsScannerOpen] = useState(false);
   const [activeScanItemIndex, setActiveScanItemIndex] = useState(null);
-  const [scanTargetWarehouse, setScanTargetWarehouse] = useState('main'); // 'main' | 'side'
+  const [scanTarget, setScanTarget] = useState({ type: 'main', vehicleId: '' }); // { type: 'main' | 'vehicle', vehicleId }
 
   // New Purchase Form State
   const [formSupplierId, setFormSupplierId] = useState('');
@@ -40,7 +43,7 @@ export default function PurchasesPage() {
   const [formNotes, setFormNotes] = useState('');
   const [formSupplierLocationId, setFormSupplierLocationId] = useState('');
   const [formItems, setFormItems] = useState([
-    { product_id: '', quantity: 1, unit_cost: '', main_quantity: 1, side_quantity: 0, track_serials: false, main_serials_text: '', side_serials_text: '', serials_text: '' }
+    { product_id: '', quantity: 1, unit_cost: '', main_quantity: 1, side_allocations: [], track_serials: false, main_serials_text: '', serials_text: '' }
   ]);
   const [formError, setFormError] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -56,14 +59,16 @@ export default function PurchasesPage() {
   const loadData = async () => {
     setLoading(true);
     try {
-      const [purRes, suppRes, prodRes] = await Promise.all([
+      const [purRes, suppRes, prodRes, vehRes] = await Promise.all([
         api.getPurchases(),
         api.getSuppliers(),
-        api.getProducts()
+        api.getProducts(),
+        api.getSideVehicles().catch(() => ({ success: false }))
       ]);
       if (purRes.success) setPurchases(purRes.purchases || []);
       if (suppRes.success) setSuppliers(suppRes.suppliers || []);
       if (prodRes.success) setProducts(prodRes.products || []);
+      if (vehRes.success) setVehicles(vehRes.vehicles || []);
     } catch (err) {
       console.error('Error loading purchases data:', err);
     } finally {
@@ -75,18 +80,33 @@ export default function PurchasesPage() {
     loadData();
   }, []);
 
+  const extractItemSerials = (it) => {
+    const main = parseSerialsText(it.main_serials_text);
+    const allocLists = (Array.isArray(it.side_allocations) ? it.side_allocations : []).map(a => ({
+      vehicle_id: a.vehicle_id,
+      quantity: Number(a.quantity) || 0,
+      list: parseSerialsText(a.serials_text)
+    }));
+    const sideAll = allocLists.flatMap(a => a.list);
+    if (main.length > 0 || sideAll.length > 0) {
+      return { main, allocLists, sideAll, all: [...main, ...sideAll], hasExplicit: true };
+    }
+    const fallback = parseSerialsText(it.serials_text);
+    return { main: fallback, allocLists, sideAll: [], all: fallback, hasExplicit: false };
+  };
+
   // Real-time duplicate serials calculation across formItems
   const duplicateSerialsSummary = useMemo(() => {
     const serialOccurrences = new Map(); // serial -> array of { itemIndex, warehouse, productName }
     formItems.forEach((it, idx) => {
       const prod = products.find(p => String(p.id) === String(it.product_id));
       const prodName = prod?.name || `البند ${idx + 1}`;
-      
-      const m = (it.main_serials_text || '').split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
-      const s = (it.side_serials_text || '').split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
-      const f = (it.serials_text || '').split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
-      const combined = (m.length > 0 || s.length > 0)
-        ? [...m.map(x => ({ serial: x, wh: 'main' })), ...s.map(x => ({ serial: x, wh: 'side' }))]
+      const m = parseSerialsText(it.main_serials_text);
+      const allocs = Array.isArray(it.side_allocations) ? it.side_allocations : [];
+      const sEntries = allocs.flatMap(a => parseSerialsText(a.serials_text).map(x => ({ serial: x, wh: `veh_${a.vehicle_id}` })));
+      const f = parseSerialsText(it.serials_text);
+      const combined = (m.length > 0 || sEntries.length > 0)
+        ? [...m.map(x => ({ serial: x, wh: 'main' })), ...sEntries]
         : f.map(x => ({ serial: x, wh: 'main' }));
 
       combined.forEach(entry => {
@@ -110,9 +130,10 @@ export default function PurchasesPage() {
   useEffect(() => {
     const allSerials = [];
     formItems.forEach(it => {
-      const m = (it.main_serials_text || '').split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
-      const s = (it.side_serials_text || '').split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
-      const f = (it.serials_text || '').split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
+      const m = parseSerialsText(it.main_serials_text);
+      const allocs = Array.isArray(it.side_allocations) ? it.side_allocations : [];
+      const s = allocs.flatMap(a => parseSerialsText(a.serials_text));
+      const f = parseSerialsText(it.serials_text);
       const combined = (m.length > 0 || s.length > 0) ? [...m, ...s] : f;
       combined.forEach(sn => allSerials.push(sn));
     });
@@ -163,10 +184,9 @@ export default function PurchasesPage() {
         discount: '',
         discount_type: 'fixed',
         main_quantity: 1,
-        side_quantity: 0,
+        side_allocations: [],
         track_serials: hasSerial,
         main_serials_text: '',
-        side_serials_text: '',
         serials_text: ''
       }
     ]);
@@ -186,10 +206,9 @@ export default function PurchasesPage() {
         discount: '',
         discount_type: 'fixed',
         main_quantity: 1,
-        side_quantity: 0,
+        side_allocations: [],
         track_serials: hasSerial,
         main_serials_text: '',
-        side_serials_text: '',
         serials_text: ''
       },
       ...prev
@@ -199,6 +218,27 @@ export default function PurchasesPage() {
   const handleRemoveItemRow = (index) => {
     if (formItems.length === 1) return;
     setFormItems(prev => prev.filter((_, i) => i !== index));
+  };
+
+  const syncItemCountsFromBuckets = (itemObj) => {
+    const mCount = parseSerialsText(itemObj.main_serials_text).length;
+    const allocs = Array.isArray(itemObj.side_allocations) ? itemObj.side_allocations : [];
+    const allocCounts = allocs.map(a => parseSerialsText(a.serials_text).length);
+    const totalSideSerials = allocCounts.reduce((s, c) => s + c, 0);
+
+    if (mCount > 0 || totalSideSerials > 0) {
+      const updatedAllocs = allocs.map((a, ai) => ({
+        ...a,
+        quantity: allocCounts[ai]
+      }));
+      return {
+        ...itemObj,
+        main_quantity: mCount,
+        side_allocations: updatedAllocs,
+        quantity: mCount + totalSideSerials
+      };
+    }
+    return itemObj;
   };
 
   const handleItemChange = (index, field, value) => {
@@ -219,34 +259,98 @@ export default function PurchasesPage() {
         }
       }
 
-      // Sync warehouse quantities when quantity changes
+      // When total quantity changes, put unassigned/new balance into main warehouse if no side allocations exist or keep existing allocations balanced
       if (field === 'quantity') {
-        const newQ = Number(value) || 1;
-        updated[index].main_quantity = newQ;
-        updated[index].side_quantity = 0;
+        const newQ = Math.max(1, Number(value) || 1);
+        const sideSum = (updated[index].side_allocations || []).reduce((s, a) => s + (Number(a.quantity) || 0), 0);
+        if (sideSum <= newQ) {
+          updated[index].main_quantity = newQ - sideSum;
+        } else {
+          updated[index].main_quantity = newQ;
+          updated[index].side_allocations = (updated[index].side_allocations || []).map(a => ({ ...a, quantity: 0 }));
+        }
       }
 
-      // Auto-sync quantity with count of serial numbers (main and side)
-      if (field === 'main_serials_text' || field === 'side_serials_text') {
-        const mText = field === 'main_serials_text' ? value : (updated[index].main_serials_text || '');
-        const sText = field === 'side_serials_text' ? value : (updated[index].side_serials_text || '');
-        const mainCount = mText ? mText.split(/[\n,]+/).map(s => s.trim()).filter(Boolean).length : 0;
-        const sideCount = sText ? sText.split(/[\n,]+/).map(s => s.trim()).filter(Boolean).length : 0;
-
-        if (mainCount > 0 || sideCount > 0) {
-          updated[index].main_quantity = mainCount;
-          updated[index].side_quantity = sideCount;
-          updated[index].quantity = mainCount + sideCount;
-        }
+      if (field === 'main_serials_text') {
+        updated[index] = syncItemCountsFromBuckets(updated[index]);
       } else if (field === 'serials_text') {
-        const serialsCount = value ? value.split(/[\n,]+/).map(s => s.trim()).filter(Boolean).length : 0;
+        const serialsCount = parseSerialsText(value).length;
         if (serialsCount > 0) {
           updated[index].quantity = serialsCount;
           updated[index].main_quantity = serialsCount;
-          updated[index].side_quantity = 0;
+          updated[index].side_allocations = [];
         }
       }
 
+      return updated;
+    });
+  };
+
+  const handleAddSideAllocation = (index, preferredVehicleId = null) => {
+    if (vehicles.length === 0) {
+      alert('لا توجد عربيات / مخازن جانبية مسجلة بعد. يمكنك إضافتها من صفحة المخزن الجانبي.');
+      return;
+    }
+    setFormItems(prev => {
+      const updated = [...prev];
+      const cur = updated[index];
+      const existing = Array.isArray(cur.side_allocations) ? cur.side_allocations : [];
+      const chosenVeh = preferredVehicleId
+        ? vehicles.find(v => String(v.id) === String(preferredVehicleId))
+        : (vehicles.find(v => !existing.some(e => String(e.vehicle_id) === String(v.id))) || vehicles[0]);
+      if (!chosenVeh) return prev;
+      if (existing.some(e => String(e.vehicle_id) === String(chosenVeh.id))) return prev;
+
+      updated[index] = {
+        ...cur,
+        side_allocations: [
+          ...existing,
+          { vehicle_id: String(chosenVeh.id), quantity: 0, serials_text: '' }
+        ]
+      };
+      return updated;
+    });
+  };
+
+  const handleRemoveSideAllocation = (index, allocIndex) => {
+    setFormItems(prev => {
+      const updated = [...prev];
+      const cur = updated[index];
+      const allocs = Array.isArray(cur.side_allocations) ? cur.side_allocations : [];
+      const removed = allocs[allocIndex];
+      const remainingAllocs = allocs.filter((_, i) => i !== allocIndex);
+      updated[index] = {
+        ...cur,
+        side_allocations: remainingAllocs,
+        main_quantity: (Number(cur.main_quantity) || 0) + (Number(removed?.quantity) || 0)
+      };
+      return updated;
+    });
+  };
+
+  const handleAllocationChange = (index, allocIndex, field, value) => {
+    setFormItems(prev => {
+      const updated = [...prev];
+      const cur = updated[index];
+      const allocs = [...(cur.side_allocations || [])];
+      if (!allocs[allocIndex]) return prev;
+
+      allocs[allocIndex] = { ...allocs[allocIndex], [field]: value };
+      let nextItem = { ...cur, side_allocations: allocs };
+
+      if (field === 'quantity') {
+        const qVal = Math.max(0, Number(value) || 0);
+        allocs[allocIndex] = { ...allocs[allocIndex], quantity: qVal };
+        const totalItemQty = Number(cur.quantity) || 0;
+        const sideSum = allocs.reduce((s, a) => s + (Number(a.quantity) || 0), 0);
+        if (sideSum <= totalItemQty) {
+          nextItem.main_quantity = totalItemQty - sideSum;
+        }
+      } else if (field === 'serials_text') {
+        nextItem = syncItemCountsFromBuckets(nextItem);
+      }
+
+      updated[index] = nextItem;
       return updated;
     });
   };
@@ -297,23 +401,19 @@ export default function PurchasesPage() {
       }
     }
 
-    // Extract serials helper
-    const extractItemSerials = (it) => {
-      const main = (it.main_serials_text || '').split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
-      const side = (it.side_serials_text || '').split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
-      if (main.length > 0 || side.length > 0) {
-        return { main, side, all: [...main, ...side] };
-      }
-      const fallback = (it.serials_text || '').split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
-      return { main: fallback, side: [], all: fallback };
-    };
-
-    // 1. Mandatory serial enforcement for products that track serials
+    // 1. Validate warehouse distribution sums & serial counts per item
     for (let i = 0; i < formItems.length; i++) {
       const it = formItems[i];
       const prod = products.find(p => String(p.id) === String(it.product_id));
       const qty = Number(it.quantity) || 1;
-      const { all } = extractItemSerials(it);
+      const mainQty = Number(it.main_quantity) || 0;
+      const sideQty = (it.side_allocations || []).reduce((s, a) => s + (Number(a.quantity) || 0), 0);
+      if (mainQty + sideQty !== qty) {
+        setFormError(`مجموع الكميات الموزعة على المقر والمخازن الجانبية (${mainQty + sideQty}) لا يطابق إجمالي كمية البند (${qty}) للصنف (${prod?.name || i + 1}).`);
+        return;
+      }
+
+      const { main, allocLists, all, hasExplicit } = extractItemSerials(it);
 
       if (prod && prod.has_serial) {
         if (all.length === 0) {
@@ -323,6 +423,20 @@ export default function PurchasesPage() {
         if (all.length !== qty) {
           setFormError(`أرقام السيريال المدخلة للصنف (${prod.name}) هي (${all.length}) ولا تطابق إجمالي الكمية المطلوبة (${qty}) قطعة.`);
           return;
+        }
+      }
+
+      if (hasExplicit) {
+        if (main.length !== mainQty) {
+          setFormError(`عدد سرايل المقر الرئيسي (${main.length}) للصنف (${prod?.name || i + 1}) يجب أن يطابق الكمية المخصصة للمقر (${mainQty}).`);
+          return;
+        }
+        for (const a of allocLists) {
+          const veh = vehicles.find(v => String(v.id) === String(a.vehicle_id));
+          if (a.list.length !== a.quantity) {
+            setFormError(`عدد سرايل (${veh?.name || 'العربية'}) للصنف (${prod?.name || i + 1}) هو (${a.list.length}) ويجب أن يطابق الكمية المخصصة لها (${a.quantity}).`);
+            return;
+          }
         }
       }
     }
@@ -356,12 +470,23 @@ export default function PurchasesPage() {
       return;
     }
 
-    // 4. Prepare items with clean serials array and warehouse allocation
+    // 4. Prepare items with clean serials array and multi-vehicle warehouse allocations
     const preparedItems = formItems.map(it => {
-      const { main, side, all } = extractItemSerials(it);
+      const { main, all } = extractItemSerials(it);
       const qty = Number(it.quantity) || 1;
-      const mainQty = it.main_quantity !== undefined ? Number(it.main_quantity) : qty;
-      const sideQty = it.side_quantity !== undefined ? Number(it.side_quantity) : 0;
+      const mainQty = Number(it.main_quantity) || 0;
+      const sideAllocsPayload = (it.side_allocations || [])
+        .map(a => {
+          const veh = vehicles.find(v => String(v.id) === String(a.vehicle_id));
+          return {
+            vehicle_id: Number(a.vehicle_id),
+            vehicle_name: veh?.name || '',
+            quantity: Number(a.quantity) || 0,
+            serials: parseSerialsText(a.serials_text)
+          };
+        })
+        .filter(a => a.quantity > 0 || a.serials.length > 0);
+      const sideQty = sideAllocsPayload.reduce((s, a) => s + a.quantity, 0);
 
       const dVal = Number(it.discount) || 0;
       const dType = it.discount_type === 'percent' ? 'percent' : 'fixed';
@@ -386,8 +511,8 @@ export default function PurchasesPage() {
         discount_amount: discAmt,
         main_quantity: mainQty,
         side_quantity: sideQty,
+        side_allocations: sideAllocsPayload,
         main_serials: main,
-        side_serials: side,
         serial_numbers: all
       };
     });
@@ -463,7 +588,35 @@ export default function PurchasesPage() {
         const mapped = (res.items || []).map(it => {
           const itemSerials = (res.serials || []).filter(s => Number(s.product_id) === Number(it.product_id));
           const mainSerialsText = itemSerials.filter(s => s.warehouse === 'main' || !s.warehouse).map(s => s.serial_number).join('\n');
-          const sideSerialsText = itemSerials.filter(s => s.warehouse === 'side').map(s => s.serial_number).join('\n');
+          const sideSerialsAll = itemSerials.filter(s => s.warehouse === 'side');
+
+          let sideAllocs = [];
+          if (Array.isArray(it.side_allocations) && it.side_allocations.length > 0) {
+            sideAllocs = it.side_allocations.map(a => ({
+              vehicle_id: String(a.vehicle_id),
+              quantity: Number(a.quantity) || 0,
+              serials_text: sideSerialsAll
+                .filter(s => Number(s.side_warehouse_id) === Number(a.vehicle_id) || (!s.side_warehouse_id && it.side_allocations.length === 1))
+                .map(s => s.serial_number)
+                .join('\n')
+            }));
+          } else if (Number(it.side_quantity || 0) > 0 || sideSerialsAll.length > 0) {
+            const grouped = new Map();
+            sideSerialsAll.forEach(s => {
+              const vId = String(s.side_warehouse_id || vehicles[0]?.id || 1);
+              if (!grouped.has(vId)) grouped.set(vId, []);
+              grouped.get(vId).push(s.serial_number);
+            });
+            if (grouped.size > 0) {
+              grouped.forEach((sns, vId) => {
+                sideAllocs.push({ vehicle_id: vId, quantity: sns.length || Number(it.side_quantity || 0), serials_text: sns.join('\n') });
+              });
+            } else {
+              const defVId = String(vehicles[0]?.id || 1);
+              sideAllocs.push({ vehicle_id: defVId, quantity: Number(it.side_quantity || 0), serials_text: '' });
+            }
+          }
+
           const prod = products.find(p => p.id === it.product_id);
           const track = Boolean(itemSerials.length > 0 || (prod && prod.has_serial));
 
@@ -476,17 +629,16 @@ export default function PurchasesPage() {
             unit_cost: it.unit_cost,
             discount: dVal > 0 ? dVal : '',
             discount_type: dType,
-            main_quantity: it.main_quantity !== undefined ? it.main_quantity : it.quantity,
-            side_quantity: it.side_quantity !== undefined ? it.side_quantity : 0,
+            main_quantity: it.main_quantity !== undefined ? Number(it.main_quantity) : Number(it.quantity),
+            side_allocations: sideAllocs,
             track_serials: track,
             main_serials_text: mainSerialsText,
-            side_serials_text: sideSerialsText,
             serials_text: itemSerials.map(s => s.serial_number).join('\n')
           };
         });
 
         setFormItems(mapped.length > 0 ? mapped : [
-          { product_id: products.length > 0 ? String(products[0].id) : '', quantity: 1, unit_cost: '', main_quantity: 1, side_quantity: 0, track_serials: false, main_serials_text: '', side_serials_text: '', serials_text: '' }
+          { product_id: products.length > 0 ? String(products[0].id) : '', quantity: 1, unit_cost: '', main_quantity: 1, side_allocations: [], track_serials: false, main_serials_text: '', serials_text: '' }
         ]);
 
         if (selectedPurchase) {
@@ -937,15 +1089,18 @@ export default function PurchasesPage() {
                   itemDiscountAmount = Math.min(lineGross, Math.max(0, dVal));
                 }
                 const lineTotal = Math.max(0, lineGross - itemDiscountAmount);
-                const mainSerialsList = (item.main_serials_text || '').split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
-                const sideSerialsList = (item.side_serials_text || '').split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
+                const mainSerialsList = parseSerialsText(item.main_serials_text);
+                const sideAllocs = Array.isArray(item.side_allocations) ? item.side_allocations : [];
+                const sideAllocsQtySum = sideAllocs.reduce((s, a) => s + (Number(a.quantity) || 0), 0);
                 const mainSerialsCount = mainSerialsList.length;
+                const sideSerialsList = sideAllocs.flatMap(a => parseSerialsText(a.serials_text));
                 const sideSerialsCount = sideSerialsList.length;
                 const totalSerialsCount = (mainSerialsCount + sideSerialsCount) > 0 
                   ? (mainSerialsCount + sideSerialsCount) 
-                  : ((item.serials_text || '').split(/[\n,]+/).map(s => s.trim()).filter(Boolean).length);
+                  : parseSerialsText(item.serials_text).length;
 
                 const thisItemSerials = [...mainSerialsList, ...sideSerialsList];
+                const allocatedQtySum = (Number(item.main_quantity) || 0) + sideAllocsQtySum;
 
                 // Duplicates within this item
                 const internalCounts = {};
@@ -1087,9 +1242,11 @@ export default function PurchasesPage() {
                               <button
                                 type="button"
                                 onClick={() => {
-                                  handleItemChange(idx, 'quantity', totalSerialsCount);
-                                  handleItemChange(idx, 'main_quantity', mainSerialsCount);
-                                  handleItemChange(idx, 'side_quantity', sideSerialsCount);
+                                  setFormItems(prev => {
+                                    const updated = [...prev];
+                                    updated[idx] = syncItemCountsFromBuckets(updated[idx]);
+                                    return updated;
+                                  });
                                 }}
                                 className="text-[10px] bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 px-2 py-0.5 rounded-lg font-bold transition-colors cursor-pointer"
                                 title="مزامنة الكمية في الأعلى لتطابق عدد السرايل المدخلة"
@@ -1112,7 +1269,7 @@ export default function PurchasesPage() {
 
                       {(item.track_serials || isSerialMandatory) && (
                         <div className="space-y-2.5 animate-fade-in">
-                          {/* Split Serials between Main HQ and Side Warehouse */}
+                          {/* Split Serials between Main HQ and Selected Side Warehouses (Vehicles) */}
                           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                             {/* Main Headquarters Serials */}
                             <div className="p-2.5 bg-blue-50/70 rounded-2xl border border-blue-200 space-y-1.5">
@@ -1127,7 +1284,7 @@ export default function PurchasesPage() {
                                   type="button"
                                   onClick={() => {
                                     setActiveScanItemIndex(idx);
-                                    setScanTargetWarehouse('main');
+                                    setScanTarget({ type: 'main', vehicleId: '' });
                                     setIsScannerOpen(true);
                                   }}
                                   className="text-[10px] text-blue-700 hover:bg-blue-100 bg-white border border-blue-200 px-2 py-0.5 rounded-md font-bold flex items-center gap-1 cursor-pointer transition-colors"
@@ -1149,40 +1306,64 @@ export default function PurchasesPage() {
                               />
                             </div>
 
-                            {/* Side Warehouse Serials */}
-                            <div className="p-2.5 bg-indigo-50/70 rounded-2xl border border-indigo-200 space-y-1.5">
-                              <div className="flex items-center justify-between">
-                                <span className="text-[11px] font-bold text-indigo-900 flex items-center gap-1">
-                                  <span>🏬 سرايل المخزن الجانبي</span>
-                                  <span className="bg-indigo-200 text-indigo-800 text-[10px] px-1.5 py-0.2 rounded-full font-mono font-bold">
-                                    {sideSerialsCount} قطعة
-                                  </span>
+                            {/* Side Vehicles Serials Boxes */}
+                            {sideAllocs.map((alloc, allocIdx) => {
+                              const vehObj = vehicles.find(v => String(v.id) === String(alloc.vehicle_id));
+                              const vehLabel = vehObj?.name || `مخزن جانبي #${alloc.vehicle_id}`;
+                              const allocSerialCount = parseSerialsText(alloc.serials_text).length;
+                              return (
+                                <div key={`${alloc.vehicle_id}-${allocIdx}`} className="p-2.5 bg-indigo-50/70 rounded-2xl border border-indigo-200 space-y-1.5">
+                                  <div className="flex items-center justify-between gap-1">
+                                    <span className="text-[11px] font-bold text-indigo-900 flex items-center gap-1 flex-wrap">
+                                      <span>🚐 سرايل {vehLabel}</span>
+                                      <span className="bg-indigo-200 text-indigo-800 text-[10px] px-1.5 py-0.2 rounded-full font-mono font-bold">
+                                        {allocSerialCount} قطعة
+                                      </span>
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setActiveScanItemIndex(idx);
+                                        setScanTarget({ type: 'vehicle', vehicleId: String(alloc.vehicle_id) });
+                                        setIsScannerOpen(true);
+                                      }}
+                                      className="text-[10px] text-indigo-700 hover:bg-indigo-100 bg-white border border-indigo-200 px-2 py-0.5 rounded-md font-bold flex items-center gap-1 cursor-pointer transition-colors shrink-0"
+                                    >
+                                      <Camera className="w-3 h-3 text-indigo-600" />
+                                      <span>مسح للعربية</span>
+                                    </button>
+                                  </div>
+                                  <textarea
+                                    rows="2"
+                                    placeholder={`أدخل سرايل ${vehLabel} (كل سيريال في سطر أو مفصولة بفواصل)...`}
+                                    value={alloc.serials_text || ''}
+                                    onChange={(e) => handleAllocationChange(idx, allocIdx, 'serials_text', e.target.value)}
+                                    className={`w-full p-2 bg-white rounded-xl text-xs font-mono text-slate-800 outline-none transition-all ${
+                                      internalDuplicates.length > 0 || crossDuplicates.length > 0 || thisItemDbIssues.length > 0
+                                        ? 'border-2 border-rose-400 focus:border-rose-500'
+                                        : 'border border-indigo-200 focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500'
+                                    }`}
+                                  />
+                                </div>
+                              );
+                            })}
+
+                            {/* Quick Add Side Warehouse for Serials when none or more available */}
+                            {vehicles.length > 0 && sideAllocs.length < vehicles.length && (
+                              <div className="p-2.5 bg-slate-100/70 rounded-2xl border border-dashed border-indigo-300 flex flex-col items-center justify-center gap-1.5 text-center">
+                                <span className="text-[11px] font-bold text-slate-600">
+                                  {sideAllocs.length === 0 ? 'هل توجد أجهزة متجهة إلى مخزن جانبي (عربية)؟' : 'إضافة مخزن جانبي (عربية) آخر لتوزيع السرايل'}
                                 </span>
                                 <button
                                   type="button"
-                                  onClick={() => {
-                                    setActiveScanItemIndex(idx);
-                                    setScanTargetWarehouse('side');
-                                    setIsScannerOpen(true);
-                                  }}
-                                  className="text-[10px] text-indigo-700 hover:bg-indigo-100 bg-white border border-indigo-200 px-2 py-0.5 rounded-md font-bold flex items-center gap-1 cursor-pointer transition-colors"
+                                  onClick={() => handleAddSideAllocation(idx)}
+                                  className="px-3 py-1.5 bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-300 rounded-xl text-[11px] font-bold flex items-center gap-1 cursor-pointer shadow-xs"
                                 >
-                                  <Camera className="w-3 h-3 text-indigo-600" />
-                                  <span>مسح للمخزن</span>
+                                  <Truck className="w-3.5 h-3.5" />
+                                  <span>+ إضافة عربية وتخصيص سرايلها</span>
                                 </button>
                               </div>
-                              <textarea
-                                rows="2"
-                                placeholder="أدخل أرقام سرايل المخزن الجانبي (كل سيريال في سطر أو مفصولة بفواصل)..."
-                                value={item.side_serials_text || ''}
-                                onChange={(e) => handleItemChange(idx, 'side_serials_text', e.target.value)}
-                                className={`w-full p-2 bg-white rounded-xl text-xs font-mono text-slate-800 outline-none transition-all ${
-                                  internalDuplicates.length > 0 || crossDuplicates.length > 0 || thisItemDbIssues.length > 0
-                                    ? 'border-2 border-rose-400 focus:border-rose-500'
-                                    : 'border border-indigo-200 focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500'
-                                }`}
-                              />
-                            </div>
+                            )}
                           </div>
 
                           {/* Duplicate within this item warning */}
@@ -1256,45 +1437,101 @@ export default function PurchasesPage() {
                       )}
                     </div>
 
-                    {/* Warehouse Allocation Section */}
-                    <div className="pt-2 border-t border-slate-200/60 flex flex-wrap items-center justify-between gap-2 bg-slate-50 p-2.5 rounded-xl">
-                      <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
-                        <Building2 className="w-3.5 h-3.5 text-blue-600" />
-                        <span>تقسيم وتوزيع الكمية بين المخازن:</span>
+                    {/* Warehouse Allocation Section (Main + Multi-Vehicle Side Warehouses) */}
+                    <div className="pt-2 border-t border-slate-200/60 bg-slate-50 p-3 rounded-xl space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
+                          <Building2 className="w-3.5 h-3.5 text-blue-600" />
+                          <span>تقسيم وتوزيع الكمية بين المقر الرئيسي والمخازن الجانبية (العربيات):</span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-black ${
+                            allocatedQtySum === Number(item.quantity)
+                              ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                              : 'bg-rose-100 text-rose-800 border border-rose-200'
+                          }`}>
+                            الموزع: {allocatedQtySum} / {item.quantity}
+                          </span>
+                          {vehicles.length > 0 && sideAllocs.length < vehicles.length && (
+                            <button
+                              type="button"
+                              onClick={() => handleAddSideAllocation(idx)}
+                              className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer shadow-xs"
+                            >
+                              <Plus className="w-3 h-3" />
+                              <span>إضافة مخزن جانبي (عربية)</span>
+                            </button>
+                          )}
+                        </div>
                       </div>
-                      <div className="flex items-center gap-3">
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-[11px] text-slate-600 font-bold">🏢 المقر الرئيسي:</span>
-                          <input
-                            type="number"
-                            min="0"
-                            max={item.quantity}
-                            value={item.main_quantity !== undefined ? item.main_quantity : item.quantity}
-                            onChange={(e) => {
-                              const m = Math.max(0, Math.min(Number(item.quantity) || 0, Number(e.target.value) || 0));
-                              const s = Math.max(0, (Number(item.quantity) || 0) - m);
-                              handleItemChange(idx, 'main_quantity', m);
-                              handleItemChange(idx, 'side_quantity', s);
-                            }}
-                            className="w-16 px-2 py-1 bg-white border border-blue-200 rounded-lg text-xs font-bold font-mono text-center outline-none focus:border-blue-500 text-blue-800 shadow-xs"
-                          />
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                        {/* Main HQ Box */}
+                        <div className="p-2 bg-white border border-blue-200 rounded-xl flex items-center justify-between gap-2 shadow-2xs">
+                          <span className="text-[11px] text-blue-900 font-bold">🏢 المقر الرئيسي:</span>
+                          <div className="flex items-center gap-1">
+                            <input
+                              type="number"
+                              min="0"
+                              max={item.quantity}
+                              value={item.main_quantity !== undefined ? item.main_quantity : item.quantity}
+                              onChange={(e) => {
+                                const m = Math.max(0, Math.min(Number(item.quantity) || 0, Number(e.target.value) || 0));
+                                handleItemChange(idx, 'main_quantity', m);
+                              }}
+                              className="w-16 px-2 py-1 bg-blue-50/50 border border-blue-200 rounded-lg text-xs font-bold font-mono text-center outline-none focus:border-blue-500 text-blue-900"
+                            />
+                            {allocatedQtySum !== Number(item.quantity) && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const rem = Math.max(0, (Number(item.quantity) || 0) - sideAllocsQtySum);
+                                  handleItemChange(idx, 'main_quantity', rem);
+                                }}
+                                className="text-[9px] px-1.5 py-0.5 bg-blue-100 hover:bg-blue-200 text-blue-800 rounded font-bold cursor-pointer"
+                                title="وضع الباقي في المقر الرئيسي"
+                              >
+                                الباقي
+                              </button>
+                            )}
+                          </div>
                         </div>
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-[11px] text-indigo-700 font-bold">🏬 المخزن الجانبي:</span>
-                          <input
-                            type="number"
-                            min="0"
-                            max={item.quantity}
-                            value={item.side_quantity !== undefined ? item.side_quantity : 0}
-                            onChange={(e) => {
-                              const s = Math.max(0, Math.min(Number(item.quantity) || 0, Number(e.target.value) || 0));
-                              const m = Math.max(0, (Number(item.quantity) || 0) - s);
-                              handleItemChange(idx, 'side_quantity', s);
-                              handleItemChange(idx, 'main_quantity', m);
-                            }}
-                            className="w-16 px-2 py-1 bg-white border border-indigo-200 rounded-lg text-xs font-bold font-mono text-center outline-none focus:border-indigo-500 text-indigo-700 shadow-xs"
-                          />
-                        </div>
+
+                        {/* Multiple Selected Side Warehouses (Vehicles) */}
+                        {sideAllocs.map((alloc, allocIdx) => (
+                          <div key={`${alloc.vehicle_id}-${allocIdx}`} className="p-2 bg-white border border-indigo-200 rounded-xl flex items-center justify-between gap-1.5 shadow-2xs">
+                            <select
+                              value={alloc.vehicle_id}
+                              onChange={(e) => handleAllocationChange(idx, allocIdx, 'vehicle_id', e.target.value)}
+                              className="flex-1 min-w-0 px-1.5 py-1 bg-indigo-50/60 border border-indigo-200 rounded-lg text-[11px] font-bold text-indigo-900 outline-none"
+                            >
+                              {vehicles.map(v => {
+                                const takenElsewhere = sideAllocs.some((o, oi) => oi !== allocIdx && String(o.vehicle_id) === String(v.id));
+                                return (
+                                  <option key={v.id} value={v.id} disabled={takenElsewhere}>
+                                    🚐 {v.name} {takenElsewhere ? '(مختار)' : ''}
+                                  </option>
+                                );
+                              })}
+                            </select>
+                            <input
+                              type="number"
+                              min="0"
+                              max={item.quantity}
+                              value={alloc.quantity}
+                              onChange={(e) => handleAllocationChange(idx, allocIdx, 'quantity', e.target.value)}
+                              className="w-14 px-1.5 py-1 bg-indigo-50/40 border border-indigo-200 rounded-lg text-xs font-bold font-mono text-center outline-none focus:border-indigo-500 text-indigo-800"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveSideAllocation(idx, allocIdx)}
+                              className="p-1 text-slate-400 hover:text-rose-600 rounded-lg cursor-pointer shrink-0"
+                              title="إزالة هذه العربية وإرجاع كميتها للمقر"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ))}
                       </div>
                     </div>
 
@@ -1498,7 +1735,25 @@ export default function PurchasesPage() {
                   {selectedPurchase.items.map((it, i) => (
                     <tr key={i}>
                       <td className="py-2 px-3 font-bold text-slate-900">
-                        {it.product_name} <span className="text-[10px] text-slate-400 font-mono">({it.product_code})</span>
+                        <div>{it.product_name} <span className="text-[10px] text-slate-400 font-mono">({it.product_code})</span></div>
+                        <div className="flex flex-wrap gap-1 mt-1">
+                          {Number(it.main_quantity || 0) > 0 && (
+                            <span className="text-[10px] px-1.5 py-0.5 bg-blue-50 text-blue-800 border border-blue-200 rounded font-bold">
+                              🏢 المقر: {it.main_quantity}
+                            </span>
+                          )}
+                          {Array.isArray(it.side_allocations) && it.side_allocations.length > 0 ? (
+                            it.side_allocations.map((sa, sai) => (
+                              <span key={sai} className="text-[10px] px-1.5 py-0.5 bg-indigo-50 text-indigo-800 border border-indigo-200 rounded font-bold">
+                                🚐 {sa.vehicle_name || `عربية #${sa.vehicle_id}`}: {sa.quantity}
+                              </span>
+                            ))
+                          ) : Number(it.side_quantity || 0) > 0 ? (
+                            <span className="text-[10px] px-1.5 py-0.5 bg-indigo-50 text-indigo-800 border border-indigo-200 rounded font-bold">
+                              🚐 المخزن الجانبي: {it.side_quantity}
+                            </span>
+                          ) : null}
+                        </div>
                       </td>
                       <td className="py-2 px-3 text-center font-bold">{it.quantity} {it.unit}</td>
                       <td className="py-2 px-3 font-mono">{Number(it.unit_cost).toLocaleString('ar-EG')} ج.م</td>
@@ -1531,8 +1786,13 @@ export default function PurchasesPage() {
                   </span>
                   <div className="flex flex-wrap gap-1.5 pt-1">
                     {selectedPurchase.serials.map((s, si) => (
-                      <span key={si} className="px-2 py-0.5 bg-white text-indigo-800 rounded-lg text-[10px] font-mono font-bold border border-indigo-200">
-                        {s.serial_number}
+                      <span key={si} className="px-2 py-0.5 bg-white text-indigo-800 rounded-lg text-[10px] font-mono font-bold border border-indigo-200 inline-flex items-center gap-1">
+                        <span>{s.serial_number}</span>
+                        <span className={`font-sans text-[9px] px-1 rounded ${
+                          s.warehouse === 'side' ? 'bg-indigo-100 text-indigo-700' : 'bg-blue-100 text-blue-700'
+                        }`}>
+                          {s.warehouse === 'side' ? `🚐 ${s.side_vehicle_name || 'جانبى'}` : '🏢 المقر'}
+                        </span>
                       </span>
                     ))}
                   </div>
@@ -1620,30 +1880,41 @@ export default function PurchasesPage() {
 
             setFormItems(prev => {
               const updated = [...prev];
-              const targetKey = scanTargetWarehouse === 'side' ? 'side_serials_text' : 'main_serials_text';
-              const curText = updated[activeScanItemIndex][targetKey] || '';
-              const newText = curText ? `${curText}\n${clean}` : clean;
-              
-              const mText = targetKey === 'main_serials_text' ? newText : (updated[activeScanItemIndex].main_serials_text || '');
-              const sText = targetKey === 'side_serials_text' ? newText : (updated[activeScanItemIndex].side_serials_text || '');
-              const mainCount = mText ? mText.split(/[\n,]+/).map(s => s.trim()).filter(Boolean).length : 0;
-              const sideCount = sText ? sText.split(/[\n,]+/).map(s => s.trim()).filter(Boolean).length : 0;
+              const cur = updated[activeScanItemIndex];
+              if (!cur) return prev;
 
-              updated[activeScanItemIndex] = {
-                ...updated[activeScanItemIndex],
-                [targetKey]: newText,
-                main_quantity: mainCount,
-                side_quantity: sideCount,
-                quantity: (mainCount + sideCount) > 0 ? (mainCount + sideCount) : updated[activeScanItemIndex].quantity,
-                track_serials: true
-              };
+              if (scanTarget.type === 'vehicle' && scanTarget.vehicleId) {
+                const allocs = [...(cur.side_allocations || [])];
+                const ai = allocs.findIndex(a => String(a.vehicle_id) === String(scanTarget.vehicleId));
+                if (ai >= 0) {
+                  const curText = allocs[ai].serials_text || '';
+                  allocs[ai] = { ...allocs[ai], serials_text: curText ? `${curText}\n${clean}` : clean };
+                }
+                updated[activeScanItemIndex] = syncItemCountsFromBuckets({
+                  ...cur,
+                  side_allocations: allocs,
+                  track_serials: true
+                });
+              } else {
+                const curText = cur.main_serials_text || '';
+                const newText = curText ? `${curText}\n${clean}` : clean;
+                updated[activeScanItemIndex] = syncItemCountsFromBuckets({
+                  ...cur,
+                  main_serials_text: newText,
+                  track_serials: true
+                });
+              }
               return updated;
             });
           }
           setIsScannerOpen(false);
           setActiveScanItemIndex(null);
         }}
-        title={`مسح سيريال الجهاز لإضافته إلى (${scanTargetWarehouse === 'side' ? 'المخزن الجانبي' : 'المقر الرئيسي'})`}
+        title={`مسح سيريال الجهاز لإضافته إلى (${
+          scanTarget.type === 'vehicle'
+            ? (vehicles.find(v => String(v.id) === String(scanTarget.vehicleId))?.name || 'العربية / المخزن الجانبي')
+            : 'المقر الرئيسي'
+        })`}
       />
 
       {/* Manager Action Authorization Guard Modal */}

@@ -8,6 +8,46 @@ const {
   adjustVehicleProductStock
 } = require('../utils/vehicleStock');
 
+// Helper: Compute unmistakable direction & source/destination labels for transfer logs and stock requests
+function enrichTransferRoute(row) {
+  const fromWh = row.from_warehouse;
+  const toWh = row.to_warehouse;
+  const fromLabel =
+    fromWh === 'main' ? 'المقر الرئيسي' :
+    fromWh === 'side' ? (row.side_vehicle_name || row.from_vehicle_name || 'المخزن الجانبي') :
+    fromWh === 'supplier' ? 'المورد' :
+    fromWh === 'adjustment' ? 'تسوية جرد' : (fromWh || '-');
+
+  const toLabel =
+    toWh === 'main' ? 'المقر الرئيسي' :
+    toWh === 'side' ? (row.to_side_vehicle_name || row.to_vehicle_name || (fromWh !== 'side' ? (row.side_vehicle_name || row.from_vehicle_name) : null) || 'المخزن الجانبي') :
+    toWh === 'adjustment' ? 'تسوية جرد' : (toWh || '-');
+
+  let directionType = 'other';
+  let directionLabel = `من ${fromLabel} إلى ${toLabel}`;
+  if (fromWh === 'main' && toWh === 'side') {
+    directionType = 'outgoing_to_side';
+    directionLabel = `رايح / صرف من المقر الرئيسي إلى ${toLabel}`;
+  } else if (fromWh === 'side' && toWh === 'main') {
+    directionType = 'incoming_to_main';
+    directionLabel = `جاي / وارد من ${fromLabel} إلى المقر الرئيسي`;
+  } else if (fromWh === 'side' && toWh === 'side') {
+    directionType = 'between_vehicles';
+    directionLabel = `تحويل بين العربيات (من ${fromLabel} إلى ${toLabel})`;
+  } else if (fromWh === 'supplier') {
+    directionType = 'supplier_in';
+    directionLabel = `توريد مشتريات إلى ${toLabel}`;
+  }
+
+  return {
+    ...row,
+    from_label: fromLabel,
+    to_label: toLabel,
+    direction_type: directionType,
+    direction_label: directionLabel
+  };
+}
+
 // Helper: Fetch all vehicles with stock stats
 async function getVehiclesWithStats() {
   const vehicles = await db.allAsync(`
@@ -501,7 +541,7 @@ router.get('/transfers', verifyToken, async (req, res) => {
       LIMIT 200
     `);
 
-    res.json({ success: true, transfers });
+    res.json({ success: true, transfers: (transfers || []).map(enrichTransferRoute) });
   } catch (err) {
     console.error('Error fetching transfers:', err);
     res.status(500).json({ success: false, message: 'خطأ في جلب سجل التحويلات' });
@@ -709,7 +749,7 @@ router.post('/request-stock', verifyToken, async (req, res) => {
 
     const requestId = result.lastID;
 
-    const payload = {
+    const payload = enrichTransferRoute({
       id: requestId,
       request_number: requestNumber,
       product_id,
@@ -720,6 +760,8 @@ router.post('/request-stock', verifyToken, async (req, res) => {
       to_warehouse,
       side_warehouse_id: fromVId || toVId || null,
       to_side_warehouse_id: toVId || null,
+      side_vehicle_name: fromVehicleObj?.name || (from_warehouse === 'main' ? toVehicleObj?.name : null) || null,
+      to_side_vehicle_name: toVehicleObj?.name || null,
       from_vehicle_name: fromVehicleObj?.name || null,
       to_vehicle_name: toVehicleObj?.name || null,
       quantity: qty,
@@ -728,7 +770,7 @@ router.post('/request-stock', verifyToken, async (req, res) => {
       requester_name: user?.name || req.user.username,
       status: 'pending',
       created_at: new Date().toISOString()
-    };
+    });
 
     const io = req.app.get('io');
     if (io) {
@@ -773,7 +815,7 @@ router.get('/stock-requests', verifyToken, async (req, res) => {
     query += ' ORDER BY sr.id DESC';
 
     const requests = await db.allAsync(query, params);
-    res.json({ success: true, requests });
+    res.json({ success: true, requests: (requests || []).map(enrichTransferRoute) });
   } catch (err) {
     console.error('Error fetching stock requests:', err);
     res.status(500).json({ success: false, message: 'خطأ في جلب طلبات المخزون' });

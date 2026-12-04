@@ -2,6 +2,245 @@ const express = require('express');
 const router = express.Router();
 const { db } = require('../config/db');
 const { verifyToken, requireAdmin, requireAdminOrActionToken } = require('../middleware/auth');
+const {
+  resolveSideVehicleId,
+  adjustVehicleProductStock,
+  syncProductSideStockTotal
+} = require('../utils/vehicleStock');
+
+function parseSerialsField(input) {
+  if (Array.isArray(input)) {
+    return input.map(s => String(s).trim()).filter(Boolean);
+  }
+  if (typeof input === 'string') {
+    return input.split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
+  }
+  return [];
+}
+
+/**
+ * Normalizes main & multi-vehicle side allocations and their serial lists for a purchase item.
+ */
+function resolvePurchaseItemAllocations(item) {
+  const qty = Number(item.quantity) || 1;
+  const mainSerials = parseSerialsField(item.main_serials !== undefined ? item.main_serials : item.main_serials_text);
+
+  let sideAllocations = [];
+  if (Array.isArray(item.side_allocations)) {
+    sideAllocations = item.side_allocations
+      .map(a => ({
+        vehicle_id: a.vehicle_id ? Number(a.vehicle_id) : null,
+        vehicle_name: a.vehicle_name || '',
+        quantity: Math.max(0, Number(a.quantity) || 0),
+        serials: parseSerialsField(a.serials !== undefined ? a.serials : a.serials_text)
+      }))
+      .filter(a => a.quantity > 0 || a.serials.length > 0);
+  } else {
+    const legacySideSerials = parseSerialsField(item.side_serials !== undefined ? item.side_serials : item.side_serials_text);
+    const legacySideQty = item.side_quantity !== undefined ? Math.max(0, Number(item.side_quantity) || 0) : 0;
+    if (legacySideQty > 0 || legacySideSerials.length > 0) {
+      sideAllocations = [{
+        vehicle_id: item.side_warehouse_id ? Number(item.side_warehouse_id) : null,
+        vehicle_name: '',
+        quantity: legacySideQty,
+        serials: legacySideSerials
+      }];
+    }
+  }
+
+  const sideQty = sideAllocations.reduce((s, a) => s + a.quantity, 0);
+  let mainQty = item.main_quantity !== undefined ? Math.max(0, Number(item.main_quantity) || 0) : Math.max(0, qty - sideQty);
+
+  return { qty, mainQty, sideQty, mainSerials, sideAllocations };
+}
+
+/**
+ * Applies warehouse stock additions, per-vehicle stock & transfer logs, and per-warehouse serials for one purchase item.
+ */
+async function applyPurchaseItemStockAndSerials({ item, purchaseId, purchaseNumber, userId, cost, soldSerialsSet }) {
+  const { qty, mainQty, sideQty, mainSerials, sideAllocations } = resolvePurchaseItemAllocations(item);
+  const totalCost = item._computedTotalCost !== undefined ? item._computedTotalCost : (qty * cost);
+
+  // Merge duplicate vehicle entries cleanly and resolve actual side_warehouse_id
+  const resolvedAllocMap = new Map();
+  const serialAllocBuckets = [];
+  for (const alloc of sideAllocations) {
+    const resolvedVId = await resolveSideVehicleId(alloc.vehicle_id);
+    const vehRow = await db.getAsync('SELECT name FROM side_warehouses WHERE id = ?', [resolvedVId]);
+    const vehName = vehRow?.name || alloc.vehicle_name || `عربية #${resolvedVId}`;
+
+    const existing = resolvedAllocMap.get(resolvedVId);
+    if (existing) {
+      existing.quantity += alloc.quantity;
+    } else {
+      resolvedAllocMap.set(resolvedVId, {
+        vehicle_id: resolvedVId,
+        vehicle_name: vehName,
+        quantity: alloc.quantity
+      });
+    }
+    serialAllocBuckets.push({ resolvedVId, vehName, quantity: alloc.quantity, serials: alloc.serials });
+  }
+  const storedAllocations = Array.from(resolvedAllocMap.values());
+
+  await db.runAsync(`
+    INSERT INTO purchase_items (purchase_id, product_id, quantity, unit_cost, total_cost, main_quantity, side_quantity, side_allocations_json, discount_type, discount_percent, discount_amount)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `, [
+    purchaseId,
+    item.product_id,
+    qty,
+    cost,
+    totalCost,
+    mainQty,
+    sideQty,
+    JSON.stringify(storedAllocations),
+    item._computedDiscountType || 'fixed',
+    item._computedDiscountPercent || 0,
+    item._computedDiscountAmount || 0
+  ]);
+
+  // Update main warehouse stock and purchase_price
+  await db.runAsync(`
+    UPDATE products 
+    SET stock_quantity = stock_quantity + ?,
+        purchase_price = ?
+    WHERE id = ?
+  `, [mainQty, cost, item.product_id]);
+
+  // Apply per-vehicle side stock (adjustVehicleProductStock updates side_warehouse_stock & syncs products.side_stock_quantity)
+  for (const alloc of storedAllocations) {
+    if (alloc.quantity > 0) {
+      await adjustVehicleProductStock(alloc.vehicle_id, item.product_id, alloc.quantity);
+      try {
+        await db.runAsync(`
+          INSERT INTO inventory_transfers 
+          (transfer_number, product_id, from_warehouse, to_warehouse, side_warehouse_id, to_side_warehouse_id, quantity, transfer_type, notes, user_id)
+          VALUES (?, ?, 'supplier', 'side', ?, ?, ?, 'purchase_split', ?, ?)
+        `, [
+          `${purchaseNumber}-${item.product_id}-V${alloc.vehicle_id}`,
+          item.product_id,
+          alloc.vehicle_id,
+          alloc.vehicle_id,
+          alloc.quantity,
+          `توريد مشتريات إلى 🚐 ${alloc.vehicle_name} فاتورة ${purchaseNumber}`,
+          userId || 1
+        ]);
+      } catch (trfErr) {}
+    }
+  }
+
+  if (mainQty > 0) {
+    try {
+      await db.runAsync(`
+        INSERT INTO inventory_transfers 
+        (transfer_number, product_id, from_warehouse, to_warehouse, quantity, transfer_type, notes, user_id)
+        VALUES (?, ?, 'supplier', 'main', ?, 'purchase_split', ?, ?)
+      `, [`${purchaseNumber}-${item.product_id}-M`, item.product_id, mainQty, `توريد مشتريات للمقر الرئيسي فاتورة ${purchaseNumber}`, userId || 1]);
+    } catch (trfErr) {}
+  }
+
+  // Register serial numbers mapped directly to Main or exact Vehicle
+  const hasExplicitBuckets = mainSerials.length > 0 || serialAllocBuckets.some(b => b.serials.length > 0);
+  if (hasExplicitBuckets) {
+    for (const s of mainSerials) {
+      if (!soldSerialsSet?.has(s)) {
+        await db.runAsync(`
+          INSERT INTO product_serials (product_id, serial_number, purchase_id, status, warehouse, side_warehouse_id)
+          VALUES (?, ?, ?, 'in_stock', 'main', NULL)
+        `, [item.product_id, s, purchaseId]);
+      }
+    }
+    for (const bucket of serialAllocBuckets) {
+      for (const s of bucket.serials) {
+        if (!soldSerialsSet?.has(s)) {
+          await db.runAsync(`
+            INSERT INTO product_serials (product_id, serial_number, purchase_id, status, warehouse, side_warehouse_id)
+            VALUES (?, ?, ?, 'in_stock', 'side', ?)
+          `, [item.product_id, s, purchaseId, bucket.resolvedVId]);
+        }
+      }
+    }
+  } else {
+    const flatSerials = parseSerialsField(item.serial_numbers !== undefined ? item.serial_numbers : item.serials_text);
+    let idx = 0;
+    for (let m = 0; m < mainQty && idx < flatSerials.length; m++, idx++) {
+      const s = flatSerials[idx];
+      if (!soldSerialsSet?.has(s)) {
+        await db.runAsync(`
+          INSERT INTO product_serials (product_id, serial_number, purchase_id, status, warehouse, side_warehouse_id)
+          VALUES (?, ?, ?, 'in_stock', 'main', NULL)
+        `, [item.product_id, s, purchaseId]);
+      }
+    }
+    for (const bucket of serialAllocBuckets) {
+      for (let q = 0; q < bucket.quantity && idx < flatSerials.length; q++, idx++) {
+        const s = flatSerials[idx];
+        if (!soldSerialsSet?.has(s)) {
+          await db.runAsync(`
+            INSERT INTO product_serials (product_id, serial_number, purchase_id, status, warehouse, side_warehouse_id)
+            VALUES (?, ?, ?, 'in_stock', 'side', ?)
+          `, [item.product_id, s, purchaseId, bucket.resolvedVId]);
+        }
+      }
+    }
+    while (idx < flatSerials.length) {
+      const s = flatSerials[idx++];
+      if (!soldSerialsSet?.has(s)) {
+        await db.runAsync(`
+          INSERT INTO product_serials (product_id, serial_number, purchase_id, status, warehouse, side_warehouse_id)
+          VALUES (?, ?, ?, 'in_stock', 'main', NULL)
+        `, [item.product_id, s, purchaseId]);
+      }
+    }
+  }
+}
+
+/**
+ * Safely reverts stock additions (main + per-vehicle) previously applied by a purchase invoice.
+ */
+async function revertPurchaseItemsStock(purchaseId) {
+  const oldItems = await db.allAsync('SELECT * FROM purchase_items WHERE purchase_id = ?', [purchaseId]);
+  for (const oldIt of oldItems) {
+    const oldMain = oldIt.main_quantity !== undefined && oldIt.main_quantity !== null ? Number(oldIt.main_quantity) : Number(oldIt.quantity);
+    const oldSide = oldIt.side_quantity !== undefined && oldIt.side_quantity !== null ? Number(oldIt.side_quantity) : 0;
+
+    await db.runAsync(
+      `UPDATE products SET stock_quantity = MAX(0, stock_quantity - ?) WHERE id = ?`,
+      [oldMain, oldIt.product_id]
+    );
+
+    let parsedAllocs = [];
+    if (oldIt.side_allocations_json) {
+      try {
+        const arr = JSON.parse(oldIt.side_allocations_json);
+        if (Array.isArray(arr)) parsedAllocs = arr;
+      } catch (e) {}
+    }
+
+    if (parsedAllocs.length > 0) {
+      for (const alloc of parsedAllocs) {
+        const q = Number(alloc.quantity) || 0;
+        if (q > 0 && alloc.vehicle_id) {
+          await db.runAsync(
+            `UPDATE side_warehouse_stock SET quantity = MAX(0, quantity - ?), updated_at = CURRENT_TIMESTAMP
+             WHERE warehouse_id = ? AND product_id = ?`,
+            [q, Number(alloc.vehicle_id), oldIt.product_id]
+          );
+        }
+      }
+      await syncProductSideStockTotal(db, oldIt.product_id);
+    } else if (oldSide > 0) {
+      const defVId = await resolveSideVehicleId(null);
+      await db.runAsync(
+        `UPDATE side_warehouse_stock SET quantity = MAX(0, quantity - ?), updated_at = CURRENT_TIMESTAMP
+         WHERE warehouse_id = ? AND product_id = ?`,
+        [oldSide, defVId, oldIt.product_id]
+      );
+      await syncProductSideStockTotal(db, oldIt.product_id);
+    }
+  }
+}
 
 // GET /api/purchases - List all purchase bills
 router.get('/', verifyToken, async (req, res) => {
@@ -65,15 +304,27 @@ router.get('/:id', verifyToken, async (req, res) => {
       WHERE pi.purchase_id = ?
     `, [id]);
 
+    const parsedItems = items.map(it => {
+      let side_allocations = [];
+      if (it.side_allocations_json) {
+        try {
+          const arr = JSON.parse(it.side_allocations_json);
+          if (Array.isArray(arr)) side_allocations = arr;
+        } catch (e) {}
+      }
+      return { ...it, side_allocations };
+    });
+
     const serials = await db.allAsync(`
-      SELECT ps.*, pr.name as product_name
+      SELECT ps.*, pr.name as product_name, sw.name as side_vehicle_name
       FROM product_serials ps
       JOIN products pr ON ps.product_id = pr.id
+      LEFT JOIN side_warehouses sw ON ps.side_warehouse_id = sw.id
       WHERE ps.purchase_id = ?
       ORDER BY ps.id ASC
     `, [id]);
 
-    res.json({ success: true, purchase, items, serials });
+    res.json({ success: true, purchase, items: parsedItems, serials });
   } catch (error) {
     console.error('Error fetching purchase details:', error);
     res.status(500).json({ success: false, message: 'فشل في استرجاع تفاصيل الفاتورة' });
@@ -90,39 +341,50 @@ async function validatePurchaseSerials(items, excludePurchaseId = null) {
     const pId = Number(item.product_id);
     const prod = await db.getAsync('SELECT id, name, has_serial FROM products WHERE id = ?', [pId]);
     const productName = prod ? prod.name : `الصنف #${pId}`;
-    const qty = Number(item.quantity) || 1;
+
+    const { qty, mainQty, sideQty, mainSerials, sideAllocations } = resolvePurchaseItemAllocations(item);
+    if (mainQty + sideQty !== qty) {
+      return {
+        valid: false,
+        message: `مجموع الكميات الموزعة على المقر والمخازن الجانبية (${mainQty + sideQty}) لا يطابق إجمالي كمية البند (${qty}) للصنف (${productName})`
+      };
+    }
 
     // Collect serials for this item cleanly without cross-field duplication
     const itemSerials = [];
-    
-    // Check main warehouse serials
-    const mainList = Array.isArray(item.main_serials)
-      ? item.main_serials
-      : (typeof item.main_serials_text === 'string' ? item.main_serials_text.split(/[\n,]+/) : []);
-    
-    for (const raw of mainList) {
-      const s = String(raw).trim();
-      if (s) itemSerials.push({ serial: s, warehouse: 'main' });
+    for (const s of mainSerials) {
+      itemSerials.push({ serial: s, warehouse: 'main' });
+    }
+    for (const alloc of sideAllocations) {
+      for (const s of alloc.serials) {
+        itemSerials.push({ serial: s, warehouse: 'side', vehicle_id: alloc.vehicle_id });
+      }
     }
 
-    // Check side warehouse serials
-    const sideList = Array.isArray(item.side_serials)
-      ? item.side_serials
-      : (typeof item.side_serials_text === 'string' ? item.side_serials_text.split(/[\n,]+/) : []);
-
-    for (const raw of sideList) {
-      const s = String(raw).trim();
-      if (s) itemSerials.push({ serial: s, warehouse: 'side' });
+    const hasExplicitBuckets = mainSerials.length > 0 || sideAllocations.some(a => a.serials.length > 0);
+    if (hasExplicitBuckets) {
+      if (mainSerials.length !== mainQty) {
+        return {
+          valid: false,
+          message: `عدد سرايل المقر الرئيسي (${mainSerials.length}) يجب أن يطابق الكمية المخصصة للمقر (${mainQty}) للصنف (${productName})`
+        };
+      }
+      for (const alloc of sideAllocations) {
+        if (alloc.serials.length !== alloc.quantity) {
+          const vLabel = alloc.vehicle_name || (alloc.vehicle_id ? `العربية #${alloc.vehicle_id}` : 'المخزن الجانبي');
+          return {
+            valid: false,
+            message: `عدد سرايل (${vLabel}) هو (${alloc.serials.length}) ويجب أن يطابق الكمية المخصصة لها (${alloc.quantity}) للصنف (${productName})`
+          };
+        }
+      }
     }
 
     // Fallback if neither main nor side lists were provided, check serial_numbers or serials_text
     if (itemSerials.length === 0) {
-      const fallbackList = Array.isArray(item.serial_numbers)
-        ? item.serial_numbers
-        : (typeof item.serials_text === 'string' ? item.serials_text.split(/[\n,]+/) : []);
-      for (const raw of fallbackList) {
-        const s = String(raw).trim();
-        if (s) itemSerials.push({ serial: s, warehouse: 'main' });
+      const fallbackList = parseSerialsField(item.serial_numbers !== undefined ? item.serial_numbers : item.serials_text);
+      for (const s of fallbackList) {
+        itemSerials.push({ serial: s, warehouse: 'main' });
       }
     }
 
@@ -285,111 +547,16 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
 
     const purchaseId = purResult.lastID;
 
-    // Insert items & update product stock & cost
+    // Insert items & update product stock & cost across Main + multiple Side Vehicles
     for (const item of items) {
-      const qty = Number(item.quantity) || 1;
-      const cost = Number(item.unit_cost) || 0;
-      const totalCost = item._computedTotalCost !== undefined ? item._computedTotalCost : (qty * cost);
-
-      // Split between main and side warehouse
-      let mainQty = item.main_quantity !== undefined ? Number(item.main_quantity) : qty;
-      let sideQty = item.side_quantity !== undefined ? Number(item.side_quantity) : 0;
-      
-      if (mainQty + sideQty !== qty) {
-        if (mainQty <= qty && sideQty === 0) {
-          sideQty = qty - mainQty;
-        } else if (sideQty <= qty && mainQty === 0) {
-          mainQty = qty - sideQty;
-        } else {
-          mainQty = qty;
-          sideQty = 0;
-        }
-      }
-
-      await db.runAsync(`
-        INSERT INTO purchase_items (purchase_id, product_id, quantity, unit_cost, total_cost, main_quantity, side_quantity, discount_type, discount_percent, discount_amount)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `, [
-        purchaseId, 
-        item.product_id, 
-        qty, 
-        cost, 
-        totalCost, 
-        mainQty, 
-        sideQty,
-        item._computedDiscountType || 'fixed',
-        item._computedDiscountPercent || 0,
-        item._computedDiscountAmount || 0
-      ]);
-
-      // Increase stock in both warehouses accordingly and update purchase_price
-      await db.runAsync(`
-        UPDATE products 
-        SET stock_quantity = stock_quantity + ?,
-            side_stock_quantity = side_stock_quantity + ?,
-            purchase_price = ?
-        WHERE id = ?
-      `, [mainQty, sideQty, cost, item.product_id]);
-
-      // Record in inventory_transfers if split
-      try {
-        if (sideQty > 0) {
-          await db.runAsync(`
-            INSERT INTO inventory_transfers 
-            (transfer_number, product_id, from_warehouse, to_warehouse, quantity, transfer_type, notes, user_id)
-            VALUES (?, ?, 'supplier', 'side', ?, 'purchase_split', ?, ?)
-          `, [`${purchaseNumber}-${item.product_id}`, item.product_id, sideQty, `توريد مشتريات للمخزن الجانبي فاتورة ${purchaseNumber}`, req.user?.id || 1]);
-        }
-        if (mainQty > 0) {
-          await db.runAsync(`
-            INSERT INTO inventory_transfers 
-            (transfer_number, product_id, from_warehouse, to_warehouse, quantity, transfer_type, notes, user_id)
-            VALUES (?, ?, 'supplier', 'main', ?, 'purchase_split', ?, ?)
-          `, [`${purchaseNumber}-${item.product_id}-M`, item.product_id, mainQty, `توريد مشتريات للمقر الرئيسي فاتورة ${purchaseNumber}`, req.user?.id || 1]);
-        }
-      } catch (trfErr) {}
-
-      // Register serial numbers with explicit warehouse allocation (main vs side)
-      const mainSerialsList = Array.isArray(item.main_serials) 
-        ? item.main_serials 
-        : (item.main_serials_text ? item.main_serials_text.split(/[\n,]+/).map(s => s.trim()).filter(Boolean) : []);
-      const sideSerialsList = Array.isArray(item.side_serials) 
-        ? item.side_serials 
-        : (item.side_serials_text ? item.side_serials_text.split(/[\n,]+/).map(s => s.trim()).filter(Boolean) : []);
-
-      if (mainSerialsList.length > 0 || sideSerialsList.length > 0) {
-        for (const s of mainSerialsList) {
-          const cleanSerial = String(s).trim();
-          if (cleanSerial) {
-            await db.runAsync(`
-              INSERT INTO product_serials (product_id, serial_number, purchase_id, status, warehouse)
-              VALUES (?, ?, ?, 'in_stock', 'main')
-            `, [item.product_id, cleanSerial, purchaseId]);
-          }
-        }
-        for (const s of sideSerialsList) {
-          const cleanSerial = String(s).trim();
-          if (cleanSerial) {
-            await db.runAsync(`
-              INSERT INTO product_serials (product_id, serial_number, purchase_id, status, warehouse)
-              VALUES (?, ?, ?, 'in_stock', 'side')
-            `, [item.product_id, cleanSerial, purchaseId]);
-          }
-        }
-      } else if (item.serial_numbers && Array.isArray(item.serial_numbers)) {
-        let sIdx = 0;
-        for (const s of item.serial_numbers) {
-          const cleanSerial = String(s).trim();
-          if (cleanSerial) {
-            const targetWh = sIdx < mainQty ? 'main' : 'side';
-            sIdx++;
-            await db.runAsync(`
-              INSERT INTO product_serials (product_id, serial_number, purchase_id, status, warehouse)
-              VALUES (?, ?, ?, 'in_stock', ?)
-            `, [item.product_id, cleanSerial, purchaseId, targetWh]);
-          }
-        }
-      }
+      await applyPurchaseItemStockAndSerials({
+        item,
+        purchaseId,
+        purchaseNumber,
+        userId: req.user?.id || 1,
+        cost: Number(item.unit_cost) || 0,
+        soldSerialsSet: null
+      });
     }
 
     // Update supplier balance if remaining debt
@@ -454,13 +621,14 @@ router.put('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
     // 2. Check if any previously recorded serial for this purchase was ALREADY SOLD
     const oldSerials = await db.allAsync('SELECT * FROM product_serials WHERE purchase_id = ?', [id]);
     const soldSerials = oldSerials.filter(s => s.status === 'sold');
+    const soldSerialsSet = new Set(soldSerials.map(s => s.serial_number));
     if (soldSerials.length > 0) {
-      // Check that all sold serials are still included in new items
       const newSerialsSet = new Set();
       items.forEach(it => {
-        if (it.serial_numbers && Array.isArray(it.serial_numbers)) {
-          it.serial_numbers.forEach(s => newSerialsSet.add(String(s).trim()));
-        }
+        const { mainSerials, sideAllocations } = resolvePurchaseItemAllocations(it);
+        mainSerials.forEach(s => newSerialsSet.add(s));
+        sideAllocations.forEach(a => a.serials.forEach(s => newSerialsSet.add(s)));
+        parseSerialsField(it.serial_numbers !== undefined ? it.serial_numbers : it.serials_text).forEach(s => newSerialsSet.add(s));
       });
 
       for (const soldS of soldSerials) {
@@ -473,19 +641,8 @@ router.put('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
       }
     }
 
-    // 3. Revert old stock impact of this purchase
-    const oldItems = await db.allAsync('SELECT * FROM purchase_items WHERE purchase_id = ?', [id]);
-    for (const oldIt of oldItems) {
-      const oldMain = oldIt.main_quantity !== undefined && oldIt.main_quantity !== null ? Number(oldIt.main_quantity) : Number(oldIt.quantity);
-      const oldSide = oldIt.side_quantity !== undefined && oldIt.side_quantity !== null ? Number(oldIt.side_quantity) : 0;
-
-      await db.runAsync(`
-        UPDATE products 
-        SET stock_quantity = MAX(0, stock_quantity - ?),
-            side_stock_quantity = MAX(0, side_stock_quantity - ?)
-        WHERE id = ?
-      `, [oldMain, oldSide, oldIt.product_id]);
-    }
+    // 3. Revert old stock impact of this purchase (main + per-vehicle)
+    await revertPurchaseItemsStock(id);
 
     // 4. Remove old in-stock serials of this purchase
     await db.runAsync(`
@@ -540,103 +697,16 @@ router.put('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
       WHERE id = ?
     `, [supplier_id, totalAmount, paid, remaining, payment_method, paymentStatus, notes || '', id]);
 
-    // 9. Insert new items and apply new stock
+    // 9. Insert new items and apply new stock across Main + multiple Side Vehicles
     for (const item of items) {
-      const qty = Number(item.quantity) || 1;
-      const cost = Number(item.unit_cost) || 0;
-      const totalCost = item._computedTotalCost !== undefined ? item._computedTotalCost : (qty * cost);
-
-      let mainQty = item.main_quantity !== undefined ? Number(item.main_quantity) : qty;
-      let sideQty = item.side_quantity !== undefined ? Number(item.side_quantity) : 0;
-      
-      if (mainQty + sideQty !== qty) {
-        if (mainQty <= qty && sideQty === 0) {
-          sideQty = qty - mainQty;
-        } else if (sideQty <= qty && mainQty === 0) {
-          mainQty = qty - sideQty;
-        } else {
-          mainQty = qty;
-          sideQty = 0;
-        }
-      }
-
-      await db.runAsync(`
-        INSERT INTO purchase_items (purchase_id, product_id, quantity, unit_cost, total_cost, main_quantity, side_quantity, discount_type, discount_percent, discount_amount)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `, [
-        id, 
-        item.product_id, 
-        qty, 
-        cost, 
-        totalCost, 
-        mainQty, 
-        sideQty,
-        item._computedDiscountType || 'fixed',
-        item._computedDiscountPercent || 0,
-        item._computedDiscountAmount || 0
-      ]);
-
-      // Add new stock to products
-      await db.runAsync(`
-        UPDATE products 
-        SET stock_quantity = stock_quantity + ?,
-            side_stock_quantity = side_stock_quantity + ?,
-            purchase_price = ?
-        WHERE id = ?
-      `, [mainQty, sideQty, cost, item.product_id]);
-
-      // Insert new serials with warehouse allocation
-      const mainSerialsList = Array.isArray(item.main_serials) 
-        ? item.main_serials 
-        : (item.main_serials_text ? item.main_serials_text.split(/[\n,]+/).map(s => s.trim()).filter(Boolean) : []);
-      const sideSerialsList = Array.isArray(item.side_serials) 
-        ? item.side_serials 
-        : (item.side_serials_text ? item.side_serials_text.split(/[\n,]+/).map(s => s.trim()).filter(Boolean) : []);
-
-      if (mainSerialsList.length > 0 || sideSerialsList.length > 0) {
-        for (const s of mainSerialsList) {
-          const cleanSerial = String(s).trim();
-          if (cleanSerial) {
-            const alreadySold = soldSerials.find(x => x.serial_number === cleanSerial);
-            if (!alreadySold) {
-              await db.runAsync(`
-                INSERT INTO product_serials (product_id, serial_number, purchase_id, status, warehouse)
-                VALUES (?, ?, ?, 'in_stock', 'main')
-              `, [item.product_id, cleanSerial, id]);
-            }
-          }
-        }
-        for (const s of sideSerialsList) {
-          const cleanSerial = String(s).trim();
-          if (cleanSerial) {
-            const alreadySold = soldSerials.find(x => x.serial_number === cleanSerial);
-            if (!alreadySold) {
-              await db.runAsync(`
-                INSERT INTO product_serials (product_id, serial_number, purchase_id, status, warehouse)
-                VALUES (?, ?, ?, 'in_stock', 'side')
-              `, [item.product_id, cleanSerial, id]);
-            }
-          }
-        }
-      } else if (item.serial_numbers && Array.isArray(item.serial_numbers)) {
-        let sIdx = 0;
-        for (const s of item.serial_numbers) {
-          const cleanSerial = String(s).trim();
-          if (cleanSerial) {
-            const targetWh = sIdx < mainQty ? 'main' : 'side';
-            sIdx++;
-            
-            // Check if this serial was already preserved as sold
-            const alreadySold = soldSerials.find(x => x.serial_number === cleanSerial);
-            if (!alreadySold) {
-              await db.runAsync(`
-                INSERT INTO product_serials (product_id, serial_number, purchase_id, status, warehouse)
-                VALUES (?, ?, ?, 'in_stock', ?)
-              `, [item.product_id, cleanSerial, id, targetWh]);
-            }
-          }
-        }
-      }
+      await applyPurchaseItemStockAndSerials({
+        item,
+        purchaseId: id,
+        purchaseNumber: existingPurchase.purchase_number || `PUR-${id}`,
+        userId: req.user?.id || 1,
+        cost: Number(item.unit_cost) || 0,
+        soldSerialsSet
+      });
     }
 
     // 10. Update supplier balance with new remaining debt
@@ -690,19 +760,8 @@ router.delete('/:id', verifyToken, requireAdminOrActionToken, async (req, res) =
       });
     }
 
-    // 2. Revert inventory quantities added by this purchase
-    const items = await db.allAsync('SELECT * FROM purchase_items WHERE purchase_id = ?', [id]);
-    for (const item of items) {
-      const mainQty = item.main_quantity !== undefined && item.main_quantity !== null ? Number(item.main_quantity) : Number(item.quantity);
-      const sideQty = item.side_quantity !== undefined && item.side_quantity !== null ? Number(item.side_quantity) : 0;
-
-      await db.runAsync(`
-        UPDATE products 
-        SET stock_quantity = MAX(0, stock_quantity - ?),
-            side_stock_quantity = MAX(0, side_stock_quantity - ?)
-        WHERE id = ?
-      `, [mainQty, sideQty, item.product_id]);
-    }
+    // 2. Revert inventory quantities added by this purchase (main + per-vehicle)
+    await revertPurchaseItemsStock(id);
 
     // 3. Remove in-stock serials of this purchase
     await db.runAsync(`

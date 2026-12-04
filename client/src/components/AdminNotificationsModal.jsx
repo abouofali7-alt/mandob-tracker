@@ -586,7 +586,18 @@ export default function AdminNotificationsModal({ isOpen, onClose, setActiveTab 
               ))}
 
               {/* 4.2 Stock Transfer Requests */}
-              {(activeSubTab === 'all' || activeSubTab === 'requests') && stockRequests.map(sr => (
+              {(activeSubTab === 'all' || activeSubTab === 'requests') && stockRequests.map(sr => {
+                const fromLabel = sr.from_label || (sr.from_warehouse === 'main' ? 'المقر الرئيسي' : (sr.side_vehicle_name || sr.from_vehicle_name || 'المخزن الجانبي'));
+                const toLabel = sr.to_label || (sr.to_warehouse === 'main' ? 'المقر الرئيسي' : (sr.to_side_vehicle_name || sr.to_vehicle_name || (sr.from_warehouse !== 'side' ? sr.side_vehicle_name : null) || 'المخزن الجانبي'));
+                const isOutgoingToSide = sr.from_warehouse === 'main' && sr.to_warehouse === 'side';
+                const isIncomingToMain = sr.from_warehouse === 'side' && sr.to_warehouse === 'main';
+                const dirBadge = isOutgoingToSide
+                  ? { label: `📤 رايح / صرف من المقر ➔ إلى ${toLabel}`, cls: 'bg-indigo-100 text-indigo-800 border-indigo-200' }
+                  : isIncomingToMain
+                  ? { label: `📥 جاي / وارد من ${fromLabel} ➔ إلى المقر`, cls: 'bg-emerald-100 text-emerald-800 border-emerald-200' }
+                  : { label: `🔄 نقل بين عربيات (${fromLabel} ➔ ${toLabel})`, cls: 'bg-amber-100 text-amber-800 border-amber-200' };
+
+                return (
                 <div 
                   key={`sr-${sr.id}`}
                   className="p-3.5 bg-cyan-50/70 border border-cyan-200 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs"
@@ -595,12 +606,17 @@ export default function AdminNotificationsModal({ isOpen, onClose, setActiveTab 
                     <div className="p-2 bg-cyan-600 text-white rounded-xl shrink-0 mt-0.5">
                       <Layers className="w-5 h-5" />
                     </div>
-                    <div>
+                    <div className="space-y-1">
                       <div className="font-black text-cyan-950 text-sm">
                         طلب تحويل مخزون #{sr.request_number}: {sr.product_name} ({sr.quantity} {sr.unit || 'قطعة'})
                       </div>
-                      <div className="text-cyan-900 text-xs mt-1">
-                        مقدم الطلب: <strong>{sr.requester_name}</strong> | من: {sr.from_warehouse === 'main' ? 'المخزن الرئيسي' : 'المخزن الجانبي'} ← إلى: {sr.to_warehouse === 'main' ? 'المخزن الرئيسي' : 'المخزن الجانبي'}
+                      <div>
+                        <span className={`inline-block text-[11px] font-black px-2 py-0.5 rounded-lg border ${dirBadge.cls}`}>
+                          {dirBadge.label}
+                        </span>
+                      </div>
+                      <div className="text-cyan-900 text-xs">
+                        مقدم الطلب: <strong>{sr.requester_name}</strong> | من: <strong>{sr.from_warehouse === 'main' ? '🏢 ' : '🚐 '}{fromLabel}</strong> ➔ إلى: <strong>{sr.to_warehouse === 'main' ? '🏢 ' : '🚐 '}{toLabel}</strong>
                       </div>
                       {sr.notes && (
                         <div className="text-[11px] text-cyan-800 mt-0.5">ملاحظات: {sr.notes}</div>
@@ -619,7 +635,8 @@ export default function AdminNotificationsModal({ isOpen, onClose, setActiveTab 
                     <ChevronRight className="w-3.5 h-3.5" />
                   </button>
                 </div>
-              ))}
+                );
+              })}
 
               {/* 5. Active Reserved Offers */}
               {(activeSubTab === 'all' || activeSubTab === 'offers') && reservedOffers.map(off => (
