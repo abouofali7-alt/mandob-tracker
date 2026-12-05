@@ -6,7 +6,7 @@ import {
   HelpCircle, ShieldCheck, AlertCircle, ArrowUpRight 
 } from 'lucide-react';
 
-const SAMPLE_MAKE_BLUEPRINT_CODE = `{
+const buildBlueprintCode = (origin, webhookSecret = '') => `{
   "name": "Smart-Rep-Tracking-Mapbox-Make",
   "flow": [
     {
@@ -25,8 +25,14 @@ const SAMPLE_MAKE_BLUEPRINT_CODE = `{
       "id": 3,
       "module": "http:ActionMakeRequest",
       "parameters": {
-        "url": "${window.location.origin}/api/tracking/make-webhook",
-        "method": "POST"
+        "url": "${origin}/api/tracking/make-webhook",
+        "method": "POST",
+        "headers": [
+          {
+            "name": "X-Webhook-Secret",
+            "value": "${webhookSecret || 'YOUR_INBOUND_WEBHOOK_SECRET'}"
+          }
+        ]
       }
     }
   ]
@@ -35,10 +41,12 @@ const SAMPLE_MAKE_BLUEPRINT_CODE = `{
 export default function MakeIntegrationGuideModal({ onClose, onSaved }) {
   const [mapboxToken, setMapboxToken] = useState('');
   const [makeWebhookUrl, setMakeWebhookUrl] = useState('');
+  const [inboundWebhookSecret, setInboundWebhookSecret] = useState('');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [copiedBlueprint, setCopiedBlueprint] = useState(false);
   const [copiedWebhookUrl, setCopiedWebhookUrl] = useState(false);
+  const [copiedSecret, setCopiedSecret] = useState(false);
   const [testResult, setTestResult] = useState(null);
   const [testingPing, setTestingPing] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
@@ -55,6 +63,7 @@ export default function MakeIntegrationGuideModal({ onClose, onSaved }) {
       if (res.success) {
         setMapboxToken(res.mapboxToken || '');
         setMakeWebhookUrl(res.makeWebhookUrl || '');
+        setInboundWebhookSecret(res.inboundWebhookSecret || '');
       }
     } catch (err) {
       console.error(err);
@@ -82,7 +91,7 @@ export default function MakeIntegrationGuideModal({ onClose, onSaved }) {
   };
 
   const handleCopyBlueprint = () => {
-    navigator.clipboard.writeText(SAMPLE_MAKE_BLUEPRINT_CODE);
+    navigator.clipboard.writeText(buildBlueprintCode(window.location.origin, inboundWebhookSecret));
     setCopiedBlueprint(true);
     setTimeout(() => setCopiedBlueprint(false), 3000);
   };
@@ -91,6 +100,13 @@ export default function MakeIntegrationGuideModal({ onClose, onSaved }) {
     navigator.clipboard.writeText(systemTargetWebhookUrl);
     setCopiedWebhookUrl(true);
     setTimeout(() => setCopiedWebhookUrl(false), 3000);
+  };
+
+  const handleCopyInboundSecret = () => {
+    if (!inboundWebhookSecret) return;
+    navigator.clipboard.writeText(inboundWebhookSecret);
+    setCopiedSecret(true);
+    setTimeout(() => setCopiedSecret(false), 3000);
   };
 
   const handleSendTestPing = async () => {
@@ -195,6 +211,28 @@ export default function MakeIntegrationGuideModal({ onClose, onSaved }) {
           <div className="bg-white p-2.5 rounded-xl border border-slate-200 text-xs font-mono text-slate-700 select-all break-all" dir="ltr">
             {systemTargetWebhookUrl}
           </div>
+
+          {inboundWebhookSecret && (
+            <div className="pt-2 border-t border-slate-200 space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4 text-emerald-600" />
+                  <span>مفتاح الحماية للـ Header (<code className="font-mono text-indigo-700">X-Webhook-Secret</code>):</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={handleCopyInboundSecret}
+                  className="text-xs text-emerald-700 hover:text-emerald-900 font-bold flex items-center gap-1 bg-white px-2.5 py-1 rounded-lg border border-slate-200 cursor-pointer shadow-xs"
+                >
+                  {copiedSecret ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedSecret ? 'تم النسخ' : 'نسخ المفتاح'}</span>
+                </button>
+              </div>
+              <div className="bg-white p-2.5 rounded-xl border border-emerald-200 text-xs font-mono text-slate-800 select-all break-all" dir="ltr">
+                {inboundWebhookSecret}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Settings Form */}
