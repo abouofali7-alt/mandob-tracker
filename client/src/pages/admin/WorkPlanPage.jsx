@@ -343,18 +343,30 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
     } else if (pendingWorkOrderDraft.stock_source) {
       setStockSource(pendingWorkOrderDraft.stock_source);
     }
+
+    const { bundles, totalInstallationFee, hasAnyInstallation } = getBundlesInstallationSummary(pendingWorkOrderDraft, []);
+    if (bundles.length > 0 && hasAnyInstallation) {
+      setWorkOrderCategory('installation');
+      if (totalInstallationFee > 0) {
+        setServiceFee(String(totalInstallationFee));
+        const installLabel = `تركيب: ${bundles.map(b => `${b.name}${b.qty > 1 ? ` (×${b.qty})` : ''}`).join(' + ')}`;
+        setMaintenanceNotes(installLabel);
+      }
+    }
+
     if (onConsumeWorkOrderDraft) {
       onConsumeWorkOrderDraft();
     }
   }, [pendingWorkOrderDraft, loading, customers]);
 
-  const getBundlesInstallationSummary = () => {
+  const getBundlesInstallationSummary = (sourceInvoiceDraft = linkedInvoiceDraft, sourcePlanItems = newPlanItems) => {
     const allSourceItems = [
-      ...(linkedInvoiceDraft?.items || []).map(it => ({ ...it, fromInvoice: true })),
-      ...newPlanItems.map(it => ({ ...it, fromInvoice: false }))
+      ...(sourceInvoiceDraft?.items || []).map(it => ({ ...it, fromInvoice: true })),
+      ...(sourcePlanItems || []).map(it => ({ ...it, fromInvoice: false }))
     ];
     const bundles = [];
     let totalInstallationFee = 0;
+    let totalRepInstallationCommission = 0;
 
     for (const item of allSourceItems) {
       const prod = products.find(p => Number(p.id) === Number(item.product_id));
@@ -362,19 +374,53 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
       if (!isBundle) continue;
       const qty = Number(item.quantity || 1);
       const unitInstallFee = Number(prod?.installation_fee ?? item.installation_fee ?? 0);
+      const unitRepComm = Number(prod?.installation_rep_commission ?? item.installation_rep_commission ?? 0);
       const lineInstallFee = Math.round(unitInstallFee * qty * 100) / 100;
+      const lineRepComm = Math.round(unitRepComm * qty * 100) / 100;
       totalInstallationFee += lineInstallFee;
+      totalRepInstallationCommission += lineRepComm;
       bundles.push({
         product_id: item.product_id,
         name: prod?.name || item.product_name || 'سلة منتجات',
         qty,
         unitFee: unitInstallFee,
         lineFee: lineInstallFee,
+        unitRepComm,
+        lineRepComm,
         fromInvoice: item.fromInvoice
       });
     }
 
-    return { bundles, totalInstallationFee: Math.round(totalInstallationFee * 100) / 100 };
+    const hasAnyInstallation = bundles.some(b => b.unitFee > 0 || b.unitRepComm > 0);
+    return {
+      bundles,
+      totalInstallationFee: Math.round(totalInstallationFee * 100) / 100,
+      totalRepInstallationCommission: Math.round(totalRepInstallationCommission * 100) / 100,
+      hasAnyInstallation
+    };
+  };
+
+  const syncAssignedRepsWithBundleCommission = (totalRepCommission, isInstallationContext) => {
+    setAssignedRepsList(prev => prev.map(r => {
+      if (isInstallationContext && totalRepCommission > 0) {
+        if (r.commission_source === 'bundle_installation' || Number(r.commission_value || 0) === 0) {
+          return {
+            ...r,
+            commission_type: 'fixed',
+            commission_value: totalRepCommission,
+            commission_source: 'bundle_installation'
+          };
+        }
+      } else if (r.commission_source === 'bundle_installation') {
+        return {
+          ...r,
+          commission_type: 'fixed',
+          commission_value: 0,
+          commission_source: 'default'
+        };
+      }
+      return r;
+    }));
   };
 
   const applyBundleInstallationFee = (mode = 'set') => {
@@ -396,12 +442,13 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
   const handleSelectWorkOrderCategory = (catId) => {
     setWorkOrderCategory(catId);
     if (catId === 'installation') {
-      const { bundles, totalInstallationFee } = getBundlesInstallationSummary();
+      const { bundles, totalInstallationFee, totalRepInstallationCommission, hasAnyInstallation } = getBundlesInstallationSummary();
       if (bundles.length > 0 && totalInstallationFee > 0) {
         setServiceFee(String(totalInstallationFee));
         const installLabel = `تركيب: ${bundles.map(b => `${b.name}${b.qty > 1 ? ` (×${b.qty})` : ''}`).join(' + ')}`;
         setMaintenanceNotes(prev => (!prev || !prev.trim() || prev.startsWith('تركيب:')) ? installLabel : prev);
       }
+      syncAssignedRepsWithBundleCommission(totalRepInstallationCommission, hasAnyInstallation);
     } else if (catId === 'maintenance' || catId === 'setup') {
       setServiceTypeFilter('matching');
       setServiceSearchQuery('');
@@ -457,10 +504,16 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
       alert('هذا المندوب مضاف بالفعل في أمر الشغل');
       return;
     }
+    const { totalRepInstallationCommission, hasAnyInstallation } = getBundlesInstallationSummary();
+    const useBundleInstallComm = hasAnyInstallation && totalRepInstallationCommission > 0 && (workOrderCategory === 'installation' || !workOrderCategory);
     const isFirst = assignedRepsList.length === 0;
     const isPiece = repObj.employment_type === 'piece_rate';
-    const cType = isPiece ? (repObj.default_commission_type || 'fixed') : 'fixed';
-    const cVal = isPiece ? Number(repObj.default_commission_value || 0) : 0;
+    const cType = useBundleInstallComm
+      ? 'fixed'
+      : (isPiece ? (repObj.default_commission_type || 'fixed') : 'fixed');
+    const cVal = useBundleInstallComm
+      ? totalRepInstallationCommission
+      : (isPiece ? Number(repObj.default_commission_value || 0) : 0);
 
     setAssignedRepsList(prev => [...prev, {
       rep_id: repObj.id,
@@ -469,6 +522,7 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
       employment_type: repObj.employment_type || 'salary',
       commission_type: cType,
       commission_value: cVal,
+      commission_source: useBundleInstallComm ? 'bundle_installation' : 'default',
       is_primary: isFirst ? 1 : 0
     }]);
   };
@@ -493,7 +547,7 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
   const handleUpdateRepCommission = (repId, field, val) => {
     setAssignedRepsList(prev => prev.map(r => {
       if (r.rep_id === repId) {
-        return { ...r, [field]: val };
+        return { ...r, [field]: val, commission_source: 'manual' };
       }
       return r;
     }));
@@ -765,32 +819,72 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
     }
 
     const maxAvail = getAvailableStockForPlan(prod);
-    setNewPlanItems(prev => {
-      const exists = prev.find(i => i.product_id === pId);
-      if (exists) {
-        const nextQty = Math.min(maxAvail, exists.quantity + 1);
-        return prev.map(i => i.product_id === pId ? { ...i, quantity: nextQty } : i);
+    const exists = newPlanItems.find(i => i.product_id === pId);
+    const nextPlanItems = exists
+      ? newPlanItems.map(i => i.product_id === pId ? { ...i, quantity: Math.min(maxAvail, i.quantity + 1) } : i)
+      : [...newPlanItems, { product_id: pId, quantity: 1, serial_numbers: [] }];
+
+    setNewPlanItems(nextPlanItems);
+
+    const addedBundleHasInstall = prod.item_type === 'bundle' && (Number(prod.installation_fee || 0) > 0 || Number(prod.installation_rep_commission || 0) > 0);
+    const { bundles, totalInstallationFee, totalRepInstallationCommission, hasAnyInstallation } = getBundlesInstallationSummary(linkedInvoiceDraft, nextPlanItems);
+
+    if (addedBundleHasInstall || (workOrderCategory === 'installation' && hasAnyInstallation)) {
+      if (addedBundleHasInstall) {
+        setWorkOrderCategory('installation');
       }
-      return [...prev, { product_id: pId, quantity: 1, serial_numbers: [] }];
-    });
+      if (totalInstallationFee > 0) {
+        setServiceFee(String(totalInstallationFee));
+        const installLabel = `تركيب: ${bundles.map(b => `${b.name}${b.qty > 1 ? ` (×${b.qty})` : ''}`).join(' + ')}`;
+        setMaintenanceNotes(prev => (!prev || !prev.trim() || prev.startsWith('تركيب:')) ? installLabel : prev);
+      }
+      syncAssignedRepsWithBundleCommission(totalRepInstallationCommission, true);
+    }
   };
 
   const handleRemoveProductFromPlan = (productId) => {
-    setNewPlanItems(prev => prev.filter(i => i.product_id !== productId));
+    const nextPlanItems = newPlanItems.filter(i => i.product_id !== productId);
+    setNewPlanItems(nextPlanItems);
+
+    const { bundles, totalInstallationFee, totalRepInstallationCommission, hasAnyInstallation } = getBundlesInstallationSummary(linkedInvoiceDraft, nextPlanItems);
+    if (workOrderCategory === 'installation') {
+      if (totalInstallationFee > 0) {
+        setServiceFee(String(totalInstallationFee));
+        const installLabel = `تركيب: ${bundles.map(b => `${b.name}${b.qty > 1 ? ` (×${b.qty})` : ''}`).join(' + ')}`;
+        setMaintenanceNotes(prev => (!prev || prev.trim().startsWith('تركيب:')) ? installLabel : prev);
+      } else if (bundles.length === 0) {
+        setServiceFee('');
+        setMaintenanceNotes(prev => (prev && prev.trim().startsWith('تركيب:')) ? '' : prev);
+      }
+      syncAssignedRepsWithBundleCommission(totalRepInstallationCommission, hasAnyInstallation);
+    }
   };
 
   const handleUpdateItemQty = (productId, newQty) => {
     const prod = products.find(p => p.id === productId);
     const maxQty = prod ? Math.max(1, getAvailableStockForPlan(prod)) : 9999;
     const clampedQty = Math.max(1, Math.min(maxQty, Number(newQty) || 1));
-    setNewPlanItems(prev => prev.map(i => {
+    const nextPlanItems = newPlanItems.map(i => {
       if (i.product_id === productId) {
         const curSerials = i.serial_numbers || [];
         const nextSerials = curSerials.length > clampedQty ? curSerials.slice(0, clampedQty) : curSerials;
         return { ...i, quantity: clampedQty, serial_numbers: nextSerials };
       }
       return i;
-    }));
+    });
+    setNewPlanItems(nextPlanItems);
+
+    if (prod?.item_type === 'bundle' && (workOrderCategory === 'installation' || Number(prod.installation_fee || 0) > 0 || Number(prod.installation_rep_commission || 0) > 0)) {
+      const { bundles, totalInstallationFee, totalRepInstallationCommission, hasAnyInstallation } = getBundlesInstallationSummary(linkedInvoiceDraft, nextPlanItems);
+      if (workOrderCategory === 'installation' && hasAnyInstallation) {
+        if (totalInstallationFee > 0) {
+          setServiceFee(String(totalInstallationFee));
+          const installLabel = `تركيب: ${bundles.map(b => `${b.name}${b.qty > 1 ? ` (×${b.qty})` : ''}`).join(' + ')}`;
+          setMaintenanceNotes(prev => (!prev || !prev.trim() || prev.startsWith('تركيب:')) ? installLabel : prev);
+        }
+        syncAssignedRepsWithBundleCommission(totalRepInstallationCommission, true);
+      }
+    }
   };
 
   const handleToggleSerialSelection = (productId, serialNumber) => {
@@ -2019,6 +2113,7 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
                         const prod = products.find(p => Number(p.id) === Number(it.product_id));
                         const isBundle = it.item_type === 'bundle' || prod?.item_type === 'bundle';
                         const installFee = Number(prod?.installation_fee ?? it.installation_fee ?? 0);
+                        const repInstallComm = Number(prod?.installation_rep_commission ?? it.installation_rep_commission ?? 0);
                         return (
                           <span key={idx} className={`text-[11px] font-bold bg-white px-2.5 py-1 rounded-lg border flex items-center gap-1.5 ${
                             isBundle ? 'border-purple-300 text-purple-900' : 'border-emerald-200 text-slate-800'
@@ -2026,7 +2121,9 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
                             <span>{it.product_name} × {it.quantity}</span>
                             {isBundle && (
                               <span className="text-[10px] bg-purple-100 text-purple-800 px-1.5 py-0.2 rounded font-bold">
-                                سلة{installFee > 0 ? ` • تركيب: ${(installFee * Number(it.quantity || 1)).toLocaleString()} ج.م` : ''}
+                                سلة
+                                {installFee > 0 ? ` • تركيب: ${(installFee * Number(it.quantity || 1)).toLocaleString()} ج.م` : ''}
+                                {repInstallComm > 0 ? ` • عمولة المندوب: ${(repInstallComm * Number(it.quantity || 1)).toLocaleString()} ج.م` : ''}
                               </span>
                             )}
                           </span>
@@ -2173,22 +2270,32 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
 
                   {/* Bundle Auto Installation Fee Panel (when category is 'installation') */}
                   {workOrderCategory === 'installation' && (() => {
-                    const { bundles, totalInstallationFee } = getBundlesInstallationSummary();
+                    const { bundles, totalInstallationFee, totalRepInstallationCommission } = getBundlesInstallationSummary();
                     if (bundles.length === 0) return null;
                     return (
                       <div className="p-3 bg-white rounded-xl border-2 border-emerald-300 space-y-2 shadow-2xs">
                         <div className="flex items-center justify-between flex-wrap gap-2">
                           <div className="flex items-center gap-1.5 text-xs font-black text-emerald-900">
-                            <span>🧺 رسوم التركيب المسجلة لسلات المنتجات المختارة:</span>
+                            <span>🧺 رسوم التركيب وعمولة المندوب لسلات المنتجات المختارة:</span>
                           </div>
-                          <span className="text-xs font-mono font-black text-emerald-700 bg-emerald-50 px-2.5 py-0.5 rounded-lg border border-emerald-200">
-                            الإجمالي: {totalInstallationFee.toLocaleString()} ج.م
-                          </span>
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-xs font-mono font-black text-emerald-700 bg-emerald-50 px-2.5 py-0.5 rounded-lg border border-emerald-200">
+                              التركيب: {totalInstallationFee.toLocaleString()} ج.م
+                            </span>
+                            {totalRepInstallationCommission > 0 && (
+                              <span className="text-xs font-mono font-black text-amber-800 bg-amber-50 px-2.5 py-0.5 rounded-lg border border-amber-200">
+                                👷 عمولة المندوب: {totalRepInstallationCommission.toLocaleString()} ج.م
+                              </span>
+                            )}
+                          </div>
                         </div>
                         <div className="flex flex-wrap gap-1.5">
                           {bundles.map((b, bIdx) => (
                             <span key={bIdx} className="text-[11px] font-bold bg-emerald-50/70 text-emerald-950 px-2.5 py-1 rounded-lg border border-emerald-200">
-                              {b.name} (×{b.qty}) ← <span className="font-mono text-emerald-700">{b.lineFee.toLocaleString()} ج.م</span>
+                              {b.name} (×{b.qty}) ← تركيب: <span className="font-mono text-emerald-700">{b.lineFee.toLocaleString()} ج.م</span>
+                              {b.lineRepComm > 0 && (
+                                <span className="text-amber-800"> | عمولة المندوب: <span className="font-mono">{b.lineRepComm.toLocaleString()} ج.م</span></span>
+                              )}
                             </span>
                           ))}
                         </div>
@@ -2873,6 +2980,12 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
                             </div>
                           </div>
                         </div>
+
+                        {rep.commission_source === 'bundle_installation' && Number(rep.commission_value || 0) > 0 && (
+                          <div className="text-[10px] text-emerald-800 bg-emerald-50/90 p-1.5 rounded-lg border border-emerald-200 font-bold">
+                            🛠️ تمت إضافة عمولة تركيب سلة المنتجات ({Number(rep.commission_value).toLocaleString()} ج.م) تلقائياً لهذا المندوب.
+                          </div>
+                        )}
 
                         {isPiece && (
                           <div className="text-[10px] text-amber-800 bg-amber-50/80 p-1.5 rounded-lg border border-amber-200 font-medium">

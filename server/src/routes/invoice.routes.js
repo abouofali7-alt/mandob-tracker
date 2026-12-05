@@ -746,7 +746,7 @@ router.post('/direct', verifyToken, requireAdminOrPermission('sales', 'work-plan
         return res.status(400).json({ success: false, message: 'كمية الصنف يجب أن تكون عدداً صحيحاً أكبر من الصفر' });
       }
 
-      const product = await db.getAsync('SELECT id, name, code, unit_price, wholesale_price, stock_quantity, item_type, has_serial, department, category, subcategory, installation_fee FROM products WHERE id = ?', [pId]);
+      const product = await db.getAsync('SELECT id, name, code, unit_price, wholesale_price, stock_quantity, item_type, has_serial, department, category, subcategory, installation_fee, installation_rep_commission FROM products WHERE id = ?', [pId]);
       if (!product) {
         return res.status(400).json({ success: false, message: `المنتج رقم ${pId} غير موجود` });
       }
@@ -1060,6 +1060,7 @@ router.post('/direct', verifyToken, requireAdminOrPermission('sales', 'work-plan
         total_price: itemTotal,
         item_type: product.item_type,
         installation_fee: Number(product.installation_fee || 0),
+        installation_rep_commission: Number(product.installation_rep_commission || 0),
         serial_numbers: cleanSerials,
         discount_type: dType,
         discount_percent: dPercent,
@@ -1426,6 +1427,7 @@ router.post('/direct', verifyToken, requireAdminOrPermission('sales', 'work-plan
           product_name: vi.product_name,
           item_type: vi.item_type,
           installation_fee: Number(vi.installation_fee || 0),
+          installation_rep_commission: Number(vi.installation_rep_commission || 0),
           quantity: vi.quantity,
           unit_price: vi.unit_price,
           serial_numbers: vi.serial_numbers || []

@@ -129,7 +129,7 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
     status = 'active', status_note = '',
     bundle_items = [],
     commission_type = 'percent', commission_value = 0, commission_base = 'sales',
-    installation_fee = 0, service_type = 'general'
+    installation_fee = 0, installation_rep_commission = 0, service_type = 'general'
   } = req.body;
 
   if (!code || !name || unit_price === undefined) {
@@ -197,6 +197,10 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
     if (!Number.isFinite(cleanInstallFee) || cleanInstallFee < 0) {
       return res.status(400).json({ success: false, message: 'قيمة رسوم التركيب غير صالحة (يجب أن تكون 0 أو أكبر)' });
     }
+    const cleanInstallRepComm = item_type === 'bundle' ? Number(installation_rep_commission || 0) : 0;
+    if (!Number.isFinite(cleanInstallRepComm) || cleanInstallRepComm < 0) {
+      return res.status(400).json({ success: false, message: 'قيمة عمولة المندوب للتركيب غير صالحة (يجب أن تكون 0 أو أكبر)' });
+    }
     const cleanServiceType = item_type === 'service'
       ? (['maintenance', 'setup', 'installation', 'general'].includes(service_type) ? service_type : 'general')
       : 'general';
@@ -204,8 +208,8 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
     const newProductId = await db.runInTransaction(async (tx) => {
       const result = await tx.runAsync(
         `INSERT INTO products 
-         (code, name, category, department, subcategory, unit, unit_price, wholesale_price, purchase_price, stock_quantity, item_type, barcode, has_serial, discount_type, discount_value, discount_end_date, min_stock, status, status_note, status_updated_at, commission_type, commission_value, commission_base, installation_fee, service_type)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?, ?, ?)`,
+         (code, name, category, department, subcategory, unit, unit_price, wholesale_price, purchase_price, stock_quantity, item_type, barcode, has_serial, discount_type, discount_value, discount_end_date, min_stock, status, status_note, status_updated_at, commission_type, commission_value, commission_base, installation_fee, installation_rep_commission, service_type)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?, ?, ?, ?)`,
         [
           code.trim(), 
           name.trim(), 
@@ -230,6 +234,7 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
           cleanCommValue,
           cleanCommBase,
           cleanInstallFee,
+          cleanInstallRepComm,
           cleanServiceType
         ]
       );
@@ -280,7 +285,7 @@ router.put('/:id', verifyToken, requireProductsManage, requireProductAction, asy
     status, status_note,
     bundle_items = [],
     commission_type, commission_value, commission_base,
-    installation_fee, service_type
+    installation_fee, installation_rep_commission, service_type
   } = req.body;
   const productId = req.params.id;
 
@@ -363,6 +368,14 @@ router.put('/:id', verifyToken, requireProductsManage, requireProductAction, asy
     if (!Number.isFinite(cleanInstallFee) || cleanInstallFee < 0) {
       return res.status(400).json({ success: false, message: 'قيمة رسوم التركيب غير صالحة (يجب أن تكون 0 أو أكبر)' });
     }
+    const cleanInstallRepComm = resolvedItemType === 'bundle'
+      ? (installation_rep_commission !== undefined && installation_rep_commission !== null && installation_rep_commission !== ''
+          ? Number(installation_rep_commission)
+          : Number(existing.installation_rep_commission || 0))
+      : 0;
+    if (!Number.isFinite(cleanInstallRepComm) || cleanInstallRepComm < 0) {
+      return res.status(400).json({ success: false, message: 'قيمة عمولة المندوب للتركيب غير صالحة (يجب أن تكون 0 أو أكبر)' });
+    }
     const cleanServiceType = resolvedItemType === 'service'
       ? (service_type !== undefined
           ? (['maintenance', 'setup', 'installation', 'general'].includes(service_type) ? service_type : 'general')
@@ -375,7 +388,7 @@ router.put('/:id', verifyToken, requireProductsManage, requireProductAction, asy
          SET code = ?, name = ?, category = ?, department = ?, subcategory = ?, unit = ?, 
              unit_price = ?, wholesale_price = ?, purchase_price = ?, stock_quantity = ?, 
              item_type = ?, barcode = ?, has_serial = ?, discount_type = ?, discount_value = ?, discount_end_date = ?, min_stock = ?,
-             commission_type = ?, commission_value = ?, commission_base = ?, installation_fee = ?, service_type = ?
+             commission_type = ?, commission_value = ?, commission_base = ?, installation_fee = ?, installation_rep_commission = ?, service_type = ?
          WHERE id = ?`,
         [
           code.trim(), 
@@ -399,6 +412,7 @@ router.put('/:id', verifyToken, requireProductsManage, requireProductAction, asy
           cleanCommValue,
           cleanCommBase,
           cleanInstallFee,
+          cleanInstallRepComm,
           cleanServiceType,
           productId
         ]

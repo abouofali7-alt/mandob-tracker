@@ -973,6 +973,7 @@ export default function SalesPage({ onConvertToWorkOrder }) {
               product_name: it.product_name,
               item_type: matchedProd?.item_type || it.item_type || 'product',
               installation_fee: Number(matchedProd?.installation_fee ?? it.installation_fee ?? 0),
+              installation_rep_commission: Number(matchedProd?.installation_rep_commission ?? it.installation_rep_commission ?? 0),
               quantity: it.quantity,
               unit_price: it.unit_price,
               serial_numbers: it.serial_numbers || []

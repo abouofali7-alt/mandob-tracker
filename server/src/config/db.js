@@ -8,7 +8,7 @@ const bcrypt = require('bcryptjs');
 
 let db;
 
-const SCHEMA_VERSION = '2026.12.05.2';
+const SCHEMA_VERSION = '2026.12.05.3';
 
 const rawTursoUrl = process.env.TURSO_DATABASE_URL ? process.env.TURSO_DATABASE_URL.trim() : '';
 const rawTursoAuthToken = process.env.TURSO_AUTH_TOKEN ? process.env.TURSO_AUTH_TOKEN.trim() : '';
@@ -1532,6 +1532,9 @@ async function initDB() {
     await db.runAsync("ALTER TABLE products ADD COLUMN installation_fee REAL DEFAULT 0;");
   } catch (e) {}
   try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN installation_rep_commission REAL DEFAULT 0;");
+  } catch (e) {}
+  try {
     await db.runAsync("ALTER TABLE products ADD COLUMN service_type TEXT DEFAULT 'general';");
   } catch (e) {}
   try {
@@ -1560,6 +1563,9 @@ async function initDB() {
   // 8. Bundle Installation Fees, Service Categories & Invoice Vehicle Stock Source Columns
   try {
     await db.runAsync("ALTER TABLE products ADD COLUMN installation_fee REAL DEFAULT 0;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN installation_rep_commission REAL DEFAULT 0;");
   } catch (e) {}
   try {
     await db.runAsync("ALTER TABLE products ADD COLUMN service_type TEXT DEFAULT 'general';");
@@ -1636,6 +1642,9 @@ async function initDB() {
   // 8. Bundle Installation Fees, Service Categories & Invoice Vehicle Stock Source Columns
   try {
     await db.runAsync("ALTER TABLE products ADD COLUMN installation_fee REAL DEFAULT 0;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN installation_rep_commission REAL DEFAULT 0;");
   } catch (e) {}
   try {
     await db.runAsync("ALTER TABLE products ADD COLUMN service_type TEXT DEFAULT 'general';");
@@ -1733,6 +1742,9 @@ async function initDB() {
   // 8. Bundle Installation Fees, Service Categories & Invoice Vehicle Stock Source Columns
   try {
     await db.runAsync("ALTER TABLE products ADD COLUMN installation_fee REAL DEFAULT 0;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN installation_rep_commission REAL DEFAULT 0;");
   } catch (e) {}
   try {
     await db.runAsync("ALTER TABLE products ADD COLUMN service_type TEXT DEFAULT 'general';");
@@ -2042,6 +2054,9 @@ async function initDB() {
   // 8. Bundle Installation Fees, Service Categories & Invoice Vehicle Stock Source Columns
   try {
     await db.runAsync("ALTER TABLE products ADD COLUMN installation_fee REAL DEFAULT 0;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN installation_rep_commission REAL DEFAULT 0;");
   } catch (e) {}
   try {
     await db.runAsync("ALTER TABLE products ADD COLUMN service_type TEXT DEFAULT 'general';");

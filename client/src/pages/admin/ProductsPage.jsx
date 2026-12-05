@@ -80,6 +80,7 @@ export default function ProductsPage() {
     status_note: '',
     bundle_items: [],
     installation_fee: '',
+    installation_rep_commission: '',
     service_type: 'general',
     commission_type: 'percent',
     commission_value: '',
@@ -300,6 +301,7 @@ export default function ProductsPage() {
       commission_value: product.commission_value !== undefined && product.commission_value !== null && Number(product.commission_value) > 0 ? String(product.commission_value) : '',
       commission_base: product.commission_base || 'sales',
       installation_fee: product.installation_fee !== undefined && product.installation_fee !== null && Number(product.installation_fee) > 0 ? String(product.installation_fee) : '',
+      installation_rep_commission: product.installation_rep_commission !== undefined && product.installation_rep_commission !== null && Number(product.installation_rep_commission) > 0 ? String(product.installation_rep_commission) : '',
       service_type: product.service_type || 'general',
       bundle_items: (product.bundle_items || []).map(bi => ({
         product_id: bi.product_id,
@@ -350,6 +352,7 @@ export default function ProductsPage() {
       status_note: '',
       bundle_items: [],
       installation_fee: '',
+      installation_rep_commission: '',
       service_type: targetType === 'service' ? (prev.service_type || 'general') : 'general',
       commission_type: prev.commission_type || 'percent',
       commission_value: prev.commission_value || '',
@@ -628,6 +631,7 @@ export default function ProductsPage() {
       commission_value: commValue,
       commission_base: commBase,
       installation_fee: formData.item_type === 'bundle' ? Math.max(0, Number(formData.installation_fee || 0)) : 0,
+      installation_rep_commission: formData.item_type === 'bundle' ? Math.max(0, Number(formData.installation_rep_commission || 0)) : 0,
       service_type: formData.item_type === 'service' ? (formData.service_type || 'general') : 'general',
       price_change_reason: formData.price_change_reason || (currentProduct ? 'تعديل بيانات المنتج' : 'إضافة منتج جديد')
     };
@@ -1351,6 +1355,11 @@ export default function ProductsPage() {
                                   🛠️ تركيب: {Number(p.installation_fee).toLocaleString()} ج.م
                                 </span>
                               )}
+                              {Number(p.installation_rep_commission || 0) > 0 && (
+                                <span className="text-[10px] text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full font-bold">
+                                  👷 عمولة المندوب: {Number(p.installation_rep_commission).toLocaleString()} ج.م
+                                </span>
+                              )}
                             </>
                           ) : (
                             <span className="text-[10px] text-blue-700 bg-blue-50 px-2 py-0.5 rounded-full font-bold">
@@ -2036,33 +2045,55 @@ export default function ProductsPage() {
                 </div>
               )}
 
-              {/* Bundle Installation Fee & Work Order Link Box */}
-              <div className="p-3 bg-gradient-to-r from-emerald-50 to-teal-50/80 rounded-2xl border border-emerald-200 space-y-2">
+              {/* Bundle Installation Fee & Rep Commission Box */}
+              <div className="p-3 bg-gradient-to-r from-emerald-50 to-teal-50/80 rounded-2xl border border-emerald-200 space-y-2.5">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <label className="text-[11px] font-black text-emerald-950 flex items-center gap-1.5">
                     <Wrench className="w-3.5 h-3.5 text-emerald-600" />
-                    <span>قيمة التركيب الخاصة بهذه السلة في أوامر الشغل (ج.م):</span>
+                    <span>إعدادات التركيب وعمولة المندوب لهذه السلة في أوامر الشغل:</span>
                   </label>
                   <span className="text-[10px] font-bold text-emerald-700 bg-white px-2 py-0.5 rounded-full border border-emerald-200">
-                    تُضاف تلقائياً عند الضغط على زر «تركيب»
+                    تُحدد العملية «تركيب» وتُضاف العمولة تلقائياً
                   </span>
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-center">
-                  <div className="relative">
-                    <input
-                      type="number"
-                      step="any"
-                      min="0"
-                      value={formData.installation_fee}
-                      onChange={(e) => setFormData({ ...formData, installation_fee: e.target.value })}
-                      placeholder="0.00 (مثال: 250)"
-                      className="w-full p-2 pl-12 bg-white border border-emerald-300 rounded-xl font-bold font-mono text-emerald-700 text-xs outline-none focus:ring-2 focus:ring-emerald-500"
-                    />
-                    <span className="absolute left-3 top-2 text-[10px] font-bold text-emerald-600">ج.م</span>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-[10px] font-bold text-emerald-900 mb-1">
+                      قيمة التركيب للعميل (ج.م):
+                    </label>
+                    <div className="relative">
+                      <input
+                        type="number"
+                        step="any"
+                        min="0"
+                        value={formData.installation_fee}
+                        onChange={(e) => setFormData({ ...formData, installation_fee: e.target.value })}
+                        placeholder="0.00 (مثال: 250)"
+                        className="w-full p-2 pl-12 bg-white border border-emerald-300 rounded-xl font-bold font-mono text-emerald-700 text-xs outline-none focus:ring-2 focus:ring-emerald-500"
+                      />
+                      <span className="absolute left-3 top-2 text-[10px] font-bold text-emerald-600">ج.م</span>
+                    </div>
                   </div>
-                  <div className="text-[10px] text-emerald-900 leading-relaxed bg-white/70 p-2 rounded-xl border border-emerald-100">
-                    💡 عند تحويل سلة المنتجات إلى أمر شغل والضغط على <strong>تركيب</strong> تُضاف هذه القيمة تلقائياً، بينما أزرار <strong>الصيانة / التجهيزات</strong> تفتح جدول الخدمات المسجلة بالقاعدة لاختيار الخدمة.
+                  <div>
+                    <label className="block text-[10px] font-bold text-amber-900 mb-1">
+                      عمولة المندوب / الفني عن تركيب السلة (ج.م):
+                    </label>
+                    <div className="relative">
+                      <input
+                        type="number"
+                        step="any"
+                        min="0"
+                        value={formData.installation_rep_commission}
+                        onChange={(e) => setFormData({ ...formData, installation_rep_commission: e.target.value })}
+                        placeholder="0.00 (مثال: 100)"
+                        className="w-full p-2 pl-12 bg-white border border-amber-300 rounded-xl font-bold font-mono text-amber-700 text-xs outline-none focus:ring-2 focus:ring-amber-500"
+                      />
+                      <span className="absolute left-3 top-2 text-[10px] font-bold text-amber-600">ج.م</span>
+                    </div>
                   </div>
+                </div>
+                <div className="text-[10px] text-emerald-900 leading-relaxed bg-white/70 p-2 rounded-xl border border-emerald-100">
+                  💡 عند وجود قيمة تركيب في السلة واختيارها في أمر الشغل (أو تحويل الفاتورة لأمر شغل)، يختار النظام عملية <strong>«تركيب»</strong> تلقائياً، وعند إضافة المندوب تُضاف عمولة التركيب المسجلة هنا لحسابه أوتوماتيكياً.
                 </div>
               </div>
             </div>
