@@ -236,6 +236,11 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
     }
 
     socket.on('trip-dispatched', onSocketUpdate);
+    socket.on('trip-started', onSocketUpdate);
+    socket.on('trip-paused', onSocketUpdate);
+    socket.on('trip-resumed', onSocketUpdate);
+    socket.on('trip-prepared', onSocketUpdate);
+    socket.on('trip-confirmed', onSocketUpdate);
     socket.on('trip-settled', onSocketUpdate);
     socket.on('new-invoice', onSocketUpdate);
     socket.on('rep-returned-to-base', onSocketUpdate);
@@ -244,6 +249,11 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
 
     return () => {
       socket.off('trip-dispatched', onSocketUpdate);
+      socket.off('trip-started', onSocketUpdate);
+      socket.off('trip-paused', onSocketUpdate);
+      socket.off('trip-resumed', onSocketUpdate);
+      socket.off('trip-prepared', onSocketUpdate);
+      socket.off('trip-confirmed', onSocketUpdate);
       socket.off('trip-settled', onSocketUpdate);
       socket.off('new-invoice', onSocketUpdate);
       socket.off('rep-returned-to-base', onSocketUpdate);
@@ -577,6 +587,49 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
       }
     } catch (err) {
       alert(err.message || 'حدث خطأ أثناء تجهيز أمر الشغل');
+    }
+  };
+
+  // Pause Order (Suspend work order until completion)
+  const handlePauseTrip = async (trip) => {
+    const reason = window.prompt(`سبب تعليق أمر الشغل #${trip.id} مؤقتاً (اختياري):`, 'تعليق مؤقت لحين استكمال العمل');
+    if (reason === null) return;
+    try {
+      const res = await api.pauseTrip(trip.id, { reason });
+      if (res.success) {
+        alert(res.message);
+        loadAllData(true);
+      }
+    } catch (err) {
+      alert(err.message || 'حدث خطأ أثناء تعليق أمر الشغل');
+    }
+  };
+
+  // Resume Order (Re-activate a paused work order)
+  const handleResumeTrip = async (trip) => {
+    try {
+      const res = await api.resumeTrip(trip.id, {});
+      if (res.success) {
+        alert(res.message);
+        loadAllData(true);
+      }
+    } catch (err) {
+      if (err.data?.has_active_trip) {
+        const proceed = window.confirm(`${err.data.message}\nهل تريد تعليق الأمر المفتوح حالياً (#${err.data.active_trip_id}) تلقائياً واستئناف هذا الأمر؟`);
+        if (proceed) {
+          try {
+            const retry = await api.resumeTrip(trip.id, { pause_active: true });
+            if (retry.success) {
+              alert(retry.message);
+              loadAllData(true);
+            }
+          } catch (retryErr) {
+            alert(retryErr.message || 'حدث خطأ أثناء استئناف أمر الشغل');
+          }
+        }
+        return;
+      }
+      alert(err.message || 'حدث خطأ أثناء استئناف أمر الشغل');
     }
   };
 
@@ -1048,7 +1101,16 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
 
       const primaryRep = assignedRepsList.find(r => r.is_primary) || assignedRepsList[0];
 
-      const res = await api.dispatchTrip({
+      const effectiveStockSrc = (stockSource === 'vehicle' && selectedVehicleId) ? 'vehicle' : 'main';
+      const pendingInvoicePayload = (linkedInvoiceDraft?._isUnsavedInvoice && linkedInvoiceDraft?.pending_invoice_payload)
+        ? {
+            ...linkedInvoiceDraft.pending_invoice_payload,
+            stock_source: effectiveStockSrc,
+            vehicle_id: effectiveStockSrc === 'vehicle' && selectedVehicleId ? Number(selectedVehicleId) : null
+          }
+        : null;
+
+      const dispatchBody = {
         rep_id: Number(primaryRep.rep_id),
         assigned_reps: assignedRepsList,
         category: workOrderCategory,
@@ -1065,13 +1127,33 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
         customer_location_name: locName,
         customer_location_address: locAddress,
         vehicle_id: selectedVehicleId ? Number(selectedVehicleId) : null,
-        stock_source: (stockSource === 'vehicle' && selectedVehicleId) ? 'vehicle' : 'main',
-        linked_invoice_id: linkedInvoiceDraft?.invoice_id || null,
-        linked_invoice_number: linkedInvoiceDraft?.invoice_number || ''
-      });
+        stock_source: effectiveStockSrc,
+        linked_invoice_id: linkedInvoiceDraft?._isUnsavedInvoice ? null : (linkedInvoiceDraft?.invoice_id || null),
+        linked_invoice_number: linkedInvoiceDraft?._isUnsavedInvoice ? '' : (linkedInvoiceDraft?.invoice_number || ''),
+        pending_invoice_payload: pendingInvoicePayload,
+        action_request_id: linkedInvoiceDraft?.action_request_id || null
+      };
+
+      let res = await api.dispatchTrip(dispatchBody);
+
+      if (res && res.requires_admin_confirmation && pendingInvoicePayload) {
+        const proceed = window.confirm(res.message);
+        if (proceed) {
+          res = await api.dispatchTrip({
+            ...dispatchBody,
+            pending_invoice_payload: {
+              ...pendingInvoicePayload,
+              confirmed_reserved_stock: true
+            }
+          });
+        } else {
+          setSubmittingPlan(false);
+          return;
+        }
+      }
 
       if (res.success) {
-        setPlanSuccess('🚀 تم اعتماد أمر الشغل بنجاح وإرساله للمناديب وإشعارهم في الميدان!');
+        setPlanSuccess(res.message || '🚀 تم اعتماد أمر الشغل بنجاح وإرساله للمناديب وإشعارهم في الميدان!');
         await loadAllData(true);
         setTimeout(() => {
           setIsNewPlanOpen(false);
@@ -1211,6 +1293,12 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
           <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-blue-100 text-blue-800 border border-blue-200">
             <span className="w-2 h-2 rounded-full bg-blue-600 animate-ping"></span>
             في الميدان
+          </span>
+        );
+      case 'paused':
+        return (
+          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-orange-100 text-orange-800 border border-orange-300">
+            ⏸️ معلق مؤقتاً حتى الإتمام
           </span>
         );
       case 'prepared':
@@ -1468,6 +1556,7 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
               { id: 'prepared', label: '✨ مجهز (بانتظار التأكيد)' },
               { id: 'confirmed', label: '✅ مؤكد ومعتمد' },
               { id: 'in_progress', label: 'في الميدان' },
+              { id: 'paused', label: '⏸️ معلق حتى الإتمام' },
               { id: 'returned', label: 'عاد للمقر' },
               { id: 'pending_start', label: 'بانتظار الانطلاق' },
               { id: 'settled', label: 'مقفلة / منتهية' }
@@ -1649,12 +1738,39 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
                             🧾 فاتورة #{trip.linked_invoice_number}
                           </span>
                         )}
+                        {trip.status === 'paused' && trip.paused_reason && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-orange-50 text-orange-800 border border-orange-200 font-bold text-[10px]">
+                            سبب التعليق: {trip.paused_reason}
+                          </span>
+                        )}
                       </div>
                     </div>
                   </div>
 
                   {/* Prominent Action Buttons Bar */}
                   <div className="flex items-center gap-2 flex-wrap shrink-0">
+                    {/* Pause Button when in_progress or returned */}
+                    {(trip.status === 'in_progress' || trip.status === 'returned') && (
+                      <button
+                        onClick={() => handlePauseTrip(trip)}
+                        className="px-3 py-2 bg-orange-50 hover:bg-orange-100 active:scale-95 text-orange-800 text-xs font-bold rounded-xl transition-all flex items-center gap-1 cursor-pointer border border-orange-200 shadow-xs"
+                        title="تعليق أمر الشغل مؤقتاً حتى يتاح للمندوب فتح أمر شغل آخر"
+                      >
+                        <span>⏸️ تعليق</span>
+                      </button>
+                    )}
+
+                    {/* Resume Button when paused */}
+                    {trip.status === 'paused' && (
+                      <button
+                        onClick={() => handleResumeTrip(trip)}
+                        className="px-3 py-2 bg-blue-600 hover:bg-blue-700 active:scale-95 text-white text-xs font-bold rounded-xl transition-all flex items-center gap-1 cursor-pointer shadow-xs"
+                        title="استئناف العمل على هذا الأمر المعلق"
+                      >
+                        <span>▶️ استئناف</span>
+                      </button>
+                    )}
+
                     {/* Manager Approval & Confirmation Button */}
                     {trip.status === 'prepared' && (
                       <button
@@ -2092,15 +2208,24 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
                   <div className="flex items-center justify-between flex-wrap gap-2">
                     <div className="flex items-center gap-2 text-xs font-black text-emerald-900 flex-wrap">
                       <FileCheck className="w-4 h-4 text-emerald-600" />
-                      <span>🧾 فاتورة كاشير محولة لأمر شغل: #{linkedInvoiceDraft.invoice_number}</span>
+                      <span>
+                        {linkedInvoiceDraft._isUnsavedInvoice
+                          ? `🧾 مسودة فاتورة معلقة لأمر الشغل (${linkedInvoiceDraft.invoice_number})`
+                          : `🧾 فاتورة كاشير محولة لأمر شغل: #${linkedInvoiceDraft.invoice_number}`}
+                      </span>
+                      {linkedInvoiceDraft._isUnsavedInvoice && (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300">
+                          ⏳ لن تُحفظ الفاتورة أو يُخصم المخزون إلا بحفظ أمر الشغل
+                        </span>
+                      )}
                       <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
-                        linkedInvoiceDraft.stock_source === 'vehicle'
+                        (linkedInvoiceDraft._isUnsavedInvoice ? stockSource : linkedInvoiceDraft.stock_source) === 'vehicle'
                           ? 'bg-indigo-100 text-indigo-800 border-indigo-300'
                           : 'bg-slate-100 text-slate-700 border-slate-300'
                       }`}>
-                        {linkedInvoiceDraft.stock_source === 'vehicle'
-                          ? `🚐 مخصومة من العربية${linkedInvoiceDraft.vehicle_name ? `: ${linkedInvoiceDraft.vehicle_name}` : ''}`
-                          : '🏢 مخصومة من المقر الرئيسي'}
+                        {(linkedInvoiceDraft._isUnsavedInvoice ? stockSource : linkedInvoiceDraft.stock_source) === 'vehicle'
+                          ? `🚐 خصم من العربية${linkedInvoiceDraft.vehicle_name ? `: ${linkedInvoiceDraft.vehicle_name}` : ''}`
+                          : '🏢 خصم من المقر الرئيسي'}
                       </span>
                     </div>
                     <span className="text-xs font-mono font-black text-emerald-700 bg-white px-2.5 py-0.5 rounded-lg border border-emerald-200">
@@ -2132,7 +2257,9 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
                     </div>
                   )}
                   <div className="text-[10px] text-emerald-800 font-bold">
-                    ✓ أصناف هذه الفاتورة مخصومة ومفوترة مسبقاً — اختر التصنيف والعربية والمندوب بالأسفل لاعتماد أمر الشغل فوراً.
+                    {linkedInvoiceDraft._isUnsavedInvoice
+                      ? 'ℹ️ لن يتم حفظ الفاتورة في الحسابات أو خصم الكميات/السيريالات إلا عند الضغط على حفظ واعتماد أمر الشغل.'
+                      : '✓ أصناف هذه الفاتورة مخصومة ومفوترة مسبقاً — اختر التصنيف والعربية والمندوب بالأسفل لاعتماد أمر الشغل فوراً.'}
                   </div>
                 </div>
               )}
@@ -2849,7 +2976,8 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
                       options={reps
                         .filter(r => !assignedRepsList.some(ar => ar.rep_id === r.id))
                         .map(r => {
-                          const isBusy = r.is_on_trip === 1 || r.active_trip_id != null;
+                          const openCount = Number(r.open_trips_count || 0);
+                          const pausedCount = Number(r.paused_trips_count || 0);
                           const isClockedOut = r.is_clocked_out === 1 || r.availability_status === 'clocked_out';
                           const isOnLeave = r.is_on_leave === 1 || r.availability_status === 'on_leave';
                           const isPiece = r.employment_type === 'piece_rate';
@@ -2857,13 +2985,13 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
                           let badgeText = isPiece ? 'بالقطعة (حر)' : 'براتب شهري';
                           if (isClockedOut && !isPiece) badgeText += ' • مسجل انصراف';
                           if (isOnLeave && !isPiece) badgeText += ' • إجازة';
-                          if (isBusy) badgeText += ' • مشغول حالياً';
+                          if (openCount > 0) badgeText += ` • لديه ${openCount} أمر مفتوح${pausedCount > 0 ? ` (${pausedCount} معلق)` : ''}`;
 
                           return {
                             value: r.id,
                             label: `${r.name} (${r.phone || 'بدون هاتف'})`,
                             sublabel: badgeText,
-                            badge: isPiece ? 'بالقطعة' : null
+                            badge: openCount > 0 ? `${openCount} مفتوح` : (isPiece ? 'بالقطعة' : null)
                           };
                         })}
                       value=""

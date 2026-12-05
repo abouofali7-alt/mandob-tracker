@@ -11,6 +11,25 @@ const {
 } = require('../utils/shiftTime');
 const { getVehicleProductQty, adjustVehicleProductStock } = require('../utils/vehicleStock');
 const { computeProductLineCommission } = require('../utils/productCommission');
+const {
+  validateAndPrepareDirectInvoice,
+  commitDirectInvoiceInTx,
+  finalizeDirectInvoicePostCommit
+} = require('../utils/directInvoiceHelper');
+
+// Helper: recompute users.is_on_trip (1 if rep has any 'in_progress' trip, else 0)
+async function syncRepIsOnTrip(txOrDb, userIds = []) {
+  const uniqueIds = [...new Set((userIds || []).map(Number).filter(n => Number.isFinite(n) && n > 0))];
+  for (const uid of uniqueIds) {
+    const hasActive = await txOrDb.getAsync(`
+      SELECT 1 FROM trips t
+      LEFT JOIN trip_reps tr ON tr.trip_id = t.id AND tr.rep_id = ?
+      WHERE (t.rep_id = ? OR tr.rep_id = ?) AND t.status = 'in_progress'
+      LIMIT 1
+    `, [uid, uid, uid]);
+    await txOrDb.runAsync('UPDATE users SET is_on_trip = ? WHERE id = ?', [hasActive ? 1 : 0, uid]);
+  }
+}
 
 // POST /api/trips/dispatch (Admin assigns custody and customers/orders and starts trip)
 router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
@@ -33,7 +52,9 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
     vehicle_id = null,
     stock_source = 'main',
     linked_invoice_id = null,
-    linked_invoice_number = ''
+    linked_invoice_number = '',
+    pending_invoice_payload = null,
+    action_request_id = null
   } = req.body;
   // items: [{ product_id, quantity }]
   // customer_ids: [1, 2, 3] (Optional or Required assigned order destinations)
@@ -51,7 +72,7 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
 
   const primaryRepId = Number(repList.find(r => r.is_primary)?.rep_id || repList[0].rep_id);
 
-  if (order_type !== 'service' && !linked_invoice_id && (!items || !items.length)) {
+  if (order_type !== 'service' && !linked_invoice_id && !pending_invoice_payload && (!items || !items.length)) {
     return res.status(400).json({ success: false, message: 'يرجى تحديد الأصناف وقطع الغيار المسلمة للمندوب' });
   }
 
@@ -59,7 +80,7 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
     const { dateStr, timeStr } = getCairoTimeData();
     const companySettings = await getAttendanceSettings(db);
 
-    // 1. Validate each rep in repList
+    // 1. Validate each rep in repList (multiple simultaneous work orders are allowed)
     for (const r of repList) {
       const repUser = await db.getAsync('SELECT id, name, employee_id, status, employment_type, default_commission_type, default_commission_value, work_start_time, work_end_time FROM users WHERE id = ?', [r.rep_id]);
       if (!repUser) {
@@ -104,22 +125,6 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
           });
         }
       }
-
-      // Check if rep is already on an active trip (pending_start, in_progress, returned, prepared)
-      const activeTrip = await db.getAsync(`
-        SELECT t.id FROM trips t
-        LEFT JOIN trip_reps tr ON tr.trip_id = t.id AND tr.rep_id = ?
-        WHERE (t.rep_id = ? OR tr.rep_id = ?) 
-          AND t.status IN ('pending_start', 'in_progress', 'returned', 'prepared')
-        LIMIT 1
-      `, [r.rep_id, r.rep_id, r.rep_id]);
-
-      if (activeTrip) {
-        return res.status(400).json({ 
-          success: false, 
-          message: `المندوب (${repUser.name}) لديه أمر شغل نشط بالفعل (#${activeTrip.id}) لم يتم اعتماده أو تسويته` 
-        });
-      }
     }
 
     // Resolve vehicle if specified
@@ -133,6 +138,25 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
       resolvedVehicleName = `${veh.name}${veh.plate_number ? ` (${veh.plate_number})` : ''}`;
     }
     const effectiveStockSource = (stock_source === 'vehicle' && resolvedVehicleId) ? 'vehicle' : 'main';
+
+    // If a deferred POS invoice payload was sent (not yet saved in DB), validate it before opening the transaction
+    let preparedInvoiceData = null;
+    if (pending_invoice_payload && !linked_invoice_id) {
+      const effectivePendingPayload = {
+        ...pending_invoice_payload,
+        stock_source: pending_invoice_payload.stock_source || effectiveStockSource,
+        vehicle_id: pending_invoice_payload.vehicle_id !== undefined ? pending_invoice_payload.vehicle_id : resolvedVehicleId
+      };
+      const invCheck = await validateAndPrepareDirectInvoice({
+        reqUser: req.user,
+        headers: req.headers,
+        body: effectivePendingPayload
+      });
+      if (invCheck.earlyResponse) {
+        return res.status(invCheck.earlyResponse.status).json(invCheck.earlyResponse.body);
+      }
+      preparedInvoiceData = invCheck.prepared;
+    }
 
     // Verify stock availability & serial numbers for non-invoice custody items
     const serviceFeeNum = Number(service_fee || 0);
@@ -230,8 +254,18 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
       ? category 
       : 'maintenance';
 
-    // Begin transactional dispatch creation
-    const tripId = await db.runInTransaction(async (tx) => {
+    // Begin atomic transactional dispatch creation (including deferred invoice commit if provided)
+    const { tripId, committedInvoiceResult } = await db.runInTransaction(async (tx) => {
+      let effectiveLinkedInvoiceId = linked_invoice_id ? Number(linked_invoice_id) : null;
+      let effectiveLinkedInvoiceNumber = linked_invoice_number ? String(linked_invoice_number).trim() : '';
+      let committedInv = null;
+
+      if (preparedInvoiceData && !effectiveLinkedInvoiceId) {
+        committedInv = await commitDirectInvoiceInTx({ tx, prepared: preparedInvoiceData });
+        effectiveLinkedInvoiceId = committedInv.invoiceId;
+        effectiveLinkedInvoiceNumber = committedInv.completeInvoice.invoice_number;
+      }
+
       const tripResult = await tx.runAsync(
         `INSERT INTO trips (
           rep_id, status, work_order_status, category, notes, order_type, 
@@ -258,16 +292,27 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
           resolvedVehicleId,
           resolvedVehicleName,
           effectiveStockSource,
-          linked_invoice_id ? Number(linked_invoice_id) : null,
-          linked_invoice_number ? String(linked_invoice_number).trim() : ''
+          effectiveLinkedInvoiceId,
+          effectiveLinkedInvoiceNumber
         ]
       );
       const newTripId = tripResult.lastID;
 
-      if (linked_invoice_id) {
+      if (effectiveLinkedInvoiceId) {
         await tx.runAsync(
           `UPDATE invoices SET linked_work_order_id = ?, work_order_request_status = 'converted' WHERE id = ?`,
-          [newTripId, Number(linked_invoice_id)]
+          [newTripId, Number(effectiveLinkedInvoiceId)]
+        );
+      }
+
+      if (action_request_id) {
+        await tx.runAsync(
+          `UPDATE manager_action_requests
+           SET status = 'used',
+               consumed_at = CURRENT_TIMESTAMP,
+               resource_id = CASE WHEN resource_id = 'deferred' OR resource_id = '' OR resource_id IS NULL THEN COALESCE(?, resource_id) ELSE resource_id END
+           WHERE id = ? AND consumed_at IS NULL`,
+          [effectiveLinkedInvoiceId ? String(effectiveLinkedInvoiceId) : null, Number(action_request_id)]
         );
       }
 
@@ -343,15 +388,26 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
            VALUES (?, ?, ?, ?, ?, ?, 0)`,
           [newTripId, r.rep_id, cType, cVal, estAmount, isPrimary]
         );
-
-        await tx.runAsync(`UPDATE users SET is_on_trip = 1 WHERE id = ?`, [r.rep_id]);
       }
 
-      return newTripId;
+      await syncRepIsOnTrip(tx, repList.map(r => r.rep_id));
+
+      return { tripId: newTripId, committedInvoiceResult: committedInv };
     });
 
-    // Real-time notifications scoped to admins, ops staff, and assigned reps
     const io = req.app.get('io');
+
+    // Post-commit finalization for deferred invoice (commissions + live socket + customer milestone)
+    if (committedInvoiceResult && preparedInvoiceData) {
+      await finalizeDirectInvoicePostCommit({
+        invoiceId: committedInvoiceResult.invoiceId,
+        prepared: preparedInvoiceData,
+        completeInvoice: committedInvoiceResult.completeInvoice,
+        io
+      });
+    }
+
+    // Real-time notifications scoped to admins, ops staff, and assigned reps
     if (io) {
       const repIds = repList.map(r => r.rep_id);
       let dispatchEmitter = io.to('role:admin').to('perm:active-trips').to('perm:work-plan').to('perm:dispatch');
@@ -378,9 +434,12 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
 
     res.status(201).json({ 
       success: true, 
-      message: 'تم تسليم العهدة واعتماد أمر الشغل وإشعار كافة المناديب بنجاح', 
+      message: committedInvoiceResult
+        ? `تم حفظ الفاتورة (#${committedInvoiceResult.completeInvoice.invoice_number}) واعتماد أمر الشغل (#${tripId}) وإشعار المناديب بنجاح`
+        : 'تم تسليم العهدة واعتماد أمر الشغل وإشعار كافة المناديب بنجاح',
       tripId,
-      assigned_reps_count: repList.length
+      assigned_reps_count: repList.length,
+      invoice: committedInvoiceResult ? committedInvoiceResult.completeInvoice : null
     });
   } catch (err) {
     console.error('Dispatch error:', err);
@@ -418,7 +477,25 @@ router.post('/:id/start', verifyToken, async (req, res) => {
       return res.status(400).json({ success: false, message: 'الرحلة مبدوءة بالفعل أو تم الانتهاء منها' });
     }
 
-    const { latitude, longitude } = req.body || {};
+    const { latitude, longitude, pause_active = false, pause_reason = 'تعليق مؤقت لفتح أمر شغل آخر' } = req.body || {};
+    const actingRepId = assignedRep ? req.user.id : trip.rep_id;
+
+    // Check if rep currently has another trip 'in_progress'
+    const otherActive = await db.getAsync(`
+      SELECT t.id FROM trips t
+      LEFT JOIN trip_reps tr ON tr.trip_id = t.id AND tr.rep_id = ?
+      WHERE (t.rep_id = ? OR tr.rep_id = ?) AND t.status = 'in_progress' AND t.id != ?
+      LIMIT 1
+    `, [actingRepId, actingRepId, actingRepId, tripId]);
+
+    if (otherActive && !pause_active) {
+      return res.status(409).json({
+        success: false,
+        has_active_trip: true,
+        active_trip_id: otherActive.id,
+        message: `لديك أمر شغل مفتوح حالياً (#${otherActive.id}). قم بتعليقه مؤقتاً أولاً أو أضف تأكيد التعليق التلقائي لفتح هذا الأمر.`
+      });
+    }
 
     // Resolve departure coordinates (نقطة الخروج من المقر)
     let startLat = (latitude != null && !isNaN(Number(latitude))) ? Number(latitude) : null;
@@ -439,27 +516,52 @@ router.post('/:id/start', verifyToken, async (req, res) => {
       startLng = storeLngRow && storeLngRow.value ? parseFloat(storeLngRow.value) : 31.3418;
     }
 
-    await db.runAsync(
-      `UPDATE trips SET status = 'in_progress', start_time = CURRENT_TIMESTAMP WHERE id = ?`,
-      [tripId]
-    );
+    const assignedRepIds = await db.runInTransaction(async (tx) => {
+      if (otherActive && pause_active) {
+        await tx.runAsync(
+          `UPDATE trips SET status = 'paused', paused_at = CURRENT_TIMESTAMP, paused_reason = ? WHERE id = ? AND status = 'in_progress'`,
+          [String(pause_reason || 'تعليق مؤقت لفتح أمر شغل آخر').trim(), otherActive.id]
+        );
+      }
 
-    // Save initial departure point in location_logs
-    if (startLat && startLng) {
-      await db.runAsync(
-        `INSERT INTO location_logs (trip_id, rep_id, latitude, longitude, speed, battery, recorded_at)
-         VALUES (?, ?, ?, ?, 0, 100, CURRENT_TIMESTAMP)`,
-        [tripId, trip.rep_id, startLat, startLng]
+      await tx.runAsync(
+        `UPDATE trips SET status = 'in_progress', start_time = COALESCE(start_time, CURRENT_TIMESTAMP), paused_at = NULL WHERE id = ?`,
+        [tripId]
       );
-      await db.runAsync(
-        `UPDATE users SET current_lat = ?, current_lng = ?, last_active = CURRENT_TIMESTAMP WHERE id = ?`,
-        [startLat, startLng, trip.rep_id]
-      );
-    }
+
+      if (startLat && startLng) {
+        await tx.runAsync(
+          `INSERT INTO location_logs (trip_id, rep_id, latitude, longitude, speed, battery, recorded_at)
+           VALUES (?, ?, ?, ?, 0, 100, CURRENT_TIMESTAMP)`,
+          [tripId, trip.rep_id, startLat, startLng]
+        );
+        await tx.runAsync(
+          `UPDATE users SET current_lat = ?, current_lng = ?, last_active = CURRENT_TIMESTAMP WHERE id = ?`,
+          [startLat, startLng, trip.rep_id]
+        );
+      }
+
+      const tReps = await tx.allAsync('SELECT rep_id FROM trip_reps WHERE trip_id = ?', [tripId]);
+      const allIds = [trip.rep_id, actingRepId, ...tReps.map(r => r.rep_id)];
+      await syncRepIsOnTrip(tx, allIds);
+      return allIds;
+    });
 
     const io = req.app.get('io');
     if (io) {
-      io.to('role:admin').to('perm:active-trips').to('perm:work-plan').to(`user:${trip.rep_id}`).emit('trip-started', {
+      if (otherActive && pause_active) {
+        io.to('role:admin').to('perm:active-trips').to('perm:work-plan').to(`user:${actingRepId}`).emit('trip-paused', {
+          tripId: otherActive.id,
+          rep_id: actingRepId,
+          paused_reason: String(pause_reason || 'تعليق مؤقت لفتح أمر شغل آخر').trim(),
+          paused_at: new Date().toISOString()
+        });
+      }
+      let target = io.to('role:admin').to('perm:active-trips').to('perm:work-plan');
+      for (const rid of [...new Set(assignedRepIds.filter(Boolean))]) {
+        target = target.to(`user:${rid}`);
+      }
+      target.emit('trip-started', {
         tripId: Number(tripId),
         rep_id: trip.rep_id,
         start_time: new Date().toISOString(),
@@ -478,10 +580,167 @@ router.post('/:id/start', verifyToken, async (req, res) => {
       });
     }
 
-    res.json({ success: true, message: 'تم بدء الرحلة بنجاح وبدء تتبع الـ GPS المباشر' });
+    res.json({ success: true, message: 'تم بدء أمر الشغل بنجاح وبدء التتبع المباشر' });
   } catch (err) {
     console.error('Start trip error:', err);
     res.status(500).json({ success: false, message: 'خطأ في بدء الرحلة' });
+  }
+});
+
+// POST /api/trips/:id/pause (Rep or Admin pauses an open work order until completion)
+router.post('/:id/pause', verifyToken, async (req, res) => {
+  const tripId = req.params.id;
+  const { reason = '' } = req.body || {};
+
+  try {
+    const trip = await db.getAsync('SELECT * FROM trips WHERE id = ?', [tripId]);
+    if (!trip) {
+      return res.status(404).json({ success: false, message: 'أمر الشغل غير موجود' });
+    }
+
+    const hasOpsPerm = Array.isArray(req.user.permissions) && (req.user.permissions.includes('active-trips') || req.user.permissions.includes('work-plan'));
+    const assignedRep = await isUserAssignedToTrip(trip, req.user.id);
+    if (req.user.role !== 'admin' && !hasOpsPerm && !assignedRep) {
+      return res.status(403).json({ success: false, message: 'غير مصرح لك بتعليق أمر الشغل هذا' });
+    }
+
+    if (!['in_progress', 'returned'].includes(trip.status)) {
+      return res.status(400).json({ success: false, message: 'يمكن تعليق أمر الشغل قيد التنفيذ فقط' });
+    }
+
+    const cleanReason = String(reason || '').trim() || 'تعليق مؤقت لحين استكمال التنفيذ';
+    const assignedReps = await db.runInTransaction(async (tx) => {
+      const upd = await tx.runAsync(
+        `UPDATE trips SET status = 'paused', paused_at = CURRENT_TIMESTAMP, paused_reason = ? WHERE id = ? AND status IN ('in_progress', 'returned')`,
+        [cleanReason, tripId]
+      );
+      if (!upd || upd.changes !== 1) {
+        const err = new Error('تعذر تعليق أمر الشغل لتغير حالته');
+        err.status = 409;
+        throw err;
+      }
+      const reps = await tx.allAsync('SELECT rep_id FROM trip_reps WHERE trip_id = ?', [tripId]);
+      const repIdsToSync = [trip.rep_id, ...reps.map(r => r.rep_id)];
+      await syncRepIsOnTrip(tx, repIdsToSync);
+      return repIdsToSync;
+    });
+
+    const io = req.app.get('io');
+    if (io) {
+      let target = io.to('role:admin').to('perm:active-trips').to('perm:work-plan');
+      for (const rid of [...new Set(assignedReps.filter(Boolean))]) {
+        target = target.to(`user:${rid}`);
+      }
+      target.emit('trip-paused', {
+        tripId: Number(tripId),
+        rep_id: trip.rep_id,
+        paused_reason: cleanReason,
+        paused_at: new Date().toISOString()
+      });
+    }
+
+    res.json({
+      success: true,
+      message: 'تم تعليق أمر الشغل مؤقتاً بنجاح، يمكنك الآن فتح أي أمر شغل آخر أو استئنافه لاحقاً حتى الإتمام',
+      status: 'paused',
+      paused_reason: cleanReason
+    });
+  } catch (err) {
+    console.error('Pause trip error:', err);
+    res.status(err.status || 500).json({ success: false, message: err.status ? err.message : 'خطأ في تعليق أمر الشغل' });
+  }
+});
+
+// POST /api/trips/:id/resume (Rep or Admin resumes a paused work order)
+router.post('/:id/resume', verifyToken, async (req, res) => {
+  const tripId = req.params.id;
+  const { pause_active = false, pause_reason = 'تعليق مؤقت لاستئناف أمر شغل آخر' } = req.body || {};
+
+  try {
+    const trip = await db.getAsync('SELECT * FROM trips WHERE id = ?', [tripId]);
+    if (!trip) {
+      return res.status(404).json({ success: false, message: 'أمر الشغل غير موجود' });
+    }
+
+    const hasOpsPerm = Array.isArray(req.user.permissions) && (req.user.permissions.includes('active-trips') || req.user.permissions.includes('work-plan'));
+    const assignedRep = await isUserAssignedToTrip(trip, req.user.id);
+    if (req.user.role !== 'admin' && !hasOpsPerm && !assignedRep) {
+      return res.status(403).json({ success: false, message: 'غير مصرح لك باستئناف أمر الشغل هذا' });
+    }
+
+    if (trip.status !== 'paused') {
+      return res.status(400).json({ success: false, message: 'أمر الشغل ليس في حالة تعليق مؤقت' });
+    }
+
+    const actingRepId = assignedRep ? req.user.id : trip.rep_id;
+    const otherActive = await db.getAsync(`
+      SELECT t.id FROM trips t
+      LEFT JOIN trip_reps tr ON tr.trip_id = t.id AND tr.rep_id = ?
+      WHERE (t.rep_id = ? OR tr.rep_id = ?) AND t.status = 'in_progress' AND t.id != ?
+      LIMIT 1
+    `, [actingRepId, actingRepId, actingRepId, tripId]);
+
+    if (otherActive && !pause_active) {
+      return res.status(409).json({
+        success: false,
+        has_active_trip: true,
+        active_trip_id: otherActive.id,
+        message: `لديك أمر شغل مفتوح حالياً (#${otherActive.id}). قم بتعليقه أولاً أو أكد التعليق التلقائي لاستئناف هذا الأمر.`
+      });
+    }
+
+    const assignedReps = await db.runInTransaction(async (tx) => {
+      if (otherActive && pause_active) {
+        await tx.runAsync(
+          `UPDATE trips SET status = 'paused', paused_at = CURRENT_TIMESTAMP, paused_reason = ? WHERE id = ? AND status = 'in_progress'`,
+          [String(pause_reason || 'تعليق مؤقت لاستئناف أمر شغل آخر').trim(), otherActive.id]
+        );
+      }
+
+      const upd = await tx.runAsync(
+        `UPDATE trips SET status = 'in_progress', start_time = COALESCE(start_time, CURRENT_TIMESTAMP), paused_at = NULL WHERE id = ? AND status = 'paused'`,
+        [tripId]
+      );
+      if (!upd || upd.changes !== 1) {
+        const err = new Error('تعذر استئناف أمر الشغل لتغير حالته');
+        err.status = 409;
+        throw err;
+      }
+      const reps = await tx.allAsync('SELECT rep_id FROM trip_reps WHERE trip_id = ?', [tripId]);
+      const repIdsToSync = [trip.rep_id, actingRepId, ...reps.map(r => r.rep_id)];
+      await syncRepIsOnTrip(tx, repIdsToSync);
+      return repIdsToSync;
+    });
+
+    const io = req.app.get('io');
+    if (io) {
+      if (otherActive && pause_active) {
+        io.to('role:admin').to('perm:active-trips').to('perm:work-plan').to(`user:${actingRepId}`).emit('trip-paused', {
+          tripId: otherActive.id,
+          rep_id: actingRepId,
+          paused_reason: String(pause_reason || 'تعليق مؤقت لاستئناف أمر شغل آخر').trim(),
+          paused_at: new Date().toISOString()
+        });
+      }
+      let target = io.to('role:admin').to('perm:active-trips').to('perm:work-plan');
+      for (const rid of [...new Set(assignedReps.filter(Boolean))]) {
+        target = target.to(`user:${rid}`);
+      }
+      target.emit('trip-resumed', {
+        tripId: Number(tripId),
+        rep_id: trip.rep_id,
+        resumed_at: new Date().toISOString()
+      });
+    }
+
+    res.json({
+      success: true,
+      message: 'تم استئناف العمل على أمر الشغل بنجاح',
+      status: 'in_progress'
+    });
+  } catch (err) {
+    console.error('Resume trip error:', err);
+    res.status(err.status || 500).json({ success: false, message: err.status ? err.message : 'خطأ في استئناف أمر الشغل' });
   }
 });
 
@@ -516,8 +775,8 @@ router.get('/active', verifyToken, requireAdmin, async (req, res) => {
           GROUP BY COALESCE(user_id, employee_id)
         ) latest_el ON el_in.id = latest_el.max_id
       ) el ON (el.user_id = u.id OR (u.employee_id IS NOT NULL AND el.employee_id = u.employee_id))
-      WHERE t.status IN ('pending_start', 'in_progress', 'returned', 'prepared', 'confirmed')
-      ORDER BY t.start_time DESC
+      WHERE t.status IN ('pending_start', 'in_progress', 'paused', 'returned', 'prepared', 'confirmed')
+      ORDER BY COALESCE(t.start_time, t.created_at) DESC
     `);
 
     // Fetch items, invoices, and assigned customers for each trip
@@ -619,20 +878,58 @@ router.get('/active', verifyToken, requireAdmin, async (req, res) => {
   }
 });
 
-// GET /api/trips/my-active (Rep gets their current active custody & assigned customers/orders)
+// GET /api/trips/my-active (Rep gets all open work orders + active/selected order details)
 router.get('/my-active', verifyToken, async (req, res) => {
+  const requestedTripId = req.query.trip_id ? Number(req.query.trip_id) : null;
+
   try {
-    const trip = await db.getAsync(`
-      SELECT t.* FROM trips t
-      LEFT JOIN trip_reps tr ON tr.trip_id = t.id AND tr.rep_id = ?
-      WHERE (t.rep_id = ? OR tr.rep_id = ?) 
-        AND t.status IN ('pending_start', 'in_progress', 'returned', 'prepared')
-      ORDER BY t.id DESC LIMIT 1
+    const openTrips = await db.allAsync(`
+      SELECT t.*,
+             (SELECT GROUP_CONCAT(COALESCE(NULLIF(c.business_name, ''), c.name), '، ')
+              FROM trip_customers tc JOIN customers c ON c.id = tc.customer_id
+              WHERE tc.trip_id = t.id) as customers_summary
+      FROM trips t
+      WHERE t.id IN (
+        SELECT DISTINCT t2.id FROM trips t2
+        LEFT JOIN trip_reps tr ON tr.trip_id = t2.id AND tr.rep_id = ?
+        WHERE (t2.rep_id = ? OR tr.rep_id = ?)
+          AND t2.status IN ('pending_start', 'in_progress', 'paused', 'returned', 'prepared')
+      )
+      ORDER BY CASE t.status
+        WHEN 'in_progress' THEN 1
+        WHEN 'pending_start' THEN 2
+        WHEN 'paused' THEN 3
+        WHEN 'returned' THEN 4
+        WHEN 'prepared' THEN 5
+        ELSE 6
+      END ASC, t.id DESC
     `, [req.user.id, req.user.id, req.user.id]);
 
-    if (!trip) {
-      return res.json({ success: true, trip: null, custody: [], assigned_customers: [] });
+    if (!openTrips || openTrips.length === 0) {
+      return res.json({ success: true, trip: null, my_trips: [], custody: [], assigned_customers: [], invoices: [] });
     }
+
+    let trip = null;
+    if (requestedTripId && Number.isFinite(requestedTripId)) {
+      trip = openTrips.find(t => Number(t.id) === requestedTripId) || null;
+    }
+    if (!trip) {
+      trip = openTrips[0];
+    }
+
+    const myTripsSummary = openTrips.map(t => ({
+      id: t.id,
+      status: t.status,
+      category: t.category,
+      order_type: t.order_type,
+      service_fee: t.service_fee,
+      paused_at: t.paused_at,
+      paused_reason: t.paused_reason,
+      customers_summary: t.customers_summary || '',
+      linked_invoice_number: t.linked_invoice_number || '',
+      created_at: t.created_at,
+      start_time: t.start_time
+    }));
 
     // Get assigned custody items with remaining calculations & active custody serials
     const items = await db.allAsync(`
@@ -737,6 +1034,7 @@ router.get('/my-active', verifyToken, async (req, res) => {
     res.json({
       success: true,
       trip,
+      my_trips: myTripsSummary,
       custody: items,
       assigned_customers: resolvedAssignedCustomers,
       invoices
@@ -768,6 +1066,8 @@ router.post('/:id/return', verifyToken, async (req, res) => {
     }
 
     await db.runAsync(`UPDATE trips SET status = 'returned' WHERE id = ?`, [tripId]);
+    const rReps = await db.allAsync('SELECT rep_id FROM trip_reps WHERE trip_id = ?', [tripId]);
+    await syncRepIsOnTrip(db, [trip.rep_id, ...rReps.map(r => r.rep_id)]);
 
     const io = req.app.get('io');
     if (io) {
@@ -877,11 +1177,9 @@ router.post('/:id/settle', verifyToken, requireAdmin, async (req, res) => {
         [`تم إرجاعه للمخزن بتسوية أمر شغل #${tripId}`, tripId]
       );
 
-      // Free primary & assigned reps from trip
-      await tx.runAsync(
-        `UPDATE users SET is_on_trip = 0 WHERE id = ? OR id IN (SELECT rep_id FROM trip_reps WHERE trip_id = ?)`,
-        [trip.rep_id, tripId]
-      );
+      // Sync is_on_trip for primary & assigned reps based on remaining in_progress trips
+      const repsForTrip = await tx.allAsync('SELECT rep_id FROM trip_reps WHERE trip_id = ?', [tripId]);
+      await syncRepIsOnTrip(tx, [trip.rep_id, ...repsForTrip.map(r => r.rep_id)]);
     });
 
     const io = req.app.get('io');
@@ -1227,15 +1525,17 @@ router.put('/:id', verifyToken, requireAdmin, async (req, res) => {
       ]);
 
       // If assigned_reps provided, sync trip_reps
+      const repIdsToSync = [existingTrip.rep_id, primaryRepId];
       if (assigned_reps && Array.isArray(assigned_reps) && assigned_reps.length > 0) {
         const oldTripReps = await tx.allAsync('SELECT rep_id FROM trip_reps WHERE trip_id = ?', [tripId]);
         await tx.runAsync('DELETE FROM trip_reps WHERE trip_id = ?', [tripId]);
 
         for (const oldR of oldTripReps) {
-          await tx.runAsync('UPDATE users SET is_on_trip = 0 WHERE id = ?', [oldR.rep_id]);
+          repIdsToSync.push(oldR.rep_id);
         }
 
         for (const r of assigned_reps) {
+          repIdsToSync.push(r.rep_id);
           const repUser = await tx.getAsync('SELECT default_commission_type, default_commission_value FROM users WHERE id = ?', [r.rep_id]);
           const cType = r.commission_type || repUser?.default_commission_type || 'fixed';
           const cVal = Number(r.commission_value !== undefined ? r.commission_value : (repUser?.default_commission_value || 0));
@@ -1247,17 +1547,25 @@ router.put('/:id', verifyToken, requireAdmin, async (req, res) => {
              VALUES (?, ?, ?, ?, ?, ?, 0)`,
             [tripId, r.rep_id, cType, cVal, commAmount, isPrimary]
           );
-          await tx.runAsync('UPDATE users SET is_on_trip = 1 WHERE id = ?', [r.rep_id]);
         }
       } else if (service_fee !== undefined) {
         const currentReps = await tx.allAsync('SELECT * FROM trip_reps WHERE trip_id = ?', [tripId]);
         for (const cr of currentReps) {
+          repIdsToSync.push(cr.rep_id);
           const commAmount = (cr.commission_type === 'percent')
             ? ((effectiveTotal * Number(cr.commission_value || 0)) / 100)
             : Number(cr.commission_value || 0);
           await tx.runAsync('UPDATE trip_reps SET commission_amount = ? WHERE id = ?', [commAmount, cr.id]);
         }
       }
+
+      if (status === 'paused') {
+        await tx.runAsync(`UPDATE trips SET paused_at = COALESCE(paused_at, CURRENT_TIMESTAMP) WHERE id = ?`, [tripId]);
+      } else if (status === 'in_progress') {
+        await tx.runAsync(`UPDATE trips SET paused_at = NULL WHERE id = ?`, [tripId]);
+      }
+
+      await syncRepIsOnTrip(tx, repIdsToSync);
 
       if (customer_ids && Array.isArray(customer_ids)) {
         await tx.runAsync('DELETE FROM trip_customers WHERE trip_id = ?', [tripId]);
@@ -1400,6 +1708,7 @@ router.post('/:id/prepare', verifyToken, async (req, res) => {
           : Number(r.commission_value || 0);
         await tx.runAsync('UPDATE trip_reps SET commission_amount = ? WHERE id = ?', [commAmount, r.id]);
       }
+      await syncRepIsOnTrip(tx, [trip.rep_id, ...rows.map(r => r.rep_id)]);
       return rows;
     });
 
@@ -1539,8 +1848,7 @@ router.post('/:id/confirm', verifyToken, requireAdmin, async (req, res) => {
           if (repUpd && repUpd.changes === 1) {
             await tx.runAsync(`
               UPDATE users 
-              SET piece_rate_balance = piece_rate_balance + ?,
-                  is_on_trip = 0
+              SET piece_rate_balance = piece_rate_balance + ?
               WHERE id = ?
             `, [commAmount, r.rep_id]);
 
@@ -1558,16 +1866,11 @@ router.post('/:id/confirm', verifyToken, requireAdmin, async (req, res) => {
             WHERE trip_id = ? AND rep_id = ?
           `, [commAmount, tripId, r.rep_id]);
 
-          await tx.runAsync('UPDATE users SET is_on_trip = 0 WHERE id = ?', [r.rep_id]);
-
           settledList.push({ rep_id: r.rep_id, rep_name: r.rep_name, commission_amount: commAmount, employment_type: 'salary', is_settled: 0 });
         }
       }
 
-      for (const r of repsRows) {
-        await tx.runAsync('UPDATE users SET is_on_trip = 0 WHERE id = ?', [r.rep_id]);
-      }
-      await tx.runAsync('UPDATE users SET is_on_trip = 0 WHERE id = ?', [trip.rep_id]);
+      await syncRepIsOnTrip(tx, [trip.rep_id, ...repsRows.map(r => r.rep_id)]);
 
       return settledList;
     });

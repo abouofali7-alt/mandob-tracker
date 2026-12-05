@@ -52,12 +52,16 @@ export default function ActiveTripsPage({ setActiveTab }) {
     const onTripChange = () => loadTrips();
     socket.on('trip-dispatched', onTripChange);
     socket.on('trip-started', onTripChange);
+    socket.on('trip-paused', onTripChange);
+    socket.on('trip-resumed', onTripChange);
     socket.on('rep-returned-to-base', onTripChange);
     socket.on('trip-settled', onTripChange);
 
     return () => {
       socket.off('trip-dispatched', onTripChange);
       socket.off('trip-started', onTripChange);
+      socket.off('trip-paused', onTripChange);
+      socket.off('trip-resumed', onTripChange);
       socket.off('rep-returned-to-base', onTripChange);
       socket.off('trip-settled', onTripChange);
     };
@@ -65,6 +69,7 @@ export default function ActiveTripsPage({ setActiveTab }) {
 
   const filteredTrips = trips.filter((t) => {
     if (filter === 'in_progress') return t.status === 'in_progress';
+    if (filter === 'paused') return t.status === 'paused';
     if (filter === 'pending_start') return t.status === 'pending_start';
     if (filter === 'returned') return t.status === 'returned';
     return true;
@@ -160,6 +165,14 @@ export default function ActiveTripsPage({ setActiveTab }) {
           <span>في الميدان لايف ({trips.filter(t => t.status === 'in_progress').length})</span>
         </button>
         <button
+          onClick={() => setFilter('paused')}
+          className={`px-3.5 py-1.5 rounded-xl transition-all cursor-pointer ${
+            filter === 'paused' ? 'bg-orange-600 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
+          }`}
+        >
+          ⏸️ معلق حتى الإتمام ({trips.filter(t => t.status === 'paused').length})
+        </button>
+        <button
           onClick={() => setFilter('pending_start')}
           className={`px-3.5 py-1.5 rounded-xl transition-all cursor-pointer ${
             filter === 'pending_start' ? 'bg-amber-500 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
@@ -196,6 +209,7 @@ export default function ActiveTripsPage({ setActiveTab }) {
           {filteredTrips.map((trip) => {
             const isPending = trip.status === 'pending_start';
             const isInProgress = trip.status === 'in_progress';
+            const isPaused = trip.status === 'paused';
             const isReturned = trip.status === 'returned';
 
             const custodyItems = trip.items || [];
@@ -231,13 +245,15 @@ export default function ActiveTripsPage({ setActiveTab }) {
                         ? 'bg-amber-100 text-amber-800 border border-amber-200'
                         : isInProgress
                         ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                        : isPaused
+                        ? 'bg-orange-100 text-orange-800 border border-orange-200'
                         : 'bg-blue-100 text-blue-800 border border-blue-200'
                     }`}>
                       <span className={`w-2 h-2 rounded-full ${
-                        isInProgress ? 'bg-emerald-500 animate-ping' : isPending ? 'bg-amber-500' : 'bg-blue-500'
+                        isInProgress ? 'bg-emerald-500 animate-ping' : isPending ? 'bg-amber-500' : isPaused ? 'bg-orange-500' : 'bg-blue-500'
                       }`}></span>
                       <span>
-                        {isPending ? 'بانتظار خروج المندوب' : isInProgress ? 'في الميدان لايف' : 'سجل العودة للمقر'}
+                        {isPending ? 'بانتظار خروج المندوب' : isInProgress ? 'في الميدان لايف' : isPaused ? '⏸️ معلق حتى الإتمام' : 'سجل العودة للمقر'}
                       </span>
                     </span>
                   </div>

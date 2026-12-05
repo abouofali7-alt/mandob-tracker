@@ -321,8 +321,16 @@ export const api = {
     body: JSON.stringify(typeof rep_id === 'object' && rep_id !== null ? rep_id : { rep_id, items, customer_ids, notes, order_type, maintenance_notes, service_fee, device_model, serial_number, maintenance_status, customer_location_id, customer_location_name, customer_location_address, category, assigned_reps })
   }),
   getActiveTrips: () => apiFetch('/api/trips/active'),
-  getMyActiveTrip: () => apiFetch('/api/trips/my-active'),
+  getMyActiveTrip: (tripId = null) => apiFetch(tripId ? `/api/trips/my-active?trip_id=${encodeURIComponent(tripId)}` : '/api/trips/my-active'),
   startTrip: (tripId, data) => apiFetch(`/api/trips/${tripId}/start`, {
+    method: 'POST',
+    body: JSON.stringify(data || {})
+  }),
+  pauseTrip: (tripId, data) => apiFetch(`/api/trips/${tripId}/pause`, {
+    method: 'POST',
+    body: JSON.stringify(data || {})
+  }),
+  resumeTrip: (tripId, data) => apiFetch(`/api/trips/${tripId}/resume`, {
     method: 'POST',
     body: JSON.stringify(data || {})
   }),

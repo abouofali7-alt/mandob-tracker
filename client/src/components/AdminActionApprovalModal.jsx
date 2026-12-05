@@ -56,6 +56,9 @@ export default function AdminActionApprovalModal({ onApproveWorkOrder }) {
           woDraft = typeof currentReq.new_values === 'string'
             ? JSON.parse(currentReq.new_values)
             : currentReq.new_values;
+          if (woDraft && typeof woDraft === 'object' && !woDraft.action_request_id) {
+            woDraft.action_request_id = currentReq.id;
+          }
         } catch (e) {}
       }
 
@@ -142,9 +145,14 @@ export default function AdminActionApprovalModal({ onApproveWorkOrder }) {
         {isWorkOrder && workOrderDraft && (
           <div className="p-3 bg-blue-50/50 border border-blue-100 rounded-xl text-xs space-y-1.5 text-slate-700">
             <div className="flex justify-between">
-              <span className="text-slate-500">رقم الفاتورة:</span>
+              <span className="text-slate-500">رقم الفاتورة {workOrderDraft._isUnsavedInvoice ? '(مسودة معلقة)' : ''}:</span>
               <span className="font-mono font-bold text-blue-700">#{workOrderDraft.invoice_number}</span>
             </div>
+            {workOrderDraft._isUnsavedInvoice && (
+              <div className="text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2 py-1">
+                ⏳ لن تُحفظ الفاتورة أو يُخصم المخزون إلا بعد حفظ أمر الشغل.
+              </div>
+            )}
             <div className="flex justify-between">
               <span className="text-slate-500">العميل:</span>
               <span className="font-bold text-slate-900">{workOrderDraft.business_name || workOrderDraft.customer_name}</span>

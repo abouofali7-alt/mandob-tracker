@@ -930,6 +930,7 @@ export default function SalesPage({ onConvertToWorkOrder }) {
       due_date: dueDate || null,
       notes: invoiceNotes,
       invoice_mode: invoiceMode,
+      defer_until_work_order: invoiceMode === 'work_order',
       stock_source: (invoiceMode === 'work_order' && stockSource === 'vehicle') ? 'vehicle' : 'main',
       vehicle_id: (invoiceMode === 'work_order' && stockSource === 'vehicle' && selectedVehicleId) ? Number(selectedVehicleId) : null
     };
@@ -949,6 +950,42 @@ export default function SalesPage({ onConvertToWorkOrder }) {
           setSubmitting(false);
           return;
         }
+      }
+
+      if (res && res.success && res.deferred) {
+        const rawDraft = res.draft || {};
+        const woDraft = {
+          ...rawDraft,
+          _isUnsavedInvoice: true,
+          pending_invoice_payload: res.pending_invoice_payload || rawDraft.pending_invoice_payload,
+          items: (rawDraft.items || []).map(it => {
+            const matchedProd = products.find(p => Number(p.id) === Number(it.product_id));
+            return {
+              ...it,
+              item_type: matchedProd?.item_type || it.item_type || 'product',
+              installation_fee: Number(matchedProd?.installation_fee ?? it.installation_fee ?? 0),
+              installation_rep_commission: Number(matchedProd?.installation_rep_commission ?? it.installation_rep_commission ?? 0)
+            };
+          })
+        };
+
+        clearCart();
+        setInvoiceMode('regular');
+        setStockSource('main');
+        setSelectedVehicleId('');
+        loadInitialData();
+
+        if (isAdmin && onConvertToWorkOrder) {
+          onConvertToWorkOrder(woDraft);
+        } else {
+          setCompletedInvoice({
+            ...woDraft,
+            payment_method: paymentMethod,
+            _workOrderRequested: true,
+            _deferredInvoice: true
+          });
+        }
+        return;
       }
 
       if (res.success && res.invoice) {
@@ -2415,7 +2452,7 @@ export default function SalesPage({ onConvertToWorkOrder }) {
               ) : invoiceMode === 'work_order' ? (
                 <>
                   <Wrench className="w-4 h-4" />
-                  <span>{isAdmin ? 'حفظ الفاتورة وفتح صفحة أمر الشغل 🚀' : 'حفظ الفاتورة وإرسال طلب أمر الشغل للمدير ⏳'}</span>
+                  <span>{isAdmin ? 'متابعة وتجهيز أمر الشغل (تُحفظ الفاتورة عند الحفظ) 🚀' : 'إرسال طلب أمر الشغل للمدير (تُحفظ الفاتورة عند الاعتماد) ⏳'}</span>
                 </>
               ) : (
                 <>
@@ -2440,16 +2477,20 @@ export default function SalesPage({ onConvertToWorkOrder }) {
 
             <div>
               <h2 className="text-lg font-black text-slate-900">
-                {completedInvoice._workOrderRequested
+                {completedInvoice._deferredInvoice
+                  ? 'تم إرسال مسودة الفاتورة وطلب تنفيذ أمر الشغل للمدير العام!'
+                  : completedInvoice._workOrderRequested
                   ? 'تم حفظ الفاتورة وإرسال طلب تنفيذ أمر الشغل للمدير العام!'
                   : 'تم تسجيل فاتورة البيع بنجاح!'}
               </h2>
               <p className="text-xs text-slate-500 font-mono mt-0.5">
-                {completedInvoice.invoice_number}
+                {completedInvoice._deferredInvoice ? `مسودة مؤقتة (${completedInvoice.invoice_number})` : completedInvoice.invoice_number}
               </p>
               {completedInvoice._workOrderRequested && (
                 <div className="mt-2 p-2.5 bg-amber-50 border border-amber-200 rounded-xl text-[11px] font-bold text-amber-800">
-                  ⏳ طلب تنفيذ أمر الشغل قيد المراجعة الآن في شاشة المدير العام للموافقة والتوجيه.
+                  {completedInvoice._deferredInvoice
+                    ? '⏳ لن يتم حفظ الفاتورة أو خصم المخزون إلا بعد موافقة المدير العام وحفظ أمر الشغل.'
+                    : '⏳ طلب تنفيذ أمر الشغل قيد المراجعة الآن في شاشة المدير العام للموافقة والتوجيه.'}
                 </div>
               )}
             </div>
@@ -2471,14 +2512,16 @@ export default function SalesPage({ onConvertToWorkOrder }) {
 
             {/* Action Buttons */}
             <div className="space-y-2">
-              <button
-                type="button"
-                onClick={() => handlePrintReceipt(completedInvoice)}
-                className="w-full py-3 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-2 shadow-md cursor-pointer transition-all"
-              >
-                <Printer className="w-4 h-4" />
-                <span>طباعة الفاتورة والإيصال (PDF)</span>
-              </button>
+              {!completedInvoice._deferredInvoice && (
+                <button
+                  type="button"
+                  onClick={() => handlePrintReceipt(completedInvoice)}
+                  className="w-full py-3 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-2 shadow-md cursor-pointer transition-all"
+                >
+                  <Printer className="w-4 h-4" />
+                  <span>طباعة الفاتورة والإيصال (PDF)</span>
+                </button>
+              )}
 
               <button
                 type="button"

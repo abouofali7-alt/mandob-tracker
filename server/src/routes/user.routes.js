@@ -25,13 +25,34 @@ router.get('/reps', verifyToken, requireAdmin, async (req, res) => {
              u.employee_id, emp.name as employee_name, emp.code as employee_code,
              u.employment_type, u.default_commission_type, u.default_commission_value, u.piece_rate_balance,
              u.work_start_time, u.work_end_time,
-             t.id as active_trip_id, t.start_time as trip_start_time,
+             ot.active_trip_id, ot.trip_start_time,
+             COALESCE(ot.open_trips_count, 0) as open_trips_count,
+             COALESCE(ot.paused_trips_count, 0) as paused_trips_count,
              CASE WHEN el.id IS NOT NULL THEN 1 ELSE 0 END as is_on_leave,
              el.reason as leave_reason
       FROM users u
       LEFT JOIN employees emp ON u.employee_id = emp.id
-      LEFT JOIN trips t ON (t.rep_id = u.id OR EXISTS (SELECT 1 FROM trip_reps tr WHERE tr.trip_id = t.id AND tr.rep_id = u.id))
-                         AND t.status IN ('pending_start', 'in_progress', 'returned', 'prepared')
+      LEFT JOIN (
+        SELECT rep_link.rep_id,
+               COUNT(DISTINCT rep_link.trip_id) as open_trips_count,
+               COUNT(DISTINCT CASE WHEN rep_link.status = 'paused' THEN rep_link.trip_id END) as paused_trips_count,
+               COALESCE(
+                 MAX(CASE WHEN rep_link.status = 'in_progress' THEN rep_link.trip_id END),
+                 MAX(rep_link.trip_id)
+               ) as active_trip_id,
+               MAX(CASE WHEN rep_link.status = 'in_progress' THEN rep_link.start_time END) as trip_start_time
+        FROM (
+          SELECT t.id as trip_id, t.rep_id, t.status, t.start_time
+          FROM trips t
+          WHERE t.status IN ('pending_start', 'in_progress', 'paused', 'returned', 'prepared')
+          UNION
+          SELECT tr.trip_id, tr.rep_id, t.status, t.start_time
+          FROM trip_reps tr
+          JOIN trips t ON t.id = tr.trip_id
+          WHERE t.status IN ('pending_start', 'in_progress', 'paused', 'returned', 'prepared')
+        ) rep_link
+        GROUP BY rep_link.rep_id
+      ) ot ON ot.rep_id = u.id
       LEFT JOIN (
         SELECT el_in.id, el_in.user_id, el_in.employee_id, el_in.reason
         FROM employee_leaves el_in

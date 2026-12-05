@@ -99,8 +99,9 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
 
   const loadData = async () => {
     try {
+      const savedTripId = sessionStorage.getItem('rep_selected_trip_id');
       const [tripRes, storeRes] = await Promise.all([
-        api.getMyActiveTrip(),
+        api.getMyActiveTrip(savedTripId ? Number(savedTripId) : null),
         api.getStoreSettings().catch(() => null)
       ]);
 
@@ -469,6 +470,7 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
       const chosenLoc = customerLocations.find(l => String(l.id) === String(selectedLocationId));
 
       const res = await api.createInvoice({
+        trip_id: trip?.id ? Number(trip.id) : null,
         customer_id: Number(selectedCustomerId),
         sale_type: saleType,
         items: itemsToSubmit,
@@ -711,7 +713,7 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
             <ReceiptText className="w-5 h-5" />
           </div>
           <div>
-            <h2 className="text-base font-bold text-slate-800">تسليم أوردر وإصدار فاتورة بيع</h2>
+            <h2 className="text-base font-bold text-slate-800">تسليم أوردر وإصدار فاتورة بيع {trip?.id ? <span className="font-mono text-blue-600 text-xs">(#أمر-{trip.id})</span> : ''}</h2>
             <div className="text-[11px] text-slate-400">الأسعار مقفلة والخصومات تتطلب موافقة الإدارة</div>
           </div>
         </div>
@@ -723,6 +725,23 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
           <ArrowLeft className="w-5 h-5" />
         </button>
       </div>
+
+      {trip && trip.status !== 'in_progress' && (
+        <div className="p-4 bg-orange-50 border border-orange-200 text-orange-900 rounded-2xl text-xs font-bold flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <span>
+            {trip.status === 'paused'
+              ? `⏸️ أمر الشغل #${trip.id} معلق مؤقتاً حالياً. يجب استئنافه من شاشة العهدة قبل إصدار الفاتورة.`
+              : `⏳ أمر الشغل #${trip.id} ليس في حالة التنفيذ الجارية حالياً (${trip.status}).`}
+          </span>
+          <button
+            type="button"
+            onClick={() => setActiveTab('rep-home')}
+            className="px-3 py-1.5 bg-orange-600 hover:bg-orange-700 text-white rounded-xl text-xs font-bold shrink-0 cursor-pointer"
+          >
+            العودة لشاشة العهدة والأوامر
+          </button>
+        </div>
+      )}
 
       {error && (
         <div className="p-3.5 bg-rose-50 border border-rose-200 text-rose-800 rounded-2xl text-xs font-semibold flex items-center gap-2">

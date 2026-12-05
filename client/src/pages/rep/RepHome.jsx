@@ -40,11 +40,18 @@ const MAINTENANCE_STATUS_MAP = {
 export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
   const { user } = useAuth();
   const [tripData, setTripData] = useState(null);
+  const [myTrips, setMyTrips] = useState([]);
+  const [selectedTripId, setSelectedTripId] = useState(() => {
+    const saved = sessionStorage.getItem('rep_selected_trip_id');
+    return saved ? Number(saved) : null;
+  });
   const [custody, setCustody] = useState([]);
   const [assignedCustomers, setAssignedCustomers] = useState([]);
   const [loading, setLoading] = useState(true);
   const [actionMsg, setActionMsg] = useState('');
   const [startingTrip, setStartingTrip] = useState(false);
+  const [pausingTrip, setPausingTrip] = useState(false);
+  const [resumingTrip, setResumingTrip] = useState(false);
   const [storeSettings, setStoreSettings] = useState(null);
   const [isScannerOpen, setIsScannerOpen] = useState(false);
   const [inspectedSerial, setInspectedSerial] = useState(null);
@@ -60,10 +67,14 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
   const mapboxToken = useMapboxToken();
   const routeRequestIdRef = useRef(0);
   const tripDataRef = useRef(tripData);
+  const selectedTripIdRef = useRef(selectedTripId);
   const storeSettingsRef = useRef(storeSettings);
   useEffect(() => {
     tripDataRef.current = tripData;
   }, [tripData]);
+  useEffect(() => {
+    selectedTripIdRef.current = selectedTripId;
+  }, [selectedTripId]);
   useEffect(() => {
     storeSettingsRef.current = storeSettings;
   }, [storeSettings]);
@@ -203,15 +214,26 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
     calculateRouteToCustomer(currentCoords, targetStop);
   }, [targetStop, calculateRouteToCustomer]);
 
-  const loadMyTrip = async () => {
+  const loadMyTrip = async (tripIdOverride = undefined) => {
+    const targetTripId = tripIdOverride !== undefined ? tripIdOverride : selectedTripIdRef.current;
     try {
-      const res = await api.getMyActiveTrip();
+      const res = await api.getMyActiveTrip(targetTripId || null);
       if (res.success) {
+        setMyTrips(res.my_trips || []);
         setTripData(res.trip);
         setCustody(res.custody || []);
         setAssignedCustomers(res.assigned_customers || []);
         if (res.trip?.id) {
+          setSelectedTripId(res.trip.id);
+          selectedTripIdRef.current = res.trip.id;
+          sessionStorage.setItem('rep_selected_trip_id', String(res.trip.id));
           loadTripTrail(res.trip.id);
+        } else {
+          setSelectedTripId(null);
+          selectedTripIdRef.current = null;
+          sessionStorage.removeItem('rep_selected_trip_id');
+          setTargetStop(null);
+          setNavRouteData(null);
         }
       }
     } catch (err) {
@@ -219,6 +241,17 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleSelectWorkOrder = async (newTripId) => {
+    const numId = Number(newTripId);
+    if (!numId || numId === Number(tripData?.id)) return;
+    setSelectedTripId(numId);
+    selectedTripIdRef.current = numId;
+    sessionStorage.setItem('rep_selected_trip_id', String(numId));
+    setTargetStop(null);
+    setNavRouteData(null);
+    await loadMyTrip(numId);
   };
 
   const loadStoreSettings = async () => {
@@ -242,9 +275,9 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
   const handleStartTrip = async () => {
     if (!tripData) return;
     setStartingTrip(true);
+    let startCoords = null;
     try {
       // Get current GPS coords if available
-      let startCoords = null;
       if (navigator.geolocation) {
         try {
           const pos = await new Promise((resolve) => {
@@ -258,17 +291,84 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
 
       const res = await api.startTrip(tripData.id, startCoords);
       if (res.success) {
-        setActionMsg('🚀 تم بدء الرحلة بنجاح! تم تسجيل خروجك للميدان وتفعيل إصدار الفواتير والملاحة.');
+        setActionMsg('🚀 تم بدء أمر الشغل بنجاح! تم تفعيل إصدار الفواتير والملاحة.');
         setShowInAppMap(true);
-        await loadMyTrip();
+        await loadMyTrip(tripData.id);
         if (tripData?.id) {
           await loadTripTrail(tripData.id, startCoords ? { lat: startCoords.latitude, lng: startCoords.longitude } : null);
         }
       }
     } catch (err) {
-      alert(err.message || 'فشل في بدء الرحلة');
+      if (err.data?.has_active_trip) {
+        const proceed = window.confirm(`${err.data.message}\n\nهل تريد تعليق أمر الشغل المفتوح (#${err.data.active_trip_id}) مؤقتاً وبدء هذا الأمر الآن؟`);
+        if (proceed) {
+          try {
+            const retryRes = await api.startTrip(tripData.id, { ...(startCoords || {}), pause_active: true });
+            if (retryRes.success) {
+              setActionMsg(`⏸️ تم تعليق الأمر #${err.data.active_trip_id} مؤقتاً وبدء أمر الشغل #${tripData.id} بنجاح!`);
+              setShowInAppMap(true);
+              await loadMyTrip(tripData.id);
+            }
+          } catch (retryErr) {
+            alert(retryErr.message || 'فشل في بدء أمر الشغل');
+          }
+        }
+      } else {
+        alert(err.message || 'فشل في بدء الرحلة');
+      }
     } finally {
       setStartingTrip(false);
+    }
+  };
+
+  const handlePauseTrip = async () => {
+    if (!tripData) return;
+    const reason = window.prompt('سبب تعليق أمر الشغل مؤقتاً حتى الإتمام (اختياري):', 'تعليق مؤقت لحين استكمال التنفيذ');
+    if (reason === null) return;
+    setPausingTrip(true);
+    try {
+      const res = await api.pauseTrip(tripData.id, { reason });
+      if (res.success) {
+        setActionMsg(`⏸️ تم تعليق أمر الشغل #${tripData.id} مؤقتاً. يمكنك الآن فتح أمر شغل آخر أو استئنافه لاحقاً حتى الإتمام!`);
+        await loadMyTrip(tripData.id);
+      }
+    } catch (err) {
+      alert(err.message || 'فشل في تعليق أمر الشغل');
+    } finally {
+      setPausingTrip(false);
+    }
+  };
+
+  const handleResumeTrip = async () => {
+    if (!tripData) return;
+    setResumingTrip(true);
+    try {
+      const res = await api.resumeTrip(tripData.id, {});
+      if (res.success) {
+        setActionMsg(`▶️ تم استئناف العمل على أمر الشغل #${tripData.id} بنجاح!`);
+        setShowInAppMap(true);
+        await loadMyTrip(tripData.id);
+      }
+    } catch (err) {
+      if (err.data?.has_active_trip) {
+        const proceed = window.confirm(`${err.data.message}\n\nهل تريد تعليق الأمر المفتوح حالياً (#${err.data.active_trip_id}) مؤقتاً واستئناف هذا الأمر الآن؟`);
+        if (proceed) {
+          try {
+            const retryRes = await api.resumeTrip(tripData.id, { pause_active: true });
+            if (retryRes.success) {
+              setActionMsg(`▶️ تم تعليق الأمر #${err.data.active_trip_id} واستئناف الأمر #${tripData.id} بنجاح!`);
+              setShowInAppMap(true);
+              await loadMyTrip(tripData.id);
+            }
+          } catch (retryErr) {
+            alert(retryErr.message || 'فشل في استئناف أمر الشغل');
+          }
+        }
+      } else {
+        alert(err.message || 'فشل في استئناف أمر الشغل');
+      }
+    } finally {
+      setResumingTrip(false);
     }
   };
 
@@ -389,6 +489,10 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
     }
 
     socket.on('trip-dispatched', onTripEvent);
+    socket.on('trip-started', onTripEvent);
+    socket.on('trip-paused', onTripEvent);
+    socket.on('trip-resumed', onTripEvent);
+    socket.on('trip-prepared', onTripEvent);
     socket.on('trip-settled', onTripEvent);
     socket.on('new-invoice', onTripEvent);
     socket.on('trip-maintenance-updated', onMaintenanceEvent);
@@ -396,6 +500,10 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
 
     return () => {
       socket.off('trip-dispatched', onTripEvent);
+      socket.off('trip-started', onTripEvent);
+      socket.off('trip-paused', onTripEvent);
+      socket.off('trip-resumed', onTripEvent);
+      socket.off('trip-prepared', onTripEvent);
       socket.off('trip-settled', onTripEvent);
       socket.off('new-invoice', onTripEvent);
       socket.off('trip-maintenance-updated', onMaintenanceEvent);
@@ -547,6 +655,9 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
   };
 
   const handleStartInvoiceForCustomer = (cust) => {
+    if (tripData?.id) {
+      sessionStorage.setItem('rep_selected_trip_id', String(tripData.id));
+    }
     if (onSelectCustomerForInvoice) {
       onSelectCustomerForInvoice(cust);
     }
@@ -621,6 +732,56 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
         </button>
       </div>
 
+      {/* Multi-Work-Order Switcher (Always visible when rep has open orders) */}
+      {myTrips.length > 0 && (
+        <div className="bg-white rounded-3xl border border-slate-200 p-3.5 shadow-xs space-y-2.5">
+          <div className="flex items-center justify-between text-xs">
+            <div className="font-black text-slate-800 flex items-center gap-1.5">
+              <span>📋 أوامر الشغل المسندة لك ({myTrips.length})</span>
+            </div>
+            {myTrips.length > 1 && (
+              <span className="text-[10px] font-bold text-indigo-700 bg-indigo-50 px-2.5 py-0.5 rounded-full border border-indigo-200">
+                يمكنك تعليق أمر وفتح آخر والتبديل بينها
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar">
+            {myTrips.map((t) => {
+              const isSelected = Number(t.id) === Number(tripData?.id);
+              const statusBadge =
+                t.status === 'in_progress' ? { text: 'جاري الآن', cls: 'bg-emerald-500 text-white' } :
+                t.status === 'paused' ? { text: '⏸️ معلق', cls: 'bg-orange-500 text-white' } :
+                t.status === 'pending_start' ? { text: '⏳ بانتظار البدء', cls: 'bg-amber-500 text-white' } :
+                t.status === 'prepared' ? { text: '✨ مجهز', cls: 'bg-purple-500 text-white' } :
+                { text: 'عودة', cls: 'bg-blue-500 text-white' };
+
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => handleSelectWorkOrder(t.id)}
+                  className={`shrink-0 px-3 py-2 rounded-2xl border text-right transition-all cursor-pointer space-y-0.5 min-w-[140px] ${
+                    isSelected
+                      ? 'bg-blue-600 text-white border-blue-600 shadow-md ring-2 ring-blue-300'
+                      : 'bg-slate-50 hover:bg-slate-100 text-slate-800 border-slate-200'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono font-black text-xs">#أمر-{t.id}</span>
+                    <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded-full ${statusBadge.cls}`}>
+                      {statusBadge.text}
+                    </span>
+                  </div>
+                  <div className={`text-[10px] truncate max-w-[160px] ${isSelected ? 'text-blue-100' : 'text-slate-500'}`}>
+                    {t.customers_summary || (t.order_type === 'service' ? 'أمر صيانة' : 'توزيع عهدة')}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Rep Status Hero Card */}
       <div className="bg-linear-to-br from-blue-600 via-blue-700 to-indigo-800 text-white rounded-3xl p-6 shadow-xl shadow-blue-500/15">
         <div className="flex items-center justify-between mb-4">
@@ -640,6 +801,8 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
                   ? 'bg-purple-400/20 text-purple-200 border border-purple-400/40'
                   : tripData.status === 'confirmed'
                   ? 'bg-emerald-400/20 text-emerald-200 border border-emerald-400/40'
+                  : tripData.status === 'paused'
+                  ? 'bg-orange-400/25 text-orange-200 border border-orange-300/40'
                   : tripData.status === 'pending_start'
                   ? 'bg-amber-400/20 text-amber-300 border border-amber-400/30'
                   : (tripData.status === 'returned'
@@ -653,6 +816,8 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
                     ? 'bg-purple-400 animate-pulse' 
                     : tripData.status === 'confirmed' 
                     ? 'bg-emerald-400' 
+                    : tripData.status === 'paused'
+                    ? 'bg-orange-400'
                     : tripData.status === 'pending_start' 
                     ? 'bg-amber-400' 
                     : (tripData.status === 'returned' ? 'bg-blue-400' : 'bg-emerald-400 animate-pulse'))
@@ -664,6 +829,8 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
                     ? '✨ مجهز (بانتظار تأكيد المدير)' 
                     : tripData.status === 'confirmed' 
                     ? '✅ مؤكد ومعتمد' 
+                    : tripData.status === 'paused'
+                    ? '⏸️ معلق مؤقتاً حتى الإتمام'
                     : tripData.status === 'pending_start' 
                     ? 'بانتظار خروجك وبدء الرحلة' 
                     : (tripData.status === 'returned' ? 'في طريق العودة للمقر' : 'في الميدان - رحلة نشطة'))
@@ -771,8 +938,8 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
                 🚗
               </div>
               <div>
-                <h2 className="text-base font-bold">لديك رحلة وعهدة جديدة بانتظار الانطلاق!</h2>
-                <p className="text-amber-100 text-xs">اضغط على الزر أدناه عند خروجك الفعلي من المقر لبدء خط السير وتوزيع العهدة</p>
+                <h2 className="text-base font-bold">أمر الشغل #{tripData.id} بانتظار البدء!</h2>
+                <p className="text-amber-100 text-xs">اضغط لبدء التنفيذ على هذا الأمر (وإذا كان لديك أمر مفتوح حالياً يمكنك تعليقه أولاً أو تلقائياً)</p>
               </div>
             </div>
           </div>
@@ -783,7 +950,34 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
             className="w-full py-3.5 bg-white text-orange-700 hover:bg-amber-50 rounded-2xl font-black text-sm shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-98"
           >
             <Play className="w-5 h-5 fill-orange-700" />
-            <span>{startingTrip ? 'جاري تأكيد الخروج...' : '🚗 بدء الرحلة الآن (خروج من المخزن للميدان)'}</span>
+            <span>{startingTrip ? 'جاري البدء...' : `🚗 بدء أمر الشغل #${tripData.id} الآن`}</span>
+          </button>
+        </div>
+      )}
+
+      {/* PAUSED ORDER BANNER WITH RESUME BUTTON */}
+      {tripData && tripData.status === 'paused' && (
+        <div className="bg-gradient-to-r from-orange-600 via-amber-600 to-orange-700 text-white rounded-3xl p-5 shadow-xl space-y-3">
+          <div className="flex items-center gap-3">
+            <div className="w-11 h-11 bg-white/20 rounded-2xl flex items-center justify-center text-xl shrink-0">
+              ⏸️
+            </div>
+            <div>
+              <h2 className="text-base font-bold">أمر الشغل #{tripData.id} معلق مؤقتاً حتى الإتمام</h2>
+              <p className="text-orange-100 text-xs">
+                {tripData.paused_reason ? `السبب: ${tripData.paused_reason}` : 'يمكنك التبديل لأمر شغل آخر الآن أو استئناف هذا الأمر عند الاستعداد لإتمامه.'}
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleResumeTrip}
+            disabled={resumingTrip}
+            className="w-full py-3.5 bg-white text-orange-800 hover:bg-orange-50 rounded-2xl font-black text-sm shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-98"
+          >
+            <Play className="w-5 h-5 fill-orange-700" />
+            <span>{resumingTrip ? 'جاري الاستئناف...' : `▶️ استئناف العمل على أمر الشغل #${tripData.id}`}</span>
           </button>
         </div>
       )}
@@ -1305,6 +1499,19 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
                 <p className="text-xs text-slate-400">إحداثيات المقر الرئيسي غير محددة من الإدارة.</p>
               )}
             </div>
+          )}
+
+          {/* Action: Pause Order Temporarily Until Completion */}
+          {(tripData.status === 'in_progress' || tripData.status === 'returned') && (
+            <button
+              type="button"
+              onClick={handlePauseTrip}
+              disabled={pausingTrip}
+              className="w-full py-3.5 bg-gradient-to-r from-orange-500 to-amber-600 hover:from-orange-600 hover:to-amber-700 text-white font-black rounded-2xl text-sm shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-98 disabled:opacity-50"
+            >
+              <span>⏸️</span>
+              <span>{pausingTrip ? 'جاري تعليق الأمر...' : 'تعليق أمر الشغل مؤقتاً حتى الإتمام (لفتح أمر آخر)'}</span>
+            </button>
           )}
 
           {/* Action: Mark as Prepared Button */}
