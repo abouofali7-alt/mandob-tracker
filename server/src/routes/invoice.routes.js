@@ -438,7 +438,7 @@ router.post('/', verifyToken, async (req, res) => {
 
 // POST /api/invoices/direct (Direct POS Sale from Warehouse / Store, OR Deferred Work-Order Draft Validation)
 router.post('/direct', verifyToken, requireAdminOrPermission('sales', 'work-plan', 'customer-offers'), async (req, res) => {
-  const { defer_until_work_order = false } = req.body;
+  const { defer_until_work_order } = req.body;
 
   try {
     const { earlyResponse, prepared } = await validateAndPrepareDirectInvoice({
@@ -453,8 +453,17 @@ router.post('/direct', verifyToken, requireAdminOrPermission('sales', 'work-plan
 
     const io = req.app.get('io');
 
+    // Hard guard: Work-order invoices from POS MUST NEVER be saved immediately before the Work Order is saved!
+    if (prepared.isWorkOrderMode && defer_until_work_order !== true) {
+      return res.status(409).json({
+        success: false,
+        stale_client: true,
+        message: 'تم تحديث نظام أوامر الشغل لمنع حفظ الفاتورة قبل حفظ أمر الشغل. يرجى تحديث الصفحة (F5 / Refresh) والمحاولة مرة أخرى.'
+      });
+    }
+
     // Deferred mode for Work Orders: DO NOT save invoice or deduct stock until the Work Order itself is saved!
-    if (Boolean(defer_until_work_order) && prepared.isWorkOrderMode) {
+    if (defer_until_work_order === true && prepared.isWorkOrderMode) {
       const pendingInvoicePayload = {
         ...req.body,
         defer_until_work_order: false,

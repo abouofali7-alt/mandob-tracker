@@ -150,6 +150,7 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
   const [submittingPlan, setSubmittingPlan] = useState(false);
   const [planError, setPlanError] = useState('');
   const [planSuccess, setPlanSuccess] = useState('');
+  const [cancelledDraftNotice, setCancelledDraftNotice] = useState('');
 
   // --------------------------------------------------------------------------
   // New Customer Modal Form State (مع الخريطة والـ Geocoding)
@@ -319,7 +320,18 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
     setNewPlanNotes('');
     setPlanError('');
     setPlanSuccess('');
+    setCancelledDraftNotice('');
     setIsNewPlanOpen(true);
+  };
+
+  const handleCloseNewWorkOrderModal = () => {
+    if (linkedInvoiceDraft?._isUnsavedInvoice) {
+      setCancelledDraftNotice(
+        `تم إلغاء أمر الشغل والتراجع عن المسودة (${linkedInvoiceDraft.invoice_number || 'فاتورة معلقة'}) — لم يتم حفظ الفاتورة أو خصم أي كمية من المخزن.`
+      );
+    }
+    setLinkedInvoiceDraft(null);
+    setIsNewPlanOpen(false);
   };
 
   // Pre-fill New Work Order modal when redirected from POS Cashier or Manager Approval
@@ -1418,6 +1430,23 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
         </div>
       </div>
 
+      {/* Cancelled Deferred Draft Confirmation Banner */}
+      {cancelledDraftNotice && (
+        <div className="p-3.5 bg-amber-50 border border-amber-300 text-amber-900 rounded-2xl shadow-xs flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 font-bold text-xs sm:text-sm">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+            <span>{cancelledDraftNotice}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setCancelledDraftNotice('')}
+            className="p-1 hover:bg-amber-100 rounded-lg text-amber-700 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       {/* Real-time Socket Attendance Alert Banner */}
       {attendanceNotice && (
         <div className="p-3.5 bg-gradient-to-r from-rose-600 via-rose-700 to-red-700 text-white rounded-2xl shadow-lg border border-rose-400 flex items-center justify-between gap-3 animate-in fade-in slide-in-from-top-2 duration-300">
@@ -2033,7 +2062,7 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
                   <p className="text-xs text-slate-500">حدد العميل، نوع العملية (صيانة / أصناف)، وأسند العمل للمندوب</p>
                 </div>
               </div>
-              <button onClick={() => setIsNewPlanOpen(false)} className="p-1.5 text-slate-400 hover:text-slate-600 rounded-lg">
+              <button type="button" onClick={handleCloseNewWorkOrderModal} className="p-1.5 text-slate-400 hover:text-slate-600 rounded-lg cursor-pointer">
                 <X className="w-5 h-5" />
               </button>
             </div>
@@ -3146,7 +3175,7 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
               <div className="pt-3 border-t border-slate-100 flex items-center justify-end gap-2 shrink-0">
                 <button
                   type="button"
-                  onClick={() => setIsNewPlanOpen(false)}
+                  onClick={handleCloseNewWorkOrderModal}
                   className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl cursor-pointer"
                 >
                   إلغاء
