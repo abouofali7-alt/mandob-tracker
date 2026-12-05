@@ -79,6 +79,8 @@ export default function ProductsPage() {
     status: 'active',
     status_note: '',
     bundle_items: [],
+    installation_fee: '',
+    service_type: 'general',
     commission_type: 'percent',
     commission_value: '',
     commission_base: 'sales'
@@ -297,6 +299,8 @@ export default function ProductsPage() {
       commission_type: product.commission_type || 'percent',
       commission_value: product.commission_value !== undefined && product.commission_value !== null && Number(product.commission_value) > 0 ? String(product.commission_value) : '',
       commission_base: product.commission_base || 'sales',
+      installation_fee: product.installation_fee !== undefined && product.installation_fee !== null && Number(product.installation_fee) > 0 ? String(product.installation_fee) : '',
+      service_type: product.service_type || 'general',
       bundle_items: (product.bundle_items || []).map(bi => ({
         product_id: bi.product_id,
         name: bi.name,
@@ -345,6 +349,8 @@ export default function ProductsPage() {
       status: 'active',
       status_note: '',
       bundle_items: [],
+      installation_fee: '',
+      service_type: targetType === 'service' ? (prev.service_type || 'general') : 'general',
       commission_type: prev.commission_type || 'percent',
       commission_value: prev.commission_value || '',
       commission_base: prev.commission_base || 'sales'
@@ -621,6 +627,8 @@ export default function ProductsPage() {
       commission_type: commType,
       commission_value: commValue,
       commission_base: commBase,
+      installation_fee: formData.item_type === 'bundle' ? Math.max(0, Number(formData.installation_fee || 0)) : 0,
+      service_type: formData.item_type === 'service' ? (formData.service_type || 'general') : 'general',
       price_change_reason: formData.price_change_reason || (currentProduct ? 'تعديل بيانات المنتج' : 'إضافة منتج جديد')
     };
   };
@@ -1321,14 +1329,29 @@ export default function ProductsPage() {
                             </span>
                           ))}
                           {isService ? (
-                            <span className="text-[10px] text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full font-bold">
-                              خدمة صيانة
+                            <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold border ${
+                              p.service_type === 'maintenance' ? 'text-indigo-700 bg-indigo-50 border-indigo-200' :
+                              p.service_type === 'setup' ? 'text-purple-700 bg-purple-50 border-purple-200' :
+                              p.service_type === 'installation' ? 'text-emerald-700 bg-emerald-50 border-emerald-200' :
+                              'text-amber-700 bg-amber-50 border-amber-200'
+                            }`}>
+                              {p.service_type === 'maintenance' ? '🔧 خدمة صيانة' :
+                               p.service_type === 'setup' ? '📦 خدمة تجهيزات' :
+                               p.service_type === 'installation' ? '🛠️ خدمة تركيب' :
+                               '⚙️ خدمة عامة'}
                             </span>
                           ) : p.item_type === 'bundle' ? (
-                            <span className="text-[10px] text-purple-700 bg-purple-50 border border-purple-200 px-2 py-0.5 rounded-full font-bold flex items-center gap-1">
-                              <ShoppingBag className="w-3 h-3 text-purple-600" />
-                              <span>سلة منتجات ({p.bundle_items?.length || 0} أصناف)</span>
-                            </span>
+                            <>
+                              <span className="text-[10px] text-purple-700 bg-purple-50 border border-purple-200 px-2 py-0.5 rounded-full font-bold flex items-center gap-1">
+                                <ShoppingBag className="w-3 h-3 text-purple-600" />
+                                <span>سلة منتجات ({p.bundle_items?.length || 0} أصناف)</span>
+                              </span>
+                              {Number(p.installation_fee || 0) > 0 && (
+                                <span className="text-[10px] text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full font-bold">
+                                  🛠️ تركيب: {Number(p.installation_fee).toLocaleString()} ج.م
+                                </span>
+                              )}
+                            </>
                           ) : (
                             <span className="text-[10px] text-blue-700 bg-blue-50 px-2 py-0.5 rounded-full font-bold">
                               منتج مادي
@@ -1656,7 +1679,7 @@ export default function ProductsPage() {
                 }`}
               >
                 <Wrench className="w-4 h-4 text-indigo-600 shrink-0" />
-                <span className="text-[11px]">خدمة صيانة</span>
+                <span className="text-[11px]">خدمة (صيانة / تجهيزات)</span>
               </button>
 
               <button
@@ -1675,6 +1698,35 @@ export default function ProductsPage() {
                 <span className="text-[11px]">سلة منتجات</span>
               </button>
             </div>
+
+            {formData.item_type === 'service' && (
+              <div className="mt-2.5 p-3 bg-indigo-50/70 border border-indigo-200 rounded-2xl space-y-2">
+                <label className="block text-[11px] font-bold text-indigo-950">
+                  تصنيف الخدمة في جداول أوامر الشغل (الصيانة والتجهيزات):
+                </label>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                  {[
+                    { id: 'maintenance', label: '🔧 خدمة صيانة' },
+                    { id: 'setup', label: '📦 خدمة تجهيزات' },
+                    { id: 'installation', label: '🛠️ خدمة تركيب' },
+                    { id: 'general', label: '⚙️ عامة (الكل)' }
+                  ].map((st) => (
+                    <button
+                      key={st.id}
+                      type="button"
+                      onClick={() => setFormData({ ...formData, service_type: st.id })}
+                      className={`py-1.5 px-2 rounded-xl text-[11px] font-bold border transition-all cursor-pointer ${
+                        (formData.service_type || 'general') === st.id
+                          ? 'bg-indigo-600 border-indigo-600 text-white shadow-xs'
+                          : 'bg-white border-indigo-200 text-slate-700 hover:bg-indigo-100/60'
+                      }`}
+                    >
+                      {st.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1983,6 +2035,36 @@ export default function ProductsPage() {
                   <span>لم يتم إضافة أي أصناف إلى السلة بعد. اختر صنفاً من القائمة أعلاه واضغط "إضافة".</span>
                 </div>
               )}
+
+              {/* Bundle Installation Fee & Work Order Link Box */}
+              <div className="p-3 bg-gradient-to-r from-emerald-50 to-teal-50/80 rounded-2xl border border-emerald-200 space-y-2">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <label className="text-[11px] font-black text-emerald-950 flex items-center gap-1.5">
+                    <Wrench className="w-3.5 h-3.5 text-emerald-600" />
+                    <span>قيمة التركيب الخاصة بهذه السلة في أوامر الشغل (ج.م):</span>
+                  </label>
+                  <span className="text-[10px] font-bold text-emerald-700 bg-white px-2 py-0.5 rounded-full border border-emerald-200">
+                    تُضاف تلقائياً عند الضغط على زر «تركيب»
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-center">
+                  <div className="relative">
+                    <input
+                      type="number"
+                      step="any"
+                      min="0"
+                      value={formData.installation_fee}
+                      onChange={(e) => setFormData({ ...formData, installation_fee: e.target.value })}
+                      placeholder="0.00 (مثال: 250)"
+                      className="w-full p-2 pl-12 bg-white border border-emerald-300 rounded-xl font-bold font-mono text-emerald-700 text-xs outline-none focus:ring-2 focus:ring-emerald-500"
+                    />
+                    <span className="absolute left-3 top-2 text-[10px] font-bold text-emerald-600">ج.م</span>
+                  </div>
+                  <div className="text-[10px] text-emerald-900 leading-relaxed bg-white/70 p-2 rounded-xl border border-emerald-100">
+                    💡 عند تحويل سلة المنتجات إلى أمر شغل والضغط على <strong>تركيب</strong> تُضاف هذه القيمة تلقائياً، بينما أزرار <strong>الصيانة / التجهيزات</strong> تفتح جدول الخدمات المسجلة بالقاعدة لاختيار الخدمة.
+                  </div>
+                </div>
+              </div>
             </div>
           )}
 

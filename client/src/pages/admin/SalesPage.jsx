@@ -4,7 +4,7 @@ import {
   Printer, CheckCircle2, User, UserPlus, Phone, MapPin, 
   CreditCard, DollarSign, Clock, Sparkles, Tag, X, ChevronDown, 
   AlertTriangle, RefreshCw, FileText, Check, ShieldCheck, ArrowRight,
-  ShieldAlert, Send, ShoppingBag, Wrench
+  ShieldAlert, Send, ShoppingBag, Wrench, Truck
 } from 'lucide-react';
 import { api, socket } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
@@ -25,6 +25,10 @@ export default function SalesPage({ onConvertToWorkOrder }) {
   const [cart, setCart] = useState([]);
   const [saleType, setSaleType] = useState('retail'); // 'retail' | 'wholesale'
   const [invoiceMode, setInvoiceMode] = useState('regular'); // 'regular' | 'work_order'
+  const [vehicles, setVehicles] = useState([]);
+  const [stockSource, setStockSource] = useState('main'); // 'main' | 'vehicle'
+  const [selectedVehicleId, setSelectedVehicleId] = useState('');
+  const [vehicleStockMap, setVehicleStockMap] = useState({});
 
   const getItemEffectivePrice = (product) => {
     if (!product) return 0;
@@ -166,12 +170,14 @@ export default function SalesPage({ onConvertToWorkOrder }) {
   const loadInitialData = async () => {
     try {
       setLoading(true);
-      const [prodRes, custRes] = await Promise.all([
+      const [prodRes, custRes, vehRes] = await Promise.all([
         api.getProducts(),
-        api.getCustomers()
+        api.getCustomers(),
+        api.getSideVehicles().catch(() => ({ success: false }))
       ]);
       if (prodRes.success) setProducts(prodRes.products || []);
       if (custRes.success) setCustomers(custRes.customers || []);
+      if (vehRes && vehRes.success) setVehicles(vehRes.vehicles || []);
     } catch (err) {
       console.error('Error loading sales data:', err);
     } finally {
@@ -183,10 +189,52 @@ export default function SalesPage({ onConvertToWorkOrder }) {
     loadInitialData();
   }, []);
 
+  // Load selected side vehicle stock breakdown when deducting from vehicle
+  useEffect(() => {
+    if (invoiceMode === 'work_order' && stockSource === 'vehicle' && selectedVehicleId) {
+      api.getSideWarehouse(selectedVehicleId)
+        .then(res => {
+          if (res?.success && Array.isArray(res.products)) {
+            const map = {};
+            res.products.forEach(p => {
+              map[p.id] = Number(p.vehicle_stock_quantity ?? 0);
+            });
+            setVehicleStockMap(map);
+          } else {
+            setVehicleStockMap({});
+          }
+        })
+        .catch(() => setVehicleStockMap({}));
+    } else {
+      setVehicleStockMap({});
+    }
+  }, [invoiceMode, stockSource, selectedVehicleId]);
+
+  const getAvailableStockForSource = (product) => {
+    if (!product) return 0;
+    if (product.item_type === 'service') return 999999;
+    if (invoiceMode === 'work_order' && stockSource === 'vehicle' && selectedVehicleId) {
+      if (product.item_type === 'bundle' && Array.isArray(product.bundle_items) && product.bundle_items.length > 0) {
+        const minBundles = Math.min(
+          ...product.bundle_items.map(bi => {
+            if (bi.item_type === 'service') return 999999;
+            const reqQty = Number(bi.quantity) || 1;
+            const avail = Number(vehicleStockMap[bi.product_id] ?? 0);
+            return Math.floor(avail / reqQty);
+          })
+        );
+        return minBundles >= 0 ? minBundles : 0;
+      }
+      return Number(vehicleStockMap[product.id] ?? 0);
+    }
+    return Number(product.stock_quantity || 0);
+  };
+
   // Live real-time stock sync across all open Cashier and Admin screens
   useEffect(() => {
     function onNewInvoice(inv) {
       if (!inv || !inv.items || !Array.isArray(inv.items)) return;
+      if (inv.stock_source === 'vehicle') return; // Vehicle deduction does not alter main warehouse stock_quantity
       setProducts(prev => prev.map(p => {
         const soldItem = inv.items.find(it => it.product_id === p.id);
         if (soldItem && p.item_type !== 'service') {
@@ -280,7 +328,7 @@ export default function SalesPage({ onConvertToWorkOrder }) {
       // Category filter
       if (selectedCategory !== 'all' && p.category !== selectedCategory) return false;
       // In-stock filter
-      if (inStockOnly && p.stock_quantity <= 0 && p.item_type !== 'service') return false;
+      if (inStockOnly && getAvailableStockForSource(p) <= 0 && p.item_type !== 'service') return false;
       // Debounced search term filter (name, code, barcode, or matched serial)
       if (debouncedSearchQuery.trim()) {
         const q = debouncedSearchQuery.trim().toLowerCase();
@@ -292,7 +340,7 @@ export default function SalesPage({ onConvertToWorkOrder }) {
       }
       return true;
     });
-  }, [products, selectedCategory, itemTypeFilter, inStockOnly, debouncedSearchQuery, hasStartedSearch, matchedSerialResult, userSalesDept]);
+  }, [products, selectedCategory, itemTypeFilter, inStockOnly, debouncedSearchQuery, hasStartedSearch, matchedSerialResult, userSalesDept, invoiceMode, stockSource, selectedVehicleId, vehicleStockMap]);
 
   // 3. Handle Barcode / Serial Scan or Exact Match
   const handleBarcodeOrSerialScanned = async (scannedCode) => {
@@ -325,8 +373,17 @@ export default function SalesPage({ onConvertToWorkOrder }) {
           setError(`السيريال (${clean}) غير متاح للبيع في المخزن (حالته: ${sInfo.status === 'sold' ? 'مباع مسبقاً' : sInfo.status})`);
           return;
         }
-        if (sInfo.warehouse === 'side') {
-          setError(`السيريال (${clean}) موجود بالمخزن الجانبي، يرجى نقله للمقر الرئيسي أولاً لإتمام البيع`);
+        if (invoiceMode === 'work_order' && stockSource === 'vehicle' && selectedVehicleId) {
+          if (sInfo.warehouse !== 'side') {
+            setError(`السيريال (${clean}) موجود بالمقر الرئيسي وليس في العربية المحددة! غيّر مصدر الخصم إلى "المقر الرئيسي" أو استخدم سيريالاً محملاً على العربية.`);
+            return;
+          }
+          if (sInfo.side_warehouse_id && Number(sInfo.side_warehouse_id) !== Number(selectedVehicleId)) {
+            setError(`السيريال (${clean}) مسجل في عربية أخرى غير العربية المحددة حالياً.`);
+            return;
+          }
+        } else if (sInfo.warehouse === 'side') {
+          setError(`السيريال (${clean}) موجود بالمخزن الجانبي/العربية؛ اختر "أمر شغل" ثم "خصم من العربية" أو انقله للمقر الرئيسي أولاً.`);
           return;
         }
         const prod = products.find(p => p.id === sInfo.product_id);
@@ -364,8 +421,12 @@ export default function SalesPage({ onConvertToWorkOrder }) {
         const newQty = existing.quantity + 1;
 
         // Check stock
-        if (product.item_type !== 'service' && newQty > product.stock_quantity) {
-          setError(`الكمية المطلوبة من (${product.name}) تتجاوز الرصيد المتاح بالمخزن (${product.stock_quantity})`);
+        const availQty = getAvailableStockForSource(product);
+        if (product.item_type !== 'service' && newQty > availQty) {
+          const sourceLabel = (invoiceMode === 'work_order' && stockSource === 'vehicle' && selectedVehicleId)
+            ? 'بالعربية المحددة'
+            : 'بالمخزن الرئيسي';
+          setError(`الكمية المطلوبة من (${product.name}) تتجاوز الرصيد المتاح ${sourceLabel} (${availQty})`);
           return prev;
         }
 
@@ -381,8 +442,12 @@ export default function SalesPage({ onConvertToWorkOrder }) {
         };
         return updated;
       } else {
-        if (product.item_type !== 'service' && product.stock_quantity < 1) {
-          setError(`عفواً، الصنف (${product.name}) نفد من المخزن حالياً`);
+        const availQty = getAvailableStockForSource(product);
+        if (product.item_type !== 'service' && availQty < 1) {
+          const sourceLabel = (invoiceMode === 'work_order' && stockSource === 'vehicle' && selectedVehicleId)
+            ? 'في العربية المحددة حالياً'
+            : 'من المخزن الرئيسي حالياً';
+          setError(`عفواً، الصنف (${product.name}) غير متوفر / نفد ${sourceLabel}`);
           return prev;
         }
 
@@ -406,8 +471,12 @@ export default function SalesPage({ onConvertToWorkOrder }) {
           const newQty = item.quantity + delta;
           if (newQty <= 0) return null;
 
-          if (item.product.item_type !== 'service' && newQty > item.product.stock_quantity) {
-            setError(`الكمية المطلوبة من (${item.product.name}) تتجاوز الرصيد المتاح بالمخزن (${item.product.stock_quantity})`);
+          const availQty = getAvailableStockForSource(item.product);
+          if (item.product.item_type !== 'service' && newQty > availQty) {
+            const sourceLabel = (invoiceMode === 'work_order' && stockSource === 'vehicle' && selectedVehicleId)
+              ? 'بالعربية المحددة'
+              : 'بالمخزن الرئيسي';
+            setError(`الكمية المطلوبة من (${item.product.name}) تتجاوز الرصيد المتاح ${sourceLabel} (${availQty})`);
             return item;
           }
 
@@ -508,7 +577,9 @@ export default function SalesPage({ onConvertToWorkOrder }) {
     setTempSelectedSerials(cartItem.serial_numbers || []);
     setLoadingSerials(true);
     try {
-      const res = await api.getInStockSerials(cartItem.product.id);
+      const whParam = (invoiceMode === 'work_order' && stockSource === 'vehicle' && selectedVehicleId) ? 'side' : 'main';
+      const vehParam = whParam === 'side' ? selectedVehicleId : '';
+      const res = await api.getInStockSerials(cartItem.product.id, whParam, vehParam);
       if (res.success) {
         setAvailableSerials(res.serials || []);
       }
@@ -535,7 +606,9 @@ export default function SalesPage({ onConvertToWorkOrder }) {
     setTempSelectedSerials(currentSerials);
     setLoadingSerials(true);
     try {
-      const res = await api.getInStockSerials(comp.product_id);
+      const whParam = (invoiceMode === 'work_order' && stockSource === 'vehicle' && selectedVehicleId) ? 'side' : 'main';
+      const vehParam = whParam === 'side' ? selectedVehicleId : '';
+      const res = await api.getInStockSerials(comp.product_id, whParam, vehParam);
       if (res.success) {
         setAvailableSerials(res.serials || []);
       }
@@ -775,6 +848,11 @@ export default function SalesPage({ onConvertToWorkOrder }) {
       return;
     }
 
+    if (invoiceMode === 'work_order' && stockSource === 'vehicle' && !selectedVehicleId) {
+      setError('يرجى تحديد العربية الخارجة مع المندوب ليتم خصم الكمية منها');
+      return;
+    }
+
     if ((paymentStatus === 'credit' || paymentStatus === 'partial') && isWalkIn) {
       setError('البيع بالآجل أو الدفع الجزئي يتطلب اختيار عميل مسجل لتسجيل المديونية عليه');
       return;
@@ -851,7 +929,9 @@ export default function SalesPage({ onConvertToWorkOrder }) {
       paid_amount: calculatedPaidAmount,
       due_date: dueDate || null,
       notes: invoiceNotes,
-      invoice_mode: invoiceMode
+      invoice_mode: invoiceMode,
+      stock_source: (invoiceMode === 'work_order' && stockSource === 'vehicle') ? 'vehicle' : 'main',
+      vehicle_id: (invoiceMode === 'work_order' && stockSource === 'vehicle' && selectedVehicleId) ? Number(selectedVehicleId) : null
     };
 
     try {
@@ -883,17 +963,27 @@ export default function SalesPage({ onConvertToWorkOrder }) {
           customer_location_name: res.invoice.customer_location_name,
           total_amount: res.invoice.total_amount,
           notes: res.invoice.notes || '',
-          items: (res.invoice.items || []).map(it => ({
-            product_id: it.product_id,
-            product_name: it.product_name,
-            quantity: it.quantity,
-            unit_price: it.unit_price,
-            serial_numbers: it.serial_numbers || []
-          }))
+          stock_source: res.invoice.stock_source || ((stockSource === 'vehicle' && selectedVehicleId) ? 'vehicle' : 'main'),
+          vehicle_id: res.invoice.vehicle_id || (selectedVehicleId ? Number(selectedVehicleId) : null),
+          vehicle_name: res.invoice.vehicle_name || '',
+          items: (res.invoice.items || []).map(it => {
+            const matchedProd = products.find(p => Number(p.id) === Number(it.product_id));
+            return {
+              product_id: it.product_id,
+              product_name: it.product_name,
+              item_type: matchedProd?.item_type || it.item_type || 'product',
+              installation_fee: Number(matchedProd?.installation_fee ?? it.installation_fee ?? 0),
+              quantity: it.quantity,
+              unit_price: it.unit_price,
+              serial_numbers: it.serial_numbers || []
+            };
+          })
         } : null;
 
         clearCart();
         setInvoiceMode('regular');
+        setStockSource('main');
+        setSelectedVehicleId('');
         loadInitialData(); // Refresh stock & balances
 
         if (wasWorkOrderMode && isAdmin && onConvertToWorkOrder && woDraft) {
@@ -1254,7 +1344,8 @@ export default function SalesPage({ onConvertToWorkOrder }) {
           ) : (
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
               {filteredProducts.map(product => {
-                const isOutOfStock = product.stock_quantity <= 0 && product.item_type !== 'service';
+                const availStock = getAvailableStockForSource(product);
+                const isOutOfStock = availStock <= 0 && product.item_type !== 'service';
                 const cartItem = cart.find(c => c.product.id === product.id);
                 const cartQty = cartItem ? cartItem.quantity : 0;
                 const isMatchedSerialProduct = matchedSerialResult && matchedSerialResult.product_id === product.id;
@@ -1306,9 +1397,13 @@ export default function SalesPage({ onConvertToWorkOrder }) {
                     <div className="flex items-center justify-between text-[10px] text-slate-400 mt-2">
                       <span>{product.category || 'عام'}</span>
                       <span className={`font-mono font-bold ${
-                        product.stock_quantity > 5 ? 'text-slate-600' : (product.stock_quantity > 0 ? 'text-amber-600' : 'text-rose-600')
+                        availStock > 5 ? 'text-slate-600' : (availStock > 0 ? 'text-amber-600' : 'text-rose-600')
                       }`}>
-                        {product.item_type === 'service' ? 'خدمة' : (product.item_type === 'bundle' ? `سلات: ${product.stock_quantity}` : `متاح: ${product.stock_quantity}`)}
+                        {product.item_type === 'service'
+                          ? 'خدمة'
+                          : (product.item_type === 'bundle'
+                              ? `سلات${(invoiceMode === 'work_order' && stockSource === 'vehicle' && selectedVehicleId) ? ' (عربية)' : ''}: ${availStock}`
+                              : `متاح${(invoiceMode === 'work_order' && stockSource === 'vehicle' && selectedVehicleId) ? ' (عربية)' : ''}: ${availStock}`)}
                       </span>
                     </div>
 
@@ -1366,7 +1461,12 @@ export default function SalesPage({ onConvertToWorkOrder }) {
               <div className="grid grid-cols-2 gap-2 text-xs">
                 <button
                   type="button"
-                  onClick={() => setInvoiceMode('regular')}
+                  onClick={() => {
+                    setInvoiceMode('regular');
+                    setStockSource('main');
+                    setSelectedVehicleId('');
+                    setCart(prev => prev.map(it => ({ ...it, serial_numbers: [], component_serials: {} })));
+                  }}
                   className={`py-2 px-3 rounded-xl font-bold border transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
                     invoiceMode === 'regular'
                       ? 'bg-slate-900 border-slate-900 text-white shadow-xs'
@@ -1394,14 +1494,91 @@ export default function SalesPage({ onConvertToWorkOrder }) {
                 </button>
               </div>
               {invoiceMode === 'work_order' && (
-                <div className={`p-2 rounded-xl text-[10px] font-bold border ${
-                  isAdmin
-                    ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
-                    : 'bg-amber-50 text-amber-800 border-amber-200'
-                }`}>
-                  {isAdmin
-                    ? '🚀 عند الإتمام سيتم تحويل الفاتورة لأمر شغل وفتح صفحة أمر الشغل مباشرةً.'
-                    : '⏳ عند الإتمام سيتم إرسال طلب تنفيذ أمر الشغل للمدير العام للموافقة عليه.'}
+                <div className="space-y-2 pt-1">
+                  {/* Stock Deduction Source Picker: Main Warehouse vs Side Vehicle */}
+                  <div className="p-2.5 bg-white rounded-xl border border-indigo-200 space-y-2">
+                    <div className="flex items-center justify-between text-[11px] font-bold text-indigo-950">
+                      <span className="flex items-center gap-1">
+                        <Truck className="w-3.5 h-3.5 text-indigo-600" />
+                        <span>مصدر خصم الكمية لأمر الشغل:</span>
+                      </span>
+                      <span className={`text-[10px] font-black px-2 py-0.5 rounded-full ${
+                        stockSource === 'vehicle' ? 'bg-indigo-100 text-indigo-800' : 'bg-slate-100 text-slate-700'
+                      }`}>
+                        {stockSource === 'vehicle' ? '🚐 من العربية' : '🏢 المقر الرئيسي'}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStockSource('main');
+                          setSelectedVehicleId('');
+                          setCart(prev => prev.map(it => ({ ...it, serial_numbers: [], component_serials: {} })));
+                        }}
+                        className={`py-1.5 px-2 rounded-lg font-bold border transition-all cursor-pointer ${
+                          stockSource === 'main'
+                            ? 'bg-slate-900 border-slate-900 text-white shadow-xs'
+                            : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
+                        }`}
+                      >
+                        🏢 خصم من المقر
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStockSource('vehicle');
+                          if (!selectedVehicleId && vehicles.length > 0) {
+                            setSelectedVehicleId(String(vehicles[0].id));
+                          }
+                          setCart(prev => prev.map(it => ({ ...it, serial_numbers: [], component_serials: {} })));
+                        }}
+                        className={`py-1.5 px-2 rounded-lg font-bold border transition-all cursor-pointer ${
+                          stockSource === 'vehicle'
+                            ? 'bg-indigo-600 border-indigo-600 text-white shadow-xs'
+                            : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
+                        }`}
+                      >
+                        🚐 من العربية الخارجة
+                      </button>
+                    </div>
+
+                    {stockSource === 'vehicle' && (
+                      <div className="space-y-1">
+                        <select
+                          value={selectedVehicleId}
+                          onChange={(e) => {
+                            setSelectedVehicleId(e.target.value);
+                            setCart(prev => prev.map(it => ({ ...it, serial_numbers: [], component_serials: {} })));
+                          }}
+                          className="w-full p-2 bg-indigo-50/60 border border-indigo-300 rounded-xl text-[11px] font-bold text-indigo-950 outline-none focus:ring-2 focus:ring-indigo-500"
+                        >
+                          <option value="">-- اختر العربية الخارجة مع المندوب --</option>
+                          {vehicles.map(v => (
+                            <option key={v.id} value={v.id}>
+                              🚐 {v.name} {v.plate_number ? `(${v.plate_number})` : ''} — المتاح: {v.total_pieces || 0} قطعة
+                            </option>
+                          ))}
+                        </select>
+                        {vehicles.length === 0 && (
+                          <div className="text-[10px] text-rose-600 font-bold">
+                            ⚠️ لا توجد عربيات / مخازن جانبية مسجلة حالياً في النظام.
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className={`p-2 rounded-xl text-[10px] font-bold border ${
+                    isAdmin
+                      ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                      : 'bg-amber-50 text-amber-800 border-amber-200'
+                  }`}>
+                    {isAdmin
+                      ? '🚀 عند الإتمام سيتم تحويل الفاتورة لأمر شغل وفتح صفحة أمر الشغل مباشرةً.'
+                      : '⏳ عند الإتمام سيتم إرسال طلب تنفيذ أمر الشغل للمدير العام للموافقة عليه.'}
+                  </div>
                 </div>
               )}
             </div>

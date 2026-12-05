@@ -5,6 +5,7 @@ const { verifyToken, requireAdminOrPermission, requireScopedActionToken } = requ
 const requireInvoiceEditAction = requireScopedActionToken({ actionTypes: ['edit'], resourceNames: ['فاتورة / حركة مالية', 'invoice'] });
 const { checkAndTriggerCustomerMilestone } = require('../utils/milestoneHelper');
 const { computeProductLineCommission } = require('../utils/productCommission');
+const { resolveSideVehicleId, getVehicleProductQty, adjustVehicleProductStock } = require('../utils/vehicleStock');
 
 // Helper to calculate and record employee commissions based on employee settings
 async function calculateAndRecordEmployeeCommission({
@@ -682,7 +683,9 @@ router.post('/direct', verifyToken, requireAdminOrPermission('sales', 'work-plan
     customer_location_address,
     confirmed_reserved_stock = false,
     action_token,
-    invoice_mode = 'regular'
+    invoice_mode = 'regular',
+    stock_source = 'main',
+    vehicle_id = null
   } = req.body;
 
   if (!items || !items.length) {
@@ -711,7 +714,21 @@ router.post('/direct', verifyToken, requireAdminOrPermission('sales', 'work-plan
       targetCustomerId = walkIn.id;
     }
 
-    // 2. Validate items & warehouse stock
+    // 2. Resolve Stock Source (Main Warehouse vs Side Vehicle for Work Orders) & Validate items
+    const isWorkOrderMode = invoice_mode === 'work_order';
+    const requestedStockSource = (isWorkOrderMode && stock_source === 'vehicle') ? 'vehicle' : 'main';
+    let resolvedVehId = null;
+    let resolvedVehName = '';
+
+    if (requestedStockSource === 'vehicle') {
+      if (!vehicle_id) {
+        return res.status(400).json({ success: false, message: 'يرجى تحديد العربية المراد خصم الكمية منها لأمر الشغل' });
+      }
+      resolvedVehId = await resolveSideVehicleId(vehicle_id, db);
+      const vehRow = await db.getAsync('SELECT id, name, plate_number FROM side_warehouses WHERE id = ?', [resolvedVehId]);
+      resolvedVehName = vehRow ? `${vehRow.name}${vehRow.plate_number ? ` (${vehRow.plate_number})` : ''}` : '';
+    }
+
     const safeServiceFeeDirect = Number(service_fee || 0);
     if (!Number.isFinite(safeServiceFeeDirect) || safeServiceFeeDirect < 0) {
       return res.status(400).json({ success: false, message: 'قيمة رسوم الخدمة غير صالحة (يجب أن تكون 0 أو أكبر)' });
@@ -729,7 +746,7 @@ router.post('/direct', verifyToken, requireAdminOrPermission('sales', 'work-plan
         return res.status(400).json({ success: false, message: 'كمية الصنف يجب أن تكون عدداً صحيحاً أكبر من الصفر' });
       }
 
-      const product = await db.getAsync('SELECT id, name, code, unit_price, wholesale_price, stock_quantity, item_type, has_serial, department, category, subcategory FROM products WHERE id = ?', [pId]);
+      const product = await db.getAsync('SELECT id, name, code, unit_price, wholesale_price, stock_quantity, item_type, has_serial, department, category, subcategory, installation_fee FROM products WHERE id = ?', [pId]);
       if (!product) {
         return res.status(400).json({ success: false, message: `المنتج رقم ${pId} غير موجود` });
       }
@@ -752,16 +769,26 @@ router.post('/direct', verifyToken, requireAdminOrPermission('sales', 'work-plan
         }
       }
 
-      // Check stock availability (except pure service and bundle items which are checked by components)
-      if (product.item_type !== 'service' && product.item_type !== 'bundle' && product.stock_quantity < qty) {
-        return res.status(400).json({
-          success: false,
-          message: `الكمية المتاحة من (${product.name}) بالمخزن هي ${product.stock_quantity} فقط، والمطلوب ${qty}`
-        });
+      // Check stock availability (Main Warehouse vs Side Vehicle, except pure service and bundle items which are checked by components)
+      if (product.item_type !== 'service' && product.item_type !== 'bundle') {
+        if (requestedStockSource === 'vehicle') {
+          const vehQty = await getVehicleProductQty(resolvedVehId, pId, db);
+          if (vehQty < qty) {
+            return res.status(400).json({
+              success: false,
+              message: `الكمية المتاحة من (${product.name}) في العربية (${resolvedVehName || 'المحددة'}) هي ${vehQty} فقط، والمطلوب ${qty}`
+            });
+          }
+        } else if (product.stock_quantity < qty) {
+          return res.status(400).json({
+            success: false,
+            message: `الكمية المتاحة من (${product.name}) بالمخزن الرئيسي هي ${product.stock_quantity} فقط، والمطلوب ${qty}`
+          });
+        }
       }
 
-      // Check if selling this quantity encroaches upon reserved stock in customer offers
-      if (product.item_type !== 'service' && product.item_type !== 'bundle') {
+      // Check if selling this quantity from Main Warehouse encroaches upon reserved stock in customer offers
+      if (requestedStockSource === 'main' && product.item_type !== 'service' && product.item_type !== 'bundle') {
         const reservedRow = await db.getAsync(`
           SELECT COALESCE(SUM(oi.quantity), 0) as total_reserved,
                  COUNT(DISTINCT o.id) as offers_count,
@@ -874,12 +901,22 @@ router.post('/direct', verifyToken, requireAdminOrPermission('sales', 'work-plan
           }
           const reqCompQty = bQty * qty;
 
-          // Check warehouse stock for this bundle component
-          if (comp.item_type !== 'service' && comp.stock_quantity < reqCompQty) {
-            return res.status(400).json({
-              success: false,
-              message: `الكمية المتاحة من الصنف (${comp.name}) الموجود داخل سلة (${product.name}) غير كافية بالمخزن (المتاح: ${comp.stock_quantity}، والمطلوب: ${reqCompQty})`
-            });
+          // Check warehouse or vehicle stock for this bundle component
+          if (comp.item_type !== 'service') {
+            if (requestedStockSource === 'vehicle') {
+              const compVehQty = await getVehicleProductQty(resolvedVehId, comp.product_id, db);
+              if (compVehQty < reqCompQty) {
+                return res.status(400).json({
+                  success: false,
+                  message: `الكمية المتاحة من الصنف (${comp.name}) الموجود داخل سلة (${product.name}) في العربية (${resolvedVehName || 'المحددة'}) غير كافية (المتاح بالعربية: ${compVehQty}، والمطلوب: ${reqCompQty})`
+                });
+              }
+            } else if (comp.stock_quantity < reqCompQty) {
+              return res.status(400).json({
+                success: false,
+                message: `الكمية المتاحة من الصنف (${comp.name}) الموجود داخل سلة (${product.name}) بالمخزن الرئيسي غير كافية (المتاح: ${comp.stock_quantity}، والمطلوب: ${reqCompQty})`
+              });
+            }
           }
 
           // If component has serial tracking, validate required serials
@@ -923,6 +960,25 @@ router.post('/direct', verifyToken, requireAdminOrPermission('sales', 'work-plan
                 return res.status(400).json({
                   success: false,
                   message: `السيريال (${sn}) للصنف (${comp.name}) بسلة (${product.name}) غير متاح للبيع (حالته: ${sRec.status})`
+                });
+              }
+              if (requestedStockSource === 'vehicle') {
+                if (sRec.warehouse !== 'side') {
+                  return res.status(400).json({
+                    success: false,
+                    message: `السيريال (${sn}) للصنف (${comp.name}) بسلة (${product.name}) موجود في المقر الرئيسي وليس في العربية المحددة (${resolvedVehName || ''})`
+                  });
+                }
+                if (sRec.side_warehouse_id && Number(sRec.side_warehouse_id) !== Number(resolvedVehId)) {
+                  return res.status(400).json({
+                    success: false,
+                    message: `السيريال (${sn}) للصنف (${comp.name}) موجود في عربية أخرى غير العربية المحددة (${resolvedVehName || ''})`
+                  });
+                }
+              } else if (sRec.warehouse === 'side') {
+                return res.status(400).json({
+                  success: false,
+                  message: `السيريال (${sn}) للصنف (${comp.name}) بسلة (${product.name}) موجود بالمخزن الجانبي/العربية، يرجى اختيار الخصم من العربية أو نقله للمقر أولاً`
                 });
               }
             }
@@ -973,10 +1029,23 @@ router.post('/direct', verifyToken, requireAdminOrPermission('sales', 'work-plan
             });
           }
 
-          if (serialRecord.warehouse === 'side') {
+          if (requestedStockSource === 'vehicle') {
+            if (serialRecord.warehouse !== 'side') {
+              return res.status(400).json({
+                success: false,
+                message: `السيريال (${sn}) للصنف (${product.name}) موجود في المقر الرئيسي وليس في العربية المحددة (${resolvedVehName || ''})`
+              });
+            }
+            if (serialRecord.side_warehouse_id && Number(serialRecord.side_warehouse_id) !== Number(resolvedVehId)) {
+              return res.status(400).json({
+                success: false,
+                message: `السيريال (${sn}) للصنف (${product.name}) مسجل في عربية أخرى غير العربية المحددة (${resolvedVehName || ''})`
+              });
+            }
+          } else if (serialRecord.warehouse === 'side') {
             return res.status(400).json({
               success: false,
-              message: `السيريال (${sn}) موجود في المخزن الجانبي، برجاء تحويله أولاً للمقر الرئيسي لإتمام البيع المباشر`
+              message: `السيريال (${sn}) موجود في المخزن الجانبي/العربية، برجاء اختيار الخصم من العربية أو تحويله للمقر الرئيسي أولاً`
             });
           }
         }
@@ -990,6 +1059,7 @@ router.post('/direct', verifyToken, requireAdminOrPermission('sales', 'work-plan
         unit_price: effectiveUnitPrice,
         total_price: itemTotal,
         item_type: product.item_type,
+        installation_fee: Number(product.installation_fee || 0),
         serial_numbers: cleanSerials,
         discount_type: dType,
         discount_percent: dPercent,
@@ -1096,7 +1166,6 @@ router.post('/direct', verifyToken, requireAdminOrPermission('sales', 'work-plan
       }
     }
 
-    const isWorkOrderMode = invoice_mode === 'work_order';
     const isAdminIssuer = req.user && req.user.role === 'admin';
     const workOrderRequestStatus = isWorkOrderMode ? (isAdminIssuer ? 'ready' : 'pending_approval') : null;
 
@@ -1125,8 +1194,8 @@ router.post('/direct', verifyToken, requireAdminOrPermission('sales', 'work-plan
 
       const invoiceResult = await tx.runAsync(
         `INSERT INTO invoices 
-         (invoice_number, trip_id, rep_id, customer_id, total_amount, subtotal, discount_amount, discount_notes, payment_status, paid_amount, remaining_amount, payment_method, due_date, notes, service_fee, device_model, serial_number, is_direct_sale, sale_type, customer_location_id, customer_location_name, customer_location_address, invoice_mode, work_order_request_status)
-         VALUES (?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`,
+         (invoice_number, trip_id, rep_id, customer_id, total_amount, subtotal, discount_amount, discount_notes, payment_status, paid_amount, remaining_amount, payment_method, due_date, notes, service_fee, device_model, serial_number, is_direct_sale, sale_type, customer_location_id, customer_location_name, customer_location_address, invoice_mode, work_order_request_status, stock_source, vehicle_id, vehicle_name)
+         VALUES (?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           invoiceNumber,
           req.user.id,
@@ -1149,37 +1218,51 @@ router.post('/direct', verifyToken, requireAdminOrPermission('sales', 'work-plan
           directLocName,
           directLocAddress,
           isWorkOrderMode ? 'work_order' : 'regular',
-          workOrderRequestStatus
+          workOrderRequestStatus,
+          requestedStockSource,
+          resolvedVehId,
+          resolvedVehName
         ]
       );
 
       const newInvoiceId = invoiceResult.lastID;
 
-      // 7. Atomic deduction from warehouse stock & serial verification
+      // 7. Atomic deduction from Main Warehouse OR Side Vehicle stock & serial verification
       for (const vItem of validatedItems) {
         if (vItem.is_bundle && vItem.bundle_components && vItem.bundle_components.length > 0) {
           // Atomic deduction for each component in the bundle
           for (const comp of vItem.bundle_components) {
             const reqCompQty = (Number(comp.bundle_qty) || 1) * vItem.quantity;
             if (comp.item_type !== 'service') {
-              const uRes = await tx.runAsync(
-                `UPDATE products SET stock_quantity = stock_quantity - ? WHERE id = ? AND stock_quantity >= ?`,
-                [reqCompQty, comp.product_id, reqCompQty]
-              );
-              if (uRes.changes === 0) {
-                throw new Error(`عفواً، الكمية المتاحة من الصنف "${comp.name}" داخل سلة "${vItem.product_name}" تم بيعها بواسطة كاشير آخر.`);
+              if (requestedStockSource === 'vehicle') {
+                await adjustVehicleProductStock(resolvedVehId, comp.product_id, -reqCompQty, tx);
+              } else {
+                const uRes = await tx.runAsync(
+                  `UPDATE products SET stock_quantity = stock_quantity - ? WHERE id = ? AND stock_quantity >= ?`,
+                  [reqCompQty, comp.product_id, reqCompQty]
+                );
+                if (uRes.changes === 0) {
+                  throw new Error(`عفواً، الكمية المتاحة من الصنف "${comp.name}" داخل سلة "${vItem.product_name}" تم بيعها بواسطة كاشير آخر.`);
+                }
               }
             }
 
             // Atomic update for component serials if any
             if (comp.selected_serials && comp.selected_serials.length > 0) {
               for (const sNum of comp.selected_serials) {
-                const sRes = await tx.runAsync(
-                  `UPDATE product_serials 
-                   SET status = 'sold', sold_invoice_id = ?, notes = COALESCE(notes || ' ', '') || ?
-                   WHERE serial_number = ? AND product_id = ? AND status = 'in_stock'`,
-                  [newInvoiceId, `تم البيع ضمن سلة (${vItem.product_name}) بفاتورة ${invoiceNumber}`, sNum.trim(), comp.product_id]
-                );
+                const sRes = requestedStockSource === 'vehicle'
+                  ? await tx.runAsync(
+                      `UPDATE product_serials 
+                       SET status = 'sold', sold_invoice_id = ?, notes = COALESCE(notes || ' ', '') || ?
+                       WHERE serial_number = ? AND product_id = ? AND status = 'in_stock' AND warehouse = 'side' AND (side_warehouse_id = ? OR side_warehouse_id IS NULL)`,
+                      [newInvoiceId, `تم البيع ضمن سلة (${vItem.product_name}) من العربية (${resolvedVehName}) بفاتورة ${invoiceNumber}`, sNum.trim(), comp.product_id, resolvedVehId]
+                    )
+                  : await tx.runAsync(
+                      `UPDATE product_serials 
+                       SET status = 'sold', sold_invoice_id = ?, notes = COALESCE(notes || ' ', '') || ?
+                       WHERE serial_number = ? AND product_id = ? AND status = 'in_stock' AND (warehouse = 'main' OR warehouse IS NULL)`,
+                      [newInvoiceId, `تم البيع ضمن سلة (${vItem.product_name}) بفاتورة ${invoiceNumber}`, sNum.trim(), comp.product_id]
+                    );
                 if (sRes.changes === 0) {
                   throw new Error(`عفواً، السيريال (${sNum}) للصنف "${comp.name}" داخل السلة تم بيعه للتو.`);
                 }
@@ -1188,12 +1271,16 @@ router.post('/direct', verifyToken, requireAdminOrPermission('sales', 'work-plan
           }
         } else if (vItem.item_type !== 'service') {
           // Atomic stock deduction for standard product
-          const updateRes = await tx.runAsync(
-            `UPDATE products SET stock_quantity = stock_quantity - ? WHERE id = ? AND stock_quantity >= ?`,
-            [vItem.quantity, vItem.product_id, vItem.quantity]
-          );
-          if (updateRes.changes === 0) {
-            throw new Error(`عفواً، الكمية المتاحة من الصنف "${vItem.product_name}" تم بيعها بواسطة كاشير آخر للتو ولم تعد كافية لإتمام هذه الفاتورة.`);
+          if (requestedStockSource === 'vehicle') {
+            await adjustVehicleProductStock(resolvedVehId, vItem.product_id, -vItem.quantity, tx);
+          } else {
+            const updateRes = await tx.runAsync(
+              `UPDATE products SET stock_quantity = stock_quantity - ? WHERE id = ? AND stock_quantity >= ?`,
+              [vItem.quantity, vItem.product_id, vItem.quantity]
+            );
+            if (updateRes.changes === 0) {
+              throw new Error(`عفواً، الكمية المتاحة من الصنف "${vItem.product_name}" تم بيعها بواسطة كاشير آخر للتو ولم تعد كافية لإتمام هذه الفاتورة.`);
+            }
           }
         }
 
@@ -1227,12 +1314,19 @@ router.post('/direct', verifyToken, requireAdminOrPermission('sales', 'work-plan
         // Atomic update serial numbers for standard product in product_serials table
         if (!vItem.is_bundle && vItem.serial_numbers && vItem.serial_numbers.length > 0) {
           for (const sNum of vItem.serial_numbers) {
-            const serialRes = await tx.runAsync(
-              `UPDATE product_serials 
-               SET status = 'sold', sold_invoice_id = ?, notes = COALESCE(notes || ' ', '') || ?
-               WHERE serial_number = ? AND product_id = ? AND status = 'in_stock'`,
-              [newInvoiceId, `تم البيع بفاتورة ${invoiceNumber}`, sNum.trim(), vItem.product_id]
-            );
+            const serialRes = requestedStockSource === 'vehicle'
+              ? await tx.runAsync(
+                  `UPDATE product_serials 
+                   SET status = 'sold', sold_invoice_id = ?, notes = COALESCE(notes || ' ', '') || ?
+                   WHERE serial_number = ? AND product_id = ? AND status = 'in_stock' AND warehouse = 'side' AND (side_warehouse_id = ? OR side_warehouse_id IS NULL)`,
+                  [newInvoiceId, `تم البيع من العربية (${resolvedVehName}) بفاتورة ${invoiceNumber}`, sNum.trim(), vItem.product_id, resolvedVehId]
+                )
+              : await tx.runAsync(
+                  `UPDATE product_serials 
+                   SET status = 'sold', sold_invoice_id = ?, notes = COALESCE(notes || ' ', '') || ?
+                   WHERE serial_number = ? AND product_id = ? AND status = 'in_stock' AND (warehouse = 'main' OR warehouse IS NULL)`,
+                  [newInvoiceId, `تم البيع بفاتورة ${invoiceNumber}`, sNum.trim(), vItem.product_id]
+                );
             if (serialRes.changes === 0) {
               throw new Error(`عفواً، السيريال (${sNum}) للصنف "${vItem.product_name}" تم بيعه بواسطة مستخدم آخر للتو.`);
             }
@@ -1262,6 +1356,9 @@ router.post('/direct', verifyToken, requireAdminOrPermission('sales', 'work-plan
       sale_type: sale_type === 'wholesale' ? 'wholesale' : 'retail',
       invoice_mode: isWorkOrderMode ? 'work_order' : 'regular',
       work_order_request_status: workOrderRequestStatus,
+      stock_source: requestedStockSource,
+      vehicle_id: resolvedVehId,
+      vehicle_name: resolvedVehName,
       rep_id: req.user.id,
       rep_name: rep?.name || 'الكاشير / الإدارة',
       customer_id: targetCustomerId,
@@ -1321,9 +1418,14 @@ router.post('/direct', verifyToken, requireAdminOrPermission('sales', 'work-plan
         customer_location_name: directLocName || '',
         total_amount: netTotal,
         notes: notes || '',
+        stock_source: requestedStockSource,
+        vehicle_id: resolvedVehId,
+        vehicle_name: resolvedVehName,
         items: validatedItems.map(vi => ({
           product_id: vi.product_id,
           product_name: vi.product_name,
+          item_type: vi.item_type,
+          installation_fee: Number(vi.installation_fee || 0),
           quantity: vi.quantity,
           unit_price: vi.unit_price,
           serial_numbers: vi.serial_numbers || []
@@ -1381,7 +1483,7 @@ router.post('/direct', verifyToken, requireAdminOrPermission('sales', 'work-plan
 
   } catch (err) {
     console.error('Direct invoice error:', err);
-    res.status(500).json({ success: false, message: 'خطأ في إنشاء الفاتورة المباشرة: ' + err.message });
+    res.status(err.status || 500).json({ success: false, message: err.status ? err.message : ('خطأ في إنشاء الفاتورة المباشرة: ' + err.message) });
   }
 });
 

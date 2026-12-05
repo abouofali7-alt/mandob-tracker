@@ -128,7 +128,8 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
     min_stock = 5, purchase_price = 0,
     status = 'active', status_note = '',
     bundle_items = [],
-    commission_type = 'percent', commission_value = 0, commission_base = 'sales'
+    commission_type = 'percent', commission_value = 0, commission_base = 'sales',
+    installation_fee = 0, service_type = 'general'
   } = req.body;
 
   if (!code || !name || unit_price === undefined) {
@@ -192,12 +193,19 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
       return res.status(400).json({ success: false, message: 'قيمة العمولة غير صالحة' });
     }
     const cleanCommBase = ['sales', 'profit'].includes(commission_base) ? commission_base : 'sales';
+    const cleanInstallFee = item_type === 'bundle' ? Number(installation_fee || 0) : 0;
+    if (!Number.isFinite(cleanInstallFee) || cleanInstallFee < 0) {
+      return res.status(400).json({ success: false, message: 'قيمة رسوم التركيب غير صالحة (يجب أن تكون 0 أو أكبر)' });
+    }
+    const cleanServiceType = item_type === 'service'
+      ? (['maintenance', 'setup', 'installation', 'general'].includes(service_type) ? service_type : 'general')
+      : 'general';
 
     const newProductId = await db.runInTransaction(async (tx) => {
       const result = await tx.runAsync(
         `INSERT INTO products 
-         (code, name, category, department, subcategory, unit, unit_price, wholesale_price, purchase_price, stock_quantity, item_type, barcode, has_serial, discount_type, discount_value, discount_end_date, min_stock, status, status_note, status_updated_at, commission_type, commission_value, commission_base)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?)`,
+         (code, name, category, department, subcategory, unit, unit_price, wholesale_price, purchase_price, stock_quantity, item_type, barcode, has_serial, discount_type, discount_value, discount_end_date, min_stock, status, status_note, status_updated_at, commission_type, commission_value, commission_base, installation_fee, service_type)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?, ?, ?)`,
         [
           code.trim(), 
           name.trim(), 
@@ -220,7 +228,9 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
           cleanStatusNote,
           cleanCommType,
           cleanCommValue,
-          cleanCommBase
+          cleanCommBase,
+          cleanInstallFee,
+          cleanServiceType
         ]
       );
 
@@ -269,7 +279,8 @@ router.put('/:id', verifyToken, requireProductsManage, requireProductAction, asy
     min_stock = 5, price_change_reason = '',
     status, status_note,
     bundle_items = [],
-    commission_type, commission_value, commission_base
+    commission_type, commission_value, commission_base,
+    installation_fee, service_type
   } = req.body;
   const productId = req.params.id;
 
@@ -343,6 +354,20 @@ router.put('/:id', verifyToken, requireProductsManage, requireProductAction, asy
     const cleanCommBase = commission_base !== undefined
       ? (['sales', 'profit'].includes(commission_base) ? commission_base : 'sales')
       : (existing.commission_base || 'sales');
+    const resolvedItemType = item_type || existing.item_type || 'product';
+    const cleanInstallFee = resolvedItemType === 'bundle'
+      ? (installation_fee !== undefined && installation_fee !== null && installation_fee !== ''
+          ? Number(installation_fee)
+          : Number(existing.installation_fee || 0))
+      : 0;
+    if (!Number.isFinite(cleanInstallFee) || cleanInstallFee < 0) {
+      return res.status(400).json({ success: false, message: 'قيمة رسوم التركيب غير صالحة (يجب أن تكون 0 أو أكبر)' });
+    }
+    const cleanServiceType = resolvedItemType === 'service'
+      ? (service_type !== undefined
+          ? (['maintenance', 'setup', 'installation', 'general'].includes(service_type) ? service_type : 'general')
+          : (existing.service_type || 'general'))
+      : 'general';
 
     await db.runInTransaction(async (tx) => {
       await tx.runAsync(
@@ -350,7 +375,7 @@ router.put('/:id', verifyToken, requireProductsManage, requireProductAction, asy
          SET code = ?, name = ?, category = ?, department = ?, subcategory = ?, unit = ?, 
              unit_price = ?, wholesale_price = ?, purchase_price = ?, stock_quantity = ?, 
              item_type = ?, barcode = ?, has_serial = ?, discount_type = ?, discount_value = ?, discount_end_date = ?, min_stock = ?,
-             commission_type = ?, commission_value = ?, commission_base = ?
+             commission_type = ?, commission_value = ?, commission_base = ?, installation_fee = ?, service_type = ?
          WHERE id = ?`,
         [
           code.trim(), 
@@ -373,6 +398,8 @@ router.put('/:id', verifyToken, requireProductsManage, requireProductAction, asy
           cleanCommType,
           cleanCommValue,
           cleanCommBase,
+          cleanInstallFee,
+          cleanServiceType,
           productId
         ]
       );

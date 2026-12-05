@@ -8,7 +8,7 @@ const bcrypt = require('bcryptjs');
 
 let db;
 
-const SCHEMA_VERSION = '2026.12.05.1';
+const SCHEMA_VERSION = '2026.12.05.2';
 
 const rawTursoUrl = process.env.TURSO_DATABASE_URL ? process.env.TURSO_DATABASE_URL.trim() : '';
 const rawTursoAuthToken = process.env.TURSO_AUTH_TOKEN ? process.env.TURSO_AUTH_TOKEN.trim() : '';
@@ -1527,6 +1527,23 @@ async function initDB() {
     await db.runAsync("INSERT OR IGNORE INTO main_safe (id, balance, cash_balance) VALUES (1, 0, 0);");
   } catch (e) {}
 
+  // 8. Bundle Installation Fees, Service Categories & Invoice Vehicle Stock Source Columns
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN installation_fee REAL DEFAULT 0;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN service_type TEXT DEFAULT 'general';");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN stock_source TEXT DEFAULT 'main';");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN vehicle_id INTEGER;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN vehicle_name TEXT DEFAULT '';");
+  } catch (e) {}
+
   await db.runAsync(`
     CREATE TABLE IF NOT EXISTS cash_drawer_settings (
       id INTEGER PRIMARY KEY DEFAULT 1,
@@ -1538,6 +1555,23 @@ async function initDB() {
   `);
   try {
     await db.runAsync("INSERT OR IGNORE INTO cash_drawer_settings (id, initial_cash, current_cash) VALUES (1, 0, 0);");
+  } catch (e) {}
+
+  // 8. Bundle Installation Fees, Service Categories & Invoice Vehicle Stock Source Columns
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN installation_fee REAL DEFAULT 0;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN service_type TEXT DEFAULT 'general';");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN stock_source TEXT DEFAULT 'main';");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN vehicle_id INTEGER;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN vehicle_name TEXT DEFAULT '';");
   } catch (e) {}
 
   await db.runAsync(`
@@ -1597,6 +1631,23 @@ async function initDB() {
 
   try {
     await db.runAsync("ALTER TABLE rep_expense_requests ADD COLUMN payment_method TEXT DEFAULT 'cash';");
+  } catch (e) {}
+
+  // 8. Bundle Installation Fees, Service Categories & Invoice Vehicle Stock Source Columns
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN installation_fee REAL DEFAULT 0;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN service_type TEXT DEFAULT 'general';");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN stock_source TEXT DEFAULT 'main';");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN vehicle_id INTEGER;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN vehicle_name TEXT DEFAULT '';");
   } catch (e) {}
 
   await db.runAsync(`
@@ -1677,6 +1728,23 @@ async function initDB() {
   } catch (e) {}
   try {
     await db.runAsync("ALTER TABLE products ADD COLUMN status_updated_at DATETIME;");
+  } catch (e) {}
+
+  // 8. Bundle Installation Fees, Service Categories & Invoice Vehicle Stock Source Columns
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN installation_fee REAL DEFAULT 0;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN service_type TEXT DEFAULT 'general';");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN stock_source TEXT DEFAULT 'main';");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN vehicle_id INTEGER;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN vehicle_name TEXT DEFAULT '';");
   } catch (e) {}
 
   await db.runAsync(`
@@ -1969,6 +2037,23 @@ async function initDB() {
         FOREIGN KEY (user_id) REFERENCES users(id)
       );
     `);
+  } catch (e) {}
+
+  // 8. Bundle Installation Fees, Service Categories & Invoice Vehicle Stock Source Columns
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN installation_fee REAL DEFAULT 0;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE products ADD COLUMN service_type TEXT DEFAULT 'general';");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN stock_source TEXT DEFAULT 'main';");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN vehicle_id INTEGER;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN vehicle_name TEXT DEFAULT '';");
   } catch (e) {}
 
   await db.runAsync(`

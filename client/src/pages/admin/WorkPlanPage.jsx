@@ -138,6 +138,9 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
   const [maintenanceNotes, setMaintenanceNotes] = useState('');
   const [serviceFee, setServiceFee] = useState('');
   const [selectedServiceId, setSelectedServiceId] = useState('');
+  const [serviceSearchQuery, setServiceSearchQuery] = useState('');
+  const [serviceTypeFilter, setServiceTypeFilter] = useState('matching'); // 'matching' | 'maintenance' | 'setup' | 'installation' | 'all'
+  const [selectedServiceIds, setSelectedServiceIds] = useState([]);
 
   const [newPlanItems, setNewPlanItems] = useState([]);
   const [newPlanRepId, setNewPlanRepId] = useState('');
@@ -292,6 +295,9 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
     setMaintenanceNotes('');
     setServiceFee('');
     setSelectedServiceId('');
+    setServiceSearchQuery('');
+    setServiceTypeFilter('matching');
+    setSelectedServiceIds([]);
     setDeviceModel('');
     setSerialNumber('');
     setMaintenanceStatus('received');
@@ -331,10 +337,116 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
     if (pendingWorkOrderDraft.notes) {
       setNewPlanNotes(pendingWorkOrderDraft.notes);
     }
+    if (pendingWorkOrderDraft.vehicle_id) {
+      setSelectedVehicleId(String(pendingWorkOrderDraft.vehicle_id));
+      setStockSource(pendingWorkOrderDraft.stock_source === 'vehicle' ? 'vehicle' : 'main');
+    } else if (pendingWorkOrderDraft.stock_source) {
+      setStockSource(pendingWorkOrderDraft.stock_source);
+    }
     if (onConsumeWorkOrderDraft) {
       onConsumeWorkOrderDraft();
     }
   }, [pendingWorkOrderDraft, loading, customers]);
+
+  const getBundlesInstallationSummary = () => {
+    const allSourceItems = [
+      ...(linkedInvoiceDraft?.items || []).map(it => ({ ...it, fromInvoice: true })),
+      ...newPlanItems.map(it => ({ ...it, fromInvoice: false }))
+    ];
+    const bundles = [];
+    let totalInstallationFee = 0;
+
+    for (const item of allSourceItems) {
+      const prod = products.find(p => Number(p.id) === Number(item.product_id));
+      const isBundle = item.item_type === 'bundle' || prod?.item_type === 'bundle';
+      if (!isBundle) continue;
+      const qty = Number(item.quantity || 1);
+      const unitInstallFee = Number(prod?.installation_fee ?? item.installation_fee ?? 0);
+      const lineInstallFee = Math.round(unitInstallFee * qty * 100) / 100;
+      totalInstallationFee += lineInstallFee;
+      bundles.push({
+        product_id: item.product_id,
+        name: prod?.name || item.product_name || 'سلة منتجات',
+        qty,
+        unitFee: unitInstallFee,
+        lineFee: lineInstallFee,
+        fromInvoice: item.fromInvoice
+      });
+    }
+
+    return { bundles, totalInstallationFee: Math.round(totalInstallationFee * 100) / 100 };
+  };
+
+  const applyBundleInstallationFee = (mode = 'set') => {
+    const { bundles, totalInstallationFee } = getBundlesInstallationSummary();
+    if (totalInstallationFee <= 0) return;
+    if (mode === 'add') {
+      const current = Number(serviceFee || 0);
+      setServiceFee(String(Math.round((current + totalInstallationFee) * 100) / 100));
+    } else {
+      setServiceFee(String(totalInstallationFee));
+    }
+    const installLabel = `تركيب: ${bundles.map(b => `${b.name}${b.qty > 1 ? ` (×${b.qty})` : ''}`).join(' + ')}`;
+    setMaintenanceNotes(prev => {
+      if (!prev || !prev.trim() || prev.startsWith('تركيب:')) return installLabel;
+      return prev.includes(installLabel) ? prev : `${prev} | ${installLabel}`;
+    });
+  };
+
+  const handleSelectWorkOrderCategory = (catId) => {
+    setWorkOrderCategory(catId);
+    if (catId === 'installation') {
+      const { bundles, totalInstallationFee } = getBundlesInstallationSummary();
+      if (bundles.length > 0 && totalInstallationFee > 0) {
+        setServiceFee(String(totalInstallationFee));
+        const installLabel = `تركيب: ${bundles.map(b => `${b.name}${b.qty > 1 ? ` (×${b.qty})` : ''}`).join(' + ')}`;
+        setMaintenanceNotes(prev => (!prev || !prev.trim() || prev.startsWith('تركيب:')) ? installLabel : prev);
+      }
+    } else if (catId === 'maintenance' || catId === 'setup') {
+      setServiceTypeFilter('matching');
+      setServiceSearchQuery('');
+    }
+  };
+
+  const filteredDbServices = availableServices.filter((s) => {
+    const sType = s.service_type || 'general';
+    if (serviceTypeFilter === 'matching') {
+      if (workOrderCategory === 'maintenance' && sType !== 'maintenance' && sType !== 'general') return false;
+      if (workOrderCategory === 'setup' && sType !== 'setup' && sType !== 'general') return false;
+      if (workOrderCategory === 'installation' && sType !== 'installation' && sType !== 'general') return false;
+    } else if (serviceTypeFilter !== 'all') {
+      if (sType !== serviceTypeFilter) return false;
+    }
+
+    if (serviceSearchQuery.trim()) {
+      const q = serviceSearchQuery.trim().toLowerCase();
+      return (
+        (s.name && s.name.toLowerCase().includes(q)) ||
+        (s.code && s.code.toLowerCase().includes(q)) ||
+        (s.category && s.category.toLowerCase().includes(q))
+      );
+    }
+    return true;
+  });
+
+  const handleApplyDbService = (serviceObj, mode = 'set') => {
+    if (!serviceObj) return;
+    const feeNum = Number(serviceObj.unit_price || 0);
+    setSelectedServiceId(String(serviceObj.id));
+    if (mode === 'add') {
+      setSelectedServiceIds(prev => (prev.includes(serviceObj.id) ? prev : [...prev, serviceObj.id]));
+      setServiceFee(prev => String(Math.round(((Number(prev || 0)) + feeNum) * 100) / 100));
+      setMaintenanceNotes(prev => {
+        const cleanPrev = (prev || '').trim();
+        if (!cleanPrev) return serviceObj.name;
+        return cleanPrev.includes(serviceObj.name) ? cleanPrev : `${cleanPrev} + ${serviceObj.name}`;
+      });
+    } else {
+      setSelectedServiceIds([serviceObj.id]);
+      setServiceFee(String(feeNum));
+      setMaintenanceNotes(serviceObj.name);
+    }
+  };
 
   // Handlers for Multi-Rep Assignment & Commission in New Work Order
   const handleAddRepToOrder = (repId) => {
@@ -1884,9 +1996,18 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
               {linkedInvoiceDraft && (
                 <div className="p-3.5 bg-gradient-to-r from-emerald-50 to-teal-50 border-2 border-emerald-300 rounded-2xl space-y-2">
                   <div className="flex items-center justify-between flex-wrap gap-2">
-                    <div className="flex items-center gap-2 text-xs font-black text-emerald-900">
+                    <div className="flex items-center gap-2 text-xs font-black text-emerald-900 flex-wrap">
                       <FileCheck className="w-4 h-4 text-emerald-600" />
                       <span>🧾 فاتورة كاشير محولة لأمر شغل: #{linkedInvoiceDraft.invoice_number}</span>
+                      <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                        linkedInvoiceDraft.stock_source === 'vehicle'
+                          ? 'bg-indigo-100 text-indigo-800 border-indigo-300'
+                          : 'bg-slate-100 text-slate-700 border-slate-300'
+                      }`}>
+                        {linkedInvoiceDraft.stock_source === 'vehicle'
+                          ? `🚐 مخصومة من العربية${linkedInvoiceDraft.vehicle_name ? `: ${linkedInvoiceDraft.vehicle_name}` : ''}`
+                          : '🏢 مخصومة من المقر الرئيسي'}
+                      </span>
                     </div>
                     <span className="text-xs font-mono font-black text-emerald-700 bg-white px-2.5 py-0.5 rounded-lg border border-emerald-200">
                       إجمالي الفاتورة: {Number(linkedInvoiceDraft.total_amount || 0).toLocaleString()} ج.م
@@ -1894,11 +2015,23 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
                   </div>
                   {linkedInvoiceDraft.items && linkedInvoiceDraft.items.length > 0 && (
                     <div className="flex flex-wrap gap-1.5 pt-1">
-                      {linkedInvoiceDraft.items.map((it, idx) => (
-                        <span key={idx} className="text-[11px] font-bold bg-white text-slate-800 px-2.5 py-1 rounded-lg border border-emerald-200">
-                          {it.product_name} × {it.quantity}
-                        </span>
-                      ))}
+                      {linkedInvoiceDraft.items.map((it, idx) => {
+                        const prod = products.find(p => Number(p.id) === Number(it.product_id));
+                        const isBundle = it.item_type === 'bundle' || prod?.item_type === 'bundle';
+                        const installFee = Number(prod?.installation_fee ?? it.installation_fee ?? 0);
+                        return (
+                          <span key={idx} className={`text-[11px] font-bold bg-white px-2.5 py-1 rounded-lg border flex items-center gap-1.5 ${
+                            isBundle ? 'border-purple-300 text-purple-900' : 'border-emerald-200 text-slate-800'
+                          }`}>
+                            <span>{it.product_name} × {it.quantity}</span>
+                            {isBundle && (
+                              <span className="text-[10px] bg-purple-100 text-purple-800 px-1.5 py-0.2 rounded font-bold">
+                                سلة{installFee > 0 ? ` • تركيب: ${(installFee * Number(it.quantity || 1)).toLocaleString()} ج.م` : ''}
+                              </span>
+                            )}
+                          </span>
+                        );
+                      })}
                     </div>
                   )}
                   <div className="text-[10px] text-emerald-800 font-bold">
@@ -1998,7 +2131,7 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
                       <button
                         key={cat.id}
                         type="button"
-                        onClick={() => setWorkOrderCategory(cat.id)}
+                        onClick={() => handleSelectWorkOrderCategory(cat.id)}
                         className={`p-3 rounded-xl border text-xs font-bold transition-all flex flex-col items-center justify-center gap-1 cursor-pointer ${
                           isSelected
                             ? 'bg-blue-600 text-white border-blue-600 shadow-md shadow-blue-600/20 ring-2 ring-blue-400'
@@ -2038,30 +2171,191 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
                     )}
                   </div>
 
-                  {availableServices.length > 0 && (
-                    <div>
-                      <label className="text-[11px] font-bold text-slate-700 block mb-1">اختر من الخدمات المسجلة مسبقاً (اختياري)</label>
-                      <select
-                        value={selectedServiceId}
-                        onChange={(e) => {
-                          const sId = e.target.value;
-                          setSelectedServiceId(sId);
-                          const s = availableServices.find(item => item.id.toString() === sId);
-                          if (s) {
-                            setMaintenanceNotes(s.name);
-                            setServiceFee(s.unit_price.toString());
-                          }
-                        }}
-                        className="w-full p-2 bg-white border border-slate-300 rounded-xl text-xs font-medium"
-                      >
-                        <option value="">-- اختر خدمة لتعبئة السعر والوصف تلقائياً --</option>
-                        {availableServices.map(s => (
-                          <option key={s.id} value={s.id}>
-                            {s.name} ({s.unit_price} ج.م)
-                          </option>
+                  {/* Bundle Auto Installation Fee Panel (when category is 'installation') */}
+                  {workOrderCategory === 'installation' && (() => {
+                    const { bundles, totalInstallationFee } = getBundlesInstallationSummary();
+                    if (bundles.length === 0) return null;
+                    return (
+                      <div className="p-3 bg-white rounded-xl border-2 border-emerald-300 space-y-2 shadow-2xs">
+                        <div className="flex items-center justify-between flex-wrap gap-2">
+                          <div className="flex items-center gap-1.5 text-xs font-black text-emerald-900">
+                            <span>🧺 رسوم التركيب المسجلة لسلات المنتجات المختارة:</span>
+                          </div>
+                          <span className="text-xs font-mono font-black text-emerald-700 bg-emerald-50 px-2.5 py-0.5 rounded-lg border border-emerald-200">
+                            الإجمالي: {totalInstallationFee.toLocaleString()} ج.م
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {bundles.map((b, bIdx) => (
+                            <span key={bIdx} className="text-[11px] font-bold bg-emerald-50/70 text-emerald-950 px-2.5 py-1 rounded-lg border border-emerald-200">
+                              {b.name} (×{b.qty}) ← <span className="font-mono text-emerald-700">{b.lineFee.toLocaleString()} ج.م</span>
+                            </span>
+                          ))}
+                        </div>
+                        {totalInstallationFee > 0 ? (
+                          <div className="flex items-center gap-2 pt-1 flex-wrap">
+                            <button
+                              type="button"
+                              onClick={() => applyBundleInstallationFee('set')}
+                              className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-[11px] font-bold cursor-pointer transition-all shadow-xs"
+                            >
+                              ✓ تعيين قيمة التركيب ({totalInstallationFee.toLocaleString()} ج.م)
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => applyBundleInstallationFee('add')}
+                              className="px-3 py-1.5 bg-emerald-100 hover:bg-emerald-200 text-emerald-900 rounded-xl text-[11px] font-bold cursor-pointer transition-all border border-emerald-300"
+                            >
+                              + جمعها على التكلفة الحالية
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="text-[10px] text-amber-700 font-bold">
+                            ⚠️ لم يتم تحديد قيمة تركيب لهذه السلة في صفحة المنتجات بعد (القيمة المسجلة: 0 ج.م).
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                  {/* Interactive Database Table Picker for Maintenance & Setup Services */}
+                  {(workOrderCategory === 'maintenance' || workOrderCategory === 'setup') ? (
+                    <div className="bg-white rounded-2xl border border-slate-200 p-3 space-y-2.5 shadow-2xs">
+                      <div className="flex items-center justify-between flex-wrap gap-2">
+                        <label className="text-xs font-black text-slate-900 flex items-center gap-1.5">
+                          <span>📋 جدول خدمات {workOrderCategory === 'maintenance' ? 'الصيانة' : 'التجهيزات'} المسجلة من الداتا بيز</span>
+                          <span className="text-[10px] bg-slate-100 text-slate-700 px-2 py-0.5 rounded-full font-bold">
+                            {filteredDbServices.length} خدمة
+                          </span>
+                        </label>
+                        <input
+                          type="text"
+                          value={serviceSearchQuery}
+                          onChange={(e) => setServiceSearchQuery(e.target.value)}
+                          placeholder="بحث باسم الخدمة أو الكود..."
+                          className="w-full sm:w-52 px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-[11px] font-medium outline-none focus:bg-white focus:border-indigo-400"
+                        />
+                      </div>
+
+                      <div className="flex items-center gap-1.5 flex-wrap text-[10px] font-bold">
+                        {[
+                          { id: 'matching', label: workOrderCategory === 'maintenance' ? '✨ خدمات الصيانة والعامة' : '✨ خدمات التجهيزات والعامة' },
+                          { id: 'maintenance', label: '🔧 صيانة فقط' },
+                          { id: 'setup', label: '📦 تجهيزات فقط' },
+                          { id: 'all', label: `كل الخدمات المسجلة (${availableServices.length})` }
+                        ].map(tab => (
+                          <button
+                            key={tab.id}
+                            type="button"
+                            onClick={() => setServiceTypeFilter(tab.id)}
+                            className={`px-2.5 py-1 rounded-lg border transition-all cursor-pointer ${
+                              serviceTypeFilter === tab.id
+                                ? 'bg-slate-900 border-slate-900 text-white'
+                                : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
+                            }`}
+                          >
+                            {tab.label}
+                          </button>
                         ))}
-                      </select>
+                      </div>
+
+                      {filteredDbServices.length > 0 ? (
+                        <div className="max-h-48 overflow-y-auto border border-slate-200 rounded-xl">
+                          <table className="w-full text-right border-collapse text-[11px]">
+                            <thead className="bg-slate-100 text-slate-700 font-bold sticky top-0">
+                              <tr>
+                                <th className="py-1.5 px-2.5">الخدمة</th>
+                                <th className="py-1.5 px-2 text-center">التصنيف</th>
+                                <th className="py-1.5 px-2 text-center">السعر</th>
+                                <th className="py-1.5 px-2 text-center">اختيار</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100">
+                              {filteredDbServices.map(s => {
+                                const isPicked = selectedServiceIds.includes(s.id) || String(selectedServiceId) === String(s.id);
+                                return (
+                                  <tr key={s.id} className={`transition-colors ${isPicked ? 'bg-indigo-50/70' : 'hover:bg-slate-50'}`}>
+                                    <td className="py-1.5 px-2.5 font-bold text-slate-800">
+                                      <div>{s.name}</div>
+                                      {s.code && <div className="text-[9px] text-slate-400 font-mono">{s.code}</div>}
+                                    </td>
+                                    <td className="py-1.5 px-2 text-center">
+                                      <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold ${
+                                        s.service_type === 'maintenance' ? 'bg-indigo-100 text-indigo-800' :
+                                        s.service_type === 'setup' ? 'bg-purple-100 text-purple-800' :
+                                        s.service_type === 'installation' ? 'bg-emerald-100 text-emerald-800' :
+                                        'bg-slate-100 text-slate-600'
+                                      }`}>
+                                        {s.service_type === 'maintenance' ? 'صيانة' :
+                                         s.service_type === 'setup' ? 'تجهيزات' :
+                                         s.service_type === 'installation' ? 'تركيب' : 'عامة'}
+                                      </span>
+                                    </td>
+                                    <td className="py-1.5 px-2 text-center font-mono font-black text-emerald-700">
+                                      {Number(s.unit_price || 0).toLocaleString()} ج.م
+                                    </td>
+                                    <td className="py-1.5 px-2 text-center">
+                                      <div className="flex items-center justify-center gap-1">
+                                        <button
+                                          type="button"
+                                          onClick={() => handleApplyDbService(s, 'set')}
+                                          className={`px-2 py-1 rounded-lg text-[10px] font-bold cursor-pointer transition-all ${
+                                            isPicked
+                                              ? 'bg-indigo-600 text-white'
+                                              : 'bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200'
+                                          }`}
+                                          title="تعيين هذه الخدمة في أمر الشغل"
+                                        >
+                                          {isPicked ? 'محددة ✓' : 'اختيار'}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleApplyDbService(s, 'add')}
+                                          className="px-1.5 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-lg text-[10px] font-bold cursor-pointer"
+                                          title="إضافة قيمتها على التكلفة الحالية"
+                                        >
+                                          +
+                                        </button>
+                                      </div>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      ) : (
+                        <div className="p-3 bg-slate-50 border border-dashed border-slate-200 rounded-xl text-center text-[11px] text-slate-500 font-bold">
+                          لا توجد خدمات مطابقة في هذا التصنيف حالياً. يمكنك إضافة خدمات صيانة أو تجهيزات من صفحة «الأصناف والمنتجات» أو اختيار «كل الخدمات المسجلة».
+                        </div>
+                      )}
                     </div>
+                  ) : (
+                    availableServices.length > 0 && (
+                      <div>
+                        <label className="text-[11px] font-bold text-slate-700 block mb-1">اختر من الخدمات المسجلة مسبقاً (اختياري)</label>
+                        <select
+                          value={selectedServiceId}
+                          onChange={(e) => {
+                            const sId = e.target.value;
+                            setSelectedServiceId(sId);
+                            const s = availableServices.find(item => item.id.toString() === sId);
+                            if (s) {
+                              setMaintenanceNotes(s.name);
+                              setServiceFee(s.unit_price.toString());
+                            }
+                          }}
+                          className="w-full p-2 bg-white border border-slate-300 rounded-xl text-xs font-medium"
+                        >
+                          <option value="">-- اختر خدمة لتعبئة السعر والوصف تلقائياً --</option>
+                          {availableServices.map(s => (
+                            <option key={s.id} value={s.id}>
+                              {s.name} ({s.unit_price} ج.م)
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )
                   )}
 
                   {/* Device & Serial Inputs (shown prominently for Maintenance & Installation) */}
