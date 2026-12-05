@@ -1,7 +1,8 @@
 const express = require('express');
 const router = express.Router();
 const { db } = require('../config/db');
-const { verifyToken, requireAdmin } = require('../middleware/auth');
+const jwt = require('jsonwebtoken');
+const { verifyToken, hydrateUserFromDb, JWT_SECRET, requireAdmin } = require('../middleware/auth');
 const {
   getCairoTimeData,
   getShiftContext,
@@ -134,19 +135,27 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
     const effectiveStockSource = (stock_source === 'vehicle' && resolvedVehicleId) ? 'vehicle' : 'main';
 
     // Verify stock availability & serial numbers for non-invoice custody items
+    const serviceFeeNum = Number(service_fee || 0);
+    if (!Number.isFinite(serviceFeeNum) || serviceFeeNum < 0) {
+      return res.status(400).json({ success: false, message: 'سعر الخدمة غير صالح' });
+    }
+
     for (const item of items) {
-      const prod = await db.getAsync('SELECT name, stock_quantity, has_serial FROM products WHERE id = ?', [item.product_id]);
+      const prod = await db.getAsync('SELECT name, stock_quantity, has_serial, item_type FROM products WHERE id = ?', [item.product_id]);
       if (!prod) {
         return res.status(400).json({ success: false, message: `المنتج رقم ${item.product_id} غير موجود` });
       }
+      const qty = Number(item.quantity);
+      if (!Number.isInteger(qty) || qty <= 0) {
+        return res.status(400).json({ success: false, message: `كمية الصنف (${prod.name}) يجب أن تكون عدداً صحيحاً موجباً` });
+      }
       if (item.from_invoice) continue;
 
-      const qty = Number(item.quantity);
       const availQty = effectiveStockSource === 'vehicle'
         ? await getVehicleProductQty(resolvedVehicleId, item.product_id)
         : Number(prod.stock_quantity || 0);
 
-      if (availQty < qty) {
+      if (prod.item_type !== 'service' && availQty < qty) {
         return res.status(400).json({ 
           success: false, 
           message: effectiveStockSource === 'vehicle'
@@ -221,119 +230,135 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
       ? category 
       : 'maintenance';
 
-    // Begin Trip creation with status 'pending_start'
-    const tripResult = await db.runAsync(
-      `INSERT INTO trips (
-        rep_id, status, work_order_status, category, notes, order_type, 
-        maintenance_notes, service_fee, total_amount, device_model, serial_number, 
-        maintenance_status, customer_location_id, customer_location_name, customer_location_address,
-        assigned_reps_json, vehicle_id, vehicle_name, stock_source, linked_invoice_id, linked_invoice_number
-      ) 
-      VALUES (?, 'pending_start', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        primaryRepId, 
-        validCategory,
-        notes || '', 
-        order_type, 
-        maintenance_notes || '', 
-        Number(service_fee || 0),
-        Number(service_fee || 0),
-        device_model ? String(device_model).trim() : '',
-        serial_number ? String(serial_number).trim() : '',
-        maintenance_status || 'received',
-        resCustLocId,
-        resCustLocName,
-        resCustLocAddress,
-        JSON.stringify(repList),
-        resolvedVehicleId,
-        resolvedVehicleName,
-        effectiveStockSource,
-        linked_invoice_id ? Number(linked_invoice_id) : null,
-        linked_invoice_number ? String(linked_invoice_number).trim() : ''
-      ]
-    );
-    const tripId = tripResult.lastID;
-
-    if (linked_invoice_id) {
-      try {
-        await db.runAsync(
-          `UPDATE invoices SET linked_work_order_id = ?, work_order_request_status = 'converted' WHERE id = ?`,
-          [tripId, Number(linked_invoice_id)]
-        );
-      } catch (e) {}
-    }
-
-    // Insert Trip Items & deduct from chosen warehouse/vehicle stock (skip from_invoice items)
-    for (const item of items) {
-      const qty = Number(item.quantity);
-      const isFromInvoice = Boolean(item.from_invoice);
-      const cleanSerials = (item.serial_numbers && Array.isArray(item.serial_numbers))
-        ? item.serial_numbers.map(s => String(s).trim())
-        : null;
-      const serialsJson = cleanSerials && cleanSerials.length > 0 ? JSON.stringify(cleanSerials) : null;
-
-      await db.runAsync(
-        `INSERT INTO trip_items (trip_id, product_id, quantity_given, quantity_sold, quantity_returned, difference, serial_numbers, from_invoice)
-         VALUES (?, ?, ?, ?, 0, 0, ?, ?)`,
-        [tripId, item.product_id, qty, isFromInvoice ? qty : 0, serialsJson, isFromInvoice ? 1 : 0]
+    // Begin transactional dispatch creation
+    const tripId = await db.runInTransaction(async (tx) => {
+      const tripResult = await tx.runAsync(
+        `INSERT INTO trips (
+          rep_id, status, work_order_status, category, notes, order_type, 
+          maintenance_notes, service_fee, total_amount, device_model, serial_number, 
+          maintenance_status, customer_location_id, customer_location_name, customer_location_address,
+          assigned_reps_json, vehicle_id, vehicle_name, stock_source, linked_invoice_id, linked_invoice_number
+        ) 
+        VALUES (?, 'pending_start', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          primaryRepId, 
+          validCategory,
+          notes || '', 
+          order_type, 
+          maintenance_notes || '', 
+          serviceFeeNum,
+          serviceFeeNum,
+          device_model ? String(device_model).trim() : '',
+          serial_number ? String(serial_number).trim() : '',
+          maintenance_status || 'received',
+          resCustLocId,
+          resCustLocName,
+          resCustLocAddress,
+          JSON.stringify(repList),
+          resolvedVehicleId,
+          resolvedVehicleName,
+          effectiveStockSource,
+          linked_invoice_id ? Number(linked_invoice_id) : null,
+          linked_invoice_number ? String(linked_invoice_number).trim() : ''
+        ]
       );
+      const newTripId = tripResult.lastID;
 
-      if (!isFromInvoice) {
-        if (effectiveStockSource === 'vehicle' && resolvedVehicleId) {
-          await adjustVehicleProductStock(resolvedVehicleId, item.product_id, -qty);
-        } else {
-          await db.runAsync(
-            `UPDATE products SET stock_quantity = stock_quantity - ? WHERE id = ?`,
-            [qty, item.product_id]
-          );
-        }
+      if (linked_invoice_id) {
+        await tx.runAsync(
+          `UPDATE invoices SET linked_work_order_id = ?, work_order_request_status = 'converted' WHERE id = ?`,
+          [newTripId, Number(linked_invoice_id)]
+        );
+      }
 
-        // Update product_serials to 'with_rep' linked to this trip
-        if (cleanSerials && cleanSerials.length > 0) {
-          for (const sn of cleanSerials) {
-            await db.runAsync(
-              `UPDATE product_serials 
-               SET status = 'with_rep', used_trip_id = ?, notes = COALESCE(notes || ' ', '') || ?
-               WHERE product_id = ? AND serial_number = ?`,
-              [tripId, `خرج في عهدة أمر شغل #${tripId}`, item.product_id, sn]
+      // Insert Trip Items & deduct from chosen warehouse/vehicle stock (skip from_invoice items)
+      for (const item of items) {
+        const qty = Number(item.quantity);
+        const isFromInvoice = Boolean(item.from_invoice);
+        const cleanSerials = (item.serial_numbers && Array.isArray(item.serial_numbers))
+          ? item.serial_numbers.map(s => String(s).trim())
+          : null;
+        const serialsJson = cleanSerials && cleanSerials.length > 0 ? JSON.stringify(cleanSerials) : null;
+
+        await tx.runAsync(
+          `INSERT INTO trip_items (trip_id, product_id, quantity_given, quantity_sold, quantity_returned, difference, serial_numbers, from_invoice)
+           VALUES (?, ?, ?, ?, 0, 0, ?, ?)`,
+          [newTripId, item.product_id, qty, isFromInvoice ? qty : 0, serialsJson, isFromInvoice ? 1 : 0]
+        );
+
+        if (!isFromInvoice) {
+          if (effectiveStockSource === 'vehicle' && resolvedVehicleId) {
+            await adjustVehicleProductStock(resolvedVehicleId, item.product_id, -qty, tx);
+          } else {
+            const stockUpd = await tx.runAsync(
+              `UPDATE products SET stock_quantity = stock_quantity - ? WHERE id = ? AND (item_type = 'service' OR stock_quantity >= ?)`,
+              [qty, item.product_id, qty]
             );
+            if (!stockUpd || stockUpd.changes !== 1) {
+              const err = new Error(`رصيد المخزن غير كافٍ للصنف رقم ${item.product_id}`);
+              err.status = 400;
+              throw err;
+            }
+          }
+
+          // Update product_serials to 'with_rep' atomically
+          if (cleanSerials && cleanSerials.length > 0) {
+            for (const sn of cleanSerials) {
+              const serialUpd = await tx.runAsync(
+                `UPDATE product_serials 
+                 SET status = 'with_rep', used_trip_id = ?, notes = COALESCE(notes || ' ', '') || ?
+                 WHERE product_id = ? AND serial_number = ? AND status = 'in_stock'`,
+                [newTripId, `خرج في عهدة أمر شغل #${newTripId}`, item.product_id, sn]
+              );
+              if (!serialUpd || serialUpd.changes !== 1) {
+                const err = new Error(`السيريال (${sn}) لم يعد متاحاً بالمخزن`);
+                err.status = 409;
+                throw err;
+              }
+            }
           }
         }
       }
-    }
 
-    // Insert Assigned Trip Customers if specified by Admin
-    if (customer_ids && Array.isArray(customer_ids)) {
-      for (const cId of customer_ids) {
-        await db.runAsync(
-          `INSERT INTO trip_customers (trip_id, customer_id, status, customer_location_id, customer_location_name, customer_location_address) VALUES (?, ?, 'pending', ?, ?, ?)`,
-          [tripId, cId, resCustLocId, resCustLocName, resCustLocAddress]
-        );
+      // Insert Assigned Trip Customers if specified by Admin
+      if (customer_ids && Array.isArray(customer_ids)) {
+        for (const cId of customer_ids) {
+          await tx.runAsync(
+            `INSERT INTO trip_customers (trip_id, customer_id, status, customer_location_id, customer_location_name, customer_location_address) VALUES (?, ?, 'pending', ?, ?, ?)`,
+            [newTripId, cId, resCustLocId, resCustLocName, resCustLocAddress]
+          );
+        }
       }
-    }
 
-    // Insert multi-reps into trip_reps junction table and calculate estimated commissions
-    for (const r of repList) {
-      const repUser = await db.getAsync('SELECT default_commission_type, default_commission_value FROM users WHERE id = ?', [r.rep_id]);
-      const cType = r.commission_type || repUser?.default_commission_type || 'fixed';
-      const cVal = Number(r.commission_value !== undefined ? r.commission_value : (repUser?.default_commission_value || 0));
-      const estAmount = cType === 'percent' ? ((Number(service_fee || 0) * cVal) / 100) : cVal;
-      const isPrimary = (r.rep_id === primaryRepId || r.is_primary) ? 1 : 0;
+      // Insert multi-reps into trip_reps junction table and calculate estimated commissions
+      for (const r of repList) {
+        const repUser = await tx.getAsync('SELECT default_commission_type, default_commission_value FROM users WHERE id = ?', [r.rep_id]);
+        const cType = r.commission_type || repUser?.default_commission_type || 'fixed';
+        const cVal = Number(r.commission_value !== undefined ? r.commission_value : (repUser?.default_commission_value || 0));
+        const estAmount = cType === 'percent' ? ((serviceFeeNum * cVal) / 100) : cVal;
+        const isPrimary = (r.rep_id === primaryRepId || r.is_primary) ? 1 : 0;
 
-      await db.runAsync(
-        `INSERT INTO trip_reps (trip_id, rep_id, commission_type, commission_value, commission_amount, is_primary, is_settled)
-         VALUES (?, ?, ?, ?, ?, ?, 0)`,
-        [tripId, r.rep_id, cType, cVal, estAmount, isPrimary]
-      );
+        await tx.runAsync(
+          `INSERT INTO trip_reps (trip_id, rep_id, commission_type, commission_value, commission_amount, is_primary, is_settled)
+           VALUES (?, ?, ?, ?, ?, ?, 0)`,
+          [newTripId, r.rep_id, cType, cVal, estAmount, isPrimary]
+        );
 
-      await db.runAsync(`UPDATE users SET is_on_trip = 1 WHERE id = ?`, [r.rep_id]);
-    }
+        await tx.runAsync(`UPDATE users SET is_on_trip = 1 WHERE id = ?`, [r.rep_id]);
+      }
 
-    // Real-time notifications to ALL assigned reps
+      return newTripId;
+    });
+
+    // Real-time notifications scoped to admins, ops staff, and assigned reps
     const io = req.app.get('io');
     if (io) {
       const repIds = repList.map(r => r.rep_id);
-      io.emit('trip-dispatched', { 
+      let dispatchEmitter = io.to('role:admin').to('perm:active-trips').to('perm:work-plan').to('perm:dispatch');
+      for (const rId of repIds) {
+        dispatchEmitter = dispatchEmitter.to(`user:${rId}`);
+      }
+      dispatchEmitter.emit('trip-dispatched', { 
         tripId, 
         rep_id: primaryRepId, 
         rep_ids: repIds, 
@@ -342,7 +367,7 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
       });
 
       for (const rId of repIds) {
-        io.emit(`rep-notification-${rId}`, {
+        io.to(`user:${rId}`).emit(`rep-notification-${rId}`, {
           type: 'work_order_dispatched',
           tripId,
           category: validCategory,
@@ -359,9 +384,20 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
     });
   } catch (err) {
     console.error('Dispatch error:', err);
-    res.status(500).json({ success: false, message: 'خطأ في إنشاء الرحلة والعهدة: ' + err.message });
+    if (err.status) {
+      return res.status(err.status).json({ success: false, message: err.message });
+    }
+    res.status(500).json({ success: false, message: 'خطأ في إنشاء الرحلة والعهدة' });
   }
 });
+
+// Helper: check if caller is primary rep or co-assigned rep in trip_reps
+async function isUserAssignedToTrip(trip, userId) {
+  if (!trip || !userId) return false;
+  if (Number(trip.rep_id) === Number(userId)) return true;
+  const coRep = await db.getAsync('SELECT 1 FROM trip_reps WHERE trip_id = ? AND rep_id = ?', [trip.id, userId]);
+  return Boolean(coRep);
+}
 
 // POST /api/trips/:id/start (Rep confirms departure & starts the trip)
 router.post('/:id/start', verifyToken, async (req, res) => {
@@ -373,7 +409,8 @@ router.post('/:id/start', verifyToken, async (req, res) => {
       return res.status(404).json({ success: false, message: 'الرحلة غير موجودة' });
     }
 
-    if (req.user.role !== 'admin' && trip.rep_id !== req.user.id) {
+    const assignedRep = await isUserAssignedToTrip(trip, req.user.id);
+    if (req.user.role !== 'admin' && !assignedRep) {
       return res.status(403).json({ success: false, message: 'غير مصرح لك ببدء هذه الرحلة' });
     }
 
@@ -422,14 +459,14 @@ router.post('/:id/start', verifyToken, async (req, res) => {
 
     const io = req.app.get('io');
     if (io) {
-      io.emit('trip-started', {
+      io.to('role:admin').to('perm:active-trips').to('perm:work-plan').to(`user:${trip.rep_id}`).emit('trip-started', {
         tripId: Number(tripId),
         rep_id: trip.rep_id,
         start_time: new Date().toISOString(),
         startLat,
         startLng
       });
-      io.emit('live-tracking-update', {
+      io.to('tracking:viewers').emit('live-tracking-update', {
         rep_id: trip.rep_id,
         latitude: startLat,
         longitude: startLng,
@@ -679,11 +716,6 @@ router.get('/my-active', verifyToken, async (req, res) => {
         const resolved = resolveAreaCoords(s.address || s.business_name || s.customer_name);
         lat = resolved.lat;
         lng = resolved.lng;
-
-        db.runAsync(
-          `UPDATE customers SET latitude = ?, longitude = ? WHERE id = ? AND (latitude IS NULL OR longitude IS NULL)`,
-          [lat, lng, s.customer_id]
-        ).catch(() => {});
       }
 
       return {
@@ -725,11 +757,21 @@ router.post('/:id/return', verifyToken, async (req, res) => {
       return res.status(404).json({ success: false, message: 'الرحلة غير موجودة' });
     }
 
+    const hasOpsPerm = Array.isArray(req.user.permissions) && (req.user.permissions.includes('active-trips') || req.user.permissions.includes('work-plan'));
+    const assignedRep = await isUserAssignedToTrip(trip, req.user.id);
+    if (req.user.role !== 'admin' && !hasOpsPerm && !assignedRep) {
+      return res.status(403).json({ success: false, message: 'غير مصرح لك بتسجيل عودة هذه الرحلة' });
+    }
+
+    if (trip.status === 'settled' || trip.status === 'confirmed') {
+      return res.status(400).json({ success: false, message: 'لا يمكن إعادة رحلة مسوّاة أو مؤكدة إلى حالة العودة' });
+    }
+
     await db.runAsync(`UPDATE trips SET status = 'returned' WHERE id = ?`, [tripId]);
 
     const io = req.app.get('io');
     if (io) {
-      io.emit('rep-returned-to-base', { tripId, rep_id: trip.rep_id });
+      io.to('role:admin').to('perm:active-trips').to('perm:work-plan').to('perm:settlement').to(`user:${trip.rep_id}`).emit('rep-returned-to-base', { tripId, rep_id: trip.rep_id });
     }
 
     res.json({ success: true, message: 'تم تسجيل العودة للمقر بنجاح، يرجى التوجه لتسوية العهدة' });
@@ -749,68 +791,110 @@ router.post('/:id/settle', verifyToken, requireAdmin, async (req, res) => {
       return res.status(404).json({ success: false, message: 'الرحلة غير موجودة' });
     }
 
-    // Process each return item
-    for (const ret of returns) {
-      const pId = ret.product_id;
-      const returnedQty = Number(ret.quantity_returned || 0);
+    if (trip.status === 'settled') {
+      return res.status(400).json({ success: false, message: 'تمت تسوية هذا الأمر بالفعل' });
+    }
 
+    const cashCollectedNum = Number(cash_collected || 0);
+    if (!Number.isFinite(cashCollectedNum) || cashCollectedNum < 0) {
+      return res.status(400).json({ success: false, message: 'المبلغ المحصل غير صالح' });
+    }
+
+    const returnList = Array.isArray(returns) ? returns : [];
+    for (const ret of returnList) {
+      const rQty = Number(ret.quantity_returned || 0);
+      if (!Number.isInteger(rQty) || rQty < 0) {
+        return res.status(400).json({ success: false, message: 'الكمية المرتجعة يجب أن تكون عدداً صحيحاً غير سالب' });
+      }
       const item = await db.getAsync(
         'SELECT quantity_given, quantity_sold, from_invoice FROM trip_items WHERE trip_id = ? AND product_id = ?',
-        [tripId, pId]
+        [tripId, ret.product_id]
       );
-
       if (item && !item.from_invoice) {
-        const expectedRemaining = item.quantity_given - item.quantity_sold;
-        const diff = returnedQty - expectedRemaining;
-
-        await db.runAsync(
-          `UPDATE trip_items 
-           SET quantity_returned = ?, difference = ?
-           WHERE trip_id = ? AND product_id = ?`,
-          [returnedQty, diff, tripId, pId]
-        );
-
-        // Return actual returned items back to source warehouse / vehicle stock
-        if (returnedQty > 0) {
-          if (trip.stock_source === 'vehicle' && trip.vehicle_id) {
-            await adjustVehicleProductStock(trip.vehicle_id, pId, returnedQty);
-          } else {
-            await db.runAsync(
-              `UPDATE products SET stock_quantity = stock_quantity + ? WHERE id = ?`,
-              [returnedQty, pId]
-            );
-          }
+        const expectedRemaining = Math.max(0, Number(item.quantity_given || 0) - Number(item.quantity_sold || 0));
+        if (rQty > expectedRemaining) {
+          return res.status(400).json({
+            success: false,
+            message: `الكمية المرتجعة (${rQty}) للصنف رقم ${ret.product_id} تتجاوز المتبقي بالعهدة (${expectedRemaining})`
+          });
         }
       }
     }
 
-    // Return any remaining unsold serials from this trip back to warehouse in_stock
-    await db.runAsync(
-      `UPDATE product_serials 
-       SET status = 'in_stock', used_trip_id = NULL, notes = COALESCE(notes || ' ', '') || ?
-       WHERE used_trip_id = ? AND status = 'with_rep'`,
-      [`تم إرجاعه للمخزن بتسوية أمر شغل #${tripId}`, tripId]
-    );
+    await db.runInTransaction(async (tx) => {
+      // Claim settlement atomically
+      const claim = await tx.runAsync(
+        `UPDATE trips 
+         SET status = 'settled', end_time = CURRENT_TIMESTAMP, cash_collected = ?, notes = ?
+         WHERE id = ? AND status != 'settled'`,
+        [cashCollectedNum, notes || trip.notes || '', tripId]
+      );
+      if (!claim || claim.changes !== 1) {
+        const err = new Error('تمت تسوية هذا الأمر بالفعل');
+        err.status = 409;
+        throw err;
+      }
 
-    // Mark trip as settled
-    await db.runAsync(
-      `UPDATE trips 
-       SET status = 'settled', end_time = CURRENT_TIMESTAMP, cash_collected = ?, notes = ?
-       WHERE id = ?`,
-      [Number(cash_collected || 0), notes || trip.notes || '', tripId]
-    );
+      // Process each return item inside transaction
+      for (const ret of returnList) {
+        const pId = ret.product_id;
+        const returnedQty = Number(ret.quantity_returned || 0);
 
-    // Free rep from trip
-    await db.runAsync(`UPDATE users SET is_on_trip = 0 WHERE id = ?`, [trip.rep_id]);
+        const item = await tx.getAsync(
+          'SELECT quantity_given, quantity_sold, from_invoice FROM trip_items WHERE trip_id = ? AND product_id = ?',
+          [tripId, pId]
+        );
+
+        if (item && !item.from_invoice) {
+          const expectedRemaining = Number(item.quantity_given || 0) - Number(item.quantity_sold || 0);
+          const diff = returnedQty - expectedRemaining;
+
+          await tx.runAsync(
+            `UPDATE trip_items 
+             SET quantity_returned = ?, difference = ?
+             WHERE trip_id = ? AND product_id = ?`,
+            [returnedQty, diff, tripId, pId]
+          );
+
+          if (returnedQty > 0) {
+            if (trip.stock_source === 'vehicle' && trip.vehicle_id) {
+              await adjustVehicleProductStock(trip.vehicle_id, pId, returnedQty, tx);
+            } else {
+              await tx.runAsync(
+                `UPDATE products SET stock_quantity = stock_quantity + ? WHERE id = ?`,
+                [returnedQty, pId]
+              );
+            }
+          }
+        }
+      }
+
+      // Return any remaining unsold serials from this trip back to warehouse in_stock
+      await tx.runAsync(
+        `UPDATE product_serials 
+         SET status = 'in_stock', used_trip_id = NULL, notes = COALESCE(notes || ' ', '') || ?
+         WHERE used_trip_id = ? AND status = 'with_rep'`,
+        [`تم إرجاعه للمخزن بتسوية أمر شغل #${tripId}`, tripId]
+      );
+
+      // Free primary & assigned reps from trip
+      await tx.runAsync(
+        `UPDATE users SET is_on_trip = 0 WHERE id = ? OR id IN (SELECT rep_id FROM trip_reps WHERE trip_id = ?)`,
+        [trip.rep_id, tripId]
+      );
+    });
 
     const io = req.app.get('io');
     if (io) {
-      io.emit('trip-settled', { tripId, rep_id: trip.rep_id });
+      io.to('role:admin').to('perm:settlement').to('perm:active-trips').to('perm:work-plan').to(`user:${trip.rep_id}`).emit('trip-settled', { tripId, rep_id: trip.rep_id });
     }
 
     res.json({ success: true, message: 'تم إتمام تسوية العهدة بنجاح وإرجاع البضاعة للمخزن' });
   } catch (err) {
     console.error('Settlement error:', err);
+    if (err.status) {
+      return res.status(err.status).json({ success: false, message: err.message });
+    }
     res.status(500).json({ success: false, message: 'خطأ في تسوية العهدة' });
   }
 });
@@ -975,16 +1059,29 @@ router.get('/:id', verifyToken, requireAdmin, async (req, res) => {
 });
 
 
-// GET /api/trips/device-history/:serial (Fetch complete maintenance history for a device by serial number)
+// GET /api/trips/device-history/:serial (Public QR redacted summary; full details for authenticated staff)
 router.get('/device-history/:serial', async (req, res) => {
   const serial = req.params.serial ? String(req.params.serial).trim() : '';
   if (!serial) {
     return res.status(400).json({ success: false, message: 'يرجى تقديم الرقم التسلسلي (السيريال) للجهاز' });
   }
 
+  let authUser = null;
+  try {
+    const hdr = req.headers['authorization'];
+    if (hdr) {
+      const tok = hdr.startsWith('Bearer ') ? hdr.slice(7).trim() : hdr.trim();
+      const decoded = jwt.verify(tok, JWT_SECRET);
+      authUser = await hydrateUserFromDb(decoded);
+    }
+  } catch (e) {}
+
   try {
     const trips = await db.allAsync(`
-      SELECT t.*, u.name as rep_name, u.phone as rep_phone
+      SELECT t.id, t.rep_id, t.status, t.order_type, t.device_model, t.serial_number,
+             t.maintenance_status, t.maintenance_notes, t.service_fee, t.created_at,
+             ${authUser ? 't.technician_notes, t.notes, t.total_sales_amount, t.cash_collected, t.assigned_reps_json, u.phone as rep_phone,' : ''}
+             u.name as rep_name
       FROM trips t
       JOIN users u ON u.id = t.rep_id
       WHERE t.serial_number IS NOT NULL 
@@ -996,7 +1093,9 @@ router.get('/device-history/:serial', async (req, res) => {
     // Attach items and customers to each historical trip
     for (const trip of trips) {
       trip.items = await db.allAsync(`
-        SELECT ti.*, p.name as product_name, p.code as product_code, p.unit_price, p.unit
+        SELECT ti.id, ti.product_id, ti.quantity_given, ti.quantity_sold,
+               p.name as product_name, p.code as product_code, p.unit
+               ${authUser ? ', p.unit_price' : ''}
         FROM trip_items ti
         JOIN products p ON p.id = ti.product_id
         WHERE ti.trip_id = ?
@@ -1004,8 +1103,8 @@ router.get('/device-history/:serial', async (req, res) => {
 
       trip.assigned_customers = await db.allAsync(`
         SELECT tc.id as trip_customer_id, tc.status as delivery_status,
-               c.id as customer_id, c.name as customer_name, c.business_name, c.phone, c.address,
-               c.latitude, c.longitude, c.notes as customer_notes
+               c.business_name
+               ${authUser ? ', c.id as customer_id, c.name as customer_name, c.phone, c.address, c.latitude, c.longitude, c.notes as customer_notes' : ''}
         FROM trip_customers tc
         JOIN customers c ON c.id = tc.customer_id
         WHERE tc.trip_id = ?
@@ -1013,7 +1112,10 @@ router.get('/device-history/:serial', async (req, res) => {
     }
 
     const latestModel = trips.find(t => t.device_model)?.device_model || '';
-    const latestCustomer = trips.find(t => t.assigned_customers && t.assigned_customers[0])?.assigned_customers[0] || null;
+    const rawCust = trips.find(t => t.assigned_customers && t.assigned_customers[0])?.assigned_customers[0] || null;
+    const latestCustomer = rawCust
+      ? (authUser ? rawCust : { business_name: rawCust.business_name || 'عميل مسجل' })
+      : null;
 
     res.json({
       success: true,
@@ -1076,6 +1178,9 @@ router.put('/:id', verifyToken, requireAdmin, async (req, res) => {
 
     // Calculate effective total amount
     const newServiceFee = service_fee !== undefined ? Number(service_fee) : Number(existingTrip.service_fee || 0);
+    if (!Number.isFinite(newServiceFee) || newServiceFee < 0) {
+      return res.status(400).json({ success: false, message: 'سعر الخدمة غير صالح' });
+    }
     const invTotalRow = await db.getAsync('SELECT COALESCE(SUM(total_amount), 0) as total FROM invoices WHERE trip_id = ?', [tripId]);
     const effectiveTotal = (invTotalRow && Number(invTotalRow.total) > 0) ? Number(invTotalRow.total) : newServiceFee;
 
@@ -1085,125 +1190,155 @@ router.put('/:id', verifyToken, requireAdmin, async (req, res) => {
       primaryRepId = Number(assigned_reps.find(r => r.is_primary)?.rep_id || assigned_reps[0].rep_id);
     }
 
-    // Update main trip details
-    await db.runAsync(`
-      UPDATE trips SET
-        rep_id = COALESCE(?, rep_id),
-        category = ?,
-        order_type = COALESCE(?, order_type),
-        device_model = COALESCE(?, device_model),
-        serial_number = COALESCE(?, serial_number),
-        maintenance_status = COALESCE(?, maintenance_status),
-        maintenance_notes = COALESCE(?, maintenance_notes),
-        service_fee = ?,
-        total_amount = ?,
-        notes = COALESCE(?, notes),
-        status = COALESCE(?, status),
-        assigned_reps_json = COALESCE(?, assigned_reps_json),
-        vehicle_id = ?,
-        vehicle_name = ?
-      WHERE id = ?
-    `, [
-      primaryRepId,
-      validCategory,
-      order_type !== undefined ? order_type : null,
-      device_model !== undefined ? String(device_model).trim() : null,
-      serial_number !== undefined ? String(serial_number).trim() : null,
-      maintenance_status !== undefined ? maintenance_status : null,
-      maintenance_notes !== undefined ? maintenance_notes : null,
-      newServiceFee,
-      effectiveTotal,
-      notes !== undefined ? notes : null,
-      status !== undefined ? status : null,
-      assigned_reps ? JSON.stringify(assigned_reps) : null,
-      updatedVehicleId,
-      updatedVehicleName,
-      tripId
-    ]);
+    const updatedRepsList = await db.runInTransaction(async (tx) => {
+      await tx.runAsync(`
+        UPDATE trips SET
+          rep_id = COALESCE(?, rep_id),
+          category = ?,
+          order_type = COALESCE(?, order_type),
+          device_model = COALESCE(?, device_model),
+          serial_number = COALESCE(?, serial_number),
+          maintenance_status = COALESCE(?, maintenance_status),
+          maintenance_notes = COALESCE(?, maintenance_notes),
+          service_fee = ?,
+          total_amount = ?,
+          notes = COALESCE(?, notes),
+          status = COALESCE(?, status),
+          assigned_reps_json = COALESCE(?, assigned_reps_json),
+          vehicle_id = ?,
+          vehicle_name = ?
+        WHERE id = ?
+      `, [
+        primaryRepId,
+        validCategory,
+        order_type !== undefined ? order_type : null,
+        device_model !== undefined ? String(device_model).trim() : null,
+        serial_number !== undefined ? String(serial_number).trim() : null,
+        maintenance_status !== undefined ? maintenance_status : null,
+        maintenance_notes !== undefined ? maintenance_notes : null,
+        newServiceFee,
+        effectiveTotal,
+        notes !== undefined ? notes : null,
+        status !== undefined ? status : null,
+        assigned_reps ? JSON.stringify(assigned_reps) : null,
+        updatedVehicleId,
+        updatedVehicleName,
+        tripId
+      ]);
 
-    // If assigned_reps provided, sync trip_reps
-    if (assigned_reps && Array.isArray(assigned_reps) && assigned_reps.length > 0) {
-      // Free old reps if they were removed
-      const oldTripReps = await db.allAsync('SELECT rep_id FROM trip_reps WHERE trip_id = ?', [tripId]);
-      await db.runAsync('DELETE FROM trip_reps WHERE trip_id = ?', [tripId]);
+      // If assigned_reps provided, sync trip_reps
+      if (assigned_reps && Array.isArray(assigned_reps) && assigned_reps.length > 0) {
+        const oldTripReps = await tx.allAsync('SELECT rep_id FROM trip_reps WHERE trip_id = ?', [tripId]);
+        await tx.runAsync('DELETE FROM trip_reps WHERE trip_id = ?', [tripId]);
 
-      for (const r of assigned_reps) {
-        const repUser = await db.getAsync('SELECT default_commission_type, default_commission_value FROM users WHERE id = ?', [r.rep_id]);
-        const cType = r.commission_type || repUser?.default_commission_type || 'fixed';
-        const cVal = Number(r.commission_value !== undefined ? r.commission_value : (repUser?.default_commission_value || 0));
-        const commAmount = (cType === 'percent') ? ((effectiveTotal * cVal) / 100) : cVal;
-        const isPrimary = (r.rep_id === primaryRepId || r.is_primary) ? 1 : 0;
+        for (const oldR of oldTripReps) {
+          await tx.runAsync('UPDATE users SET is_on_trip = 0 WHERE id = ?', [oldR.rep_id]);
+        }
 
-        await db.runAsync(
-          `INSERT INTO trip_reps (trip_id, rep_id, commission_type, commission_value, commission_amount, is_primary, is_settled)
-           VALUES (?, ?, ?, ?, ?, ?, 0)`,
-          [tripId, r.rep_id, cType, cVal, commAmount, isPrimary]
-        );
-        await db.runAsync('UPDATE users SET is_on_trip = 1 WHERE id = ?', [r.rep_id]);
-      }
-    } else if (service_fee !== undefined) {
-      // Recalculate existing reps' commissions if service fee changed
-      const currentReps = await db.allAsync('SELECT * FROM trip_reps WHERE trip_id = ?', [tripId]);
-      for (const cr of currentReps) {
-        const commAmount = (cr.commission_type === 'percent')
-          ? ((effectiveTotal * Number(cr.commission_value || 0)) / 100)
-          : Number(cr.commission_value || 0);
-        await db.runAsync('UPDATE trip_reps SET commission_amount = ? WHERE id = ?', [commAmount, cr.id]);
-      }
-    }
+        for (const r of assigned_reps) {
+          const repUser = await tx.getAsync('SELECT default_commission_type, default_commission_value FROM users WHERE id = ?', [r.rep_id]);
+          const cType = r.commission_type || repUser?.default_commission_type || 'fixed';
+          const cVal = Number(r.commission_value !== undefined ? r.commission_value : (repUser?.default_commission_value || 0));
+          const commAmount = (cType === 'percent') ? ((effectiveTotal * cVal) / 100) : cVal;
+          const isPrimary = (r.rep_id === primaryRepId || r.is_primary) ? 1 : 0;
 
-    // If customer_ids provided, sync trip_customers
-    if (customer_ids && Array.isArray(customer_ids)) {
-      await db.runAsync('DELETE FROM trip_customers WHERE trip_id = ?', [tripId]);
-      for (const cId of customer_ids) {
-        await db.runAsync(
-          'INSERT INTO trip_customers (trip_id, customer_id, status) VALUES (?, ?, "pending")',
-          [tripId, cId]
-        );
-      }
-    }
-
-    // If items provided and trip is not yet settled, adjust inventory carefully
-    if (items && Array.isArray(items) && existingTrip.status !== 'settled') {
-      // 1. Restore previous non-invoice quantities to source stock
-      const oldItems = await db.allAsync('SELECT product_id, quantity_given, from_invoice FROM trip_items WHERE trip_id = ?', [tripId]);
-      for (const oldIt of oldItems) {
-        if (!oldIt.from_invoice) {
-          if (existingTrip.stock_source === 'vehicle' && existingTrip.vehicle_id) {
-            await adjustVehicleProductStock(existingTrip.vehicle_id, oldIt.product_id, oldIt.quantity_given);
-          } else {
-            await db.runAsync('UPDATE products SET stock_quantity = stock_quantity + ? WHERE id = ?', [oldIt.quantity_given, oldIt.product_id]);
-          }
+          await tx.runAsync(
+            `INSERT INTO trip_reps (trip_id, rep_id, commission_type, commission_value, commission_amount, is_primary, is_settled)
+             VALUES (?, ?, ?, ?, ?, ?, 0)`,
+            [tripId, r.rep_id, cType, cVal, commAmount, isPrimary]
+          );
+          await tx.runAsync('UPDATE users SET is_on_trip = 1 WHERE id = ?', [r.rep_id]);
+        }
+      } else if (service_fee !== undefined) {
+        const currentReps = await tx.allAsync('SELECT * FROM trip_reps WHERE trip_id = ?', [tripId]);
+        for (const cr of currentReps) {
+          const commAmount = (cr.commission_type === 'percent')
+            ? ((effectiveTotal * Number(cr.commission_value || 0)) / 100)
+            : Number(cr.commission_value || 0);
+          await tx.runAsync('UPDATE trip_reps SET commission_amount = ? WHERE id = ?', [commAmount, cr.id]);
         }
       }
-      await db.runAsync('DELETE FROM trip_items WHERE trip_id = ?', [tripId]);
 
-      // 2. Insert new items and deduct non-invoice items from stock
-      for (const it of items) {
-        const qty = Number(it.quantity || it.quantity_given || 0);
-        const isFromInv = Boolean(it.from_invoice);
-        if (qty > 0) {
-          await db.runAsync(
+      if (customer_ids && Array.isArray(customer_ids)) {
+        await tx.runAsync('DELETE FROM trip_customers WHERE trip_id = ?', [tripId]);
+        for (const cId of customer_ids) {
+          await tx.runAsync(
+            'INSERT INTO trip_customers (trip_id, customer_id, status) VALUES (?, ?, "pending")',
+            [tripId, cId]
+          );
+        }
+      }
+
+      // If items provided and trip is not yet settled/confirmed, adjust unsold inventory only & preserve sold qty
+      if (items && Array.isArray(items) && !['settled', 'confirmed'].includes(existingTrip.status)) {
+        const oldItems = await tx.allAsync('SELECT product_id, quantity_given, quantity_sold, from_invoice FROM trip_items WHERE trip_id = ?', [tripId]);
+        const soldByProduct = new Map();
+        for (const oldIt of oldItems) {
+          soldByProduct.set(oldIt.product_id, (soldByProduct.get(oldIt.product_id) || 0) + Number(oldIt.quantity_sold || 0));
+          if (!oldIt.from_invoice) {
+            const unsoldRestore = Math.max(0, Number(oldIt.quantity_given || 0) - Number(oldIt.quantity_sold || 0));
+            if (unsoldRestore > 0) {
+              if (existingTrip.stock_source === 'vehicle' && existingTrip.vehicle_id) {
+                await adjustVehicleProductStock(existingTrip.vehicle_id, oldIt.product_id, unsoldRestore, tx);
+              } else {
+                await tx.runAsync('UPDATE products SET stock_quantity = stock_quantity + ? WHERE id = ?', [unsoldRestore, oldIt.product_id]);
+              }
+            }
+          }
+        }
+        await tx.runAsync('DELETE FROM trip_items WHERE trip_id = ?', [tripId]);
+
+        for (const it of items) {
+          const qty = Number(it.quantity || it.quantity_given || 0);
+          const isFromInv = Boolean(it.from_invoice);
+          if (!Number.isInteger(qty) || qty <= 0) {
+            const err = new Error('الكمية للصنف يجب أن تكون عدداً صحيحاً موجباً');
+            err.status = 400;
+            throw err;
+          }
+          const prevSold = isFromInv ? qty : (soldByProduct.get(it.product_id) || 0);
+          if (!isFromInv && qty < prevSold) {
+            const err = new Error(`لا يمكن تقليل الكمية للصنف رقم ${it.product_id} عن الكمية المباعة بالفعل (${prevSold})`);
+            err.status = 400;
+            throw err;
+          }
+          await tx.runAsync(
             'INSERT INTO trip_items (trip_id, product_id, quantity_given, quantity_sold, quantity_returned, difference, from_invoice) VALUES (?, ?, ?, ?, 0, 0, ?)',
-            [tripId, it.product_id, qty, isFromInv ? qty : 0, isFromInv ? 1 : 0]
+            [tripId, it.product_id, qty, prevSold, isFromInv ? 1 : 0]
           );
           if (!isFromInv) {
-            if (existingTrip.stock_source === 'vehicle' && existingTrip.vehicle_id) {
-              await adjustVehicleProductStock(existingTrip.vehicle_id, it.product_id, -qty);
-            } else {
-              await db.runAsync('UPDATE products SET stock_quantity = stock_quantity - ? WHERE id = ?', [qty, it.product_id]);
+            const deltaToDeduct = qty - prevSold;
+            if (deltaToDeduct > 0) {
+              if (existingTrip.stock_source === 'vehicle' && existingTrip.vehicle_id) {
+                await adjustVehicleProductStock(existingTrip.vehicle_id, it.product_id, -deltaToDeduct, tx);
+              } else {
+                const upd = await tx.runAsync(
+                  `UPDATE products SET stock_quantity = stock_quantity - ? WHERE id = ? AND (item_type = 'service' OR stock_quantity >= ?)`,
+                  [deltaToDeduct, it.product_id, deltaToDeduct]
+                );
+                if (!upd || upd.changes !== 1) {
+                  const err = new Error(`رصيد المخزن غير كافٍ للصنف رقم ${it.product_id}`);
+                  err.status = 400;
+                  throw err;
+                }
+              }
             }
           }
         }
       }
-    }
+
+      return tx.allAsync('SELECT rep_id FROM trip_reps WHERE trip_id = ?', [tripId]);
+    });
 
     const io = req.app.get('io');
     if (io) {
-      io.emit('trip-updated', { tripId: Number(tripId) });
-      const currentReps = await db.allAsync('SELECT rep_id FROM trip_reps WHERE trip_id = ?', [tripId]);
-      for (const r of currentReps) {
-        io.emit(`rep-notification-${r.rep_id}`, {
+      let target = io.to('role:admin').to('perm:active-trips').to('perm:work-plan');
+      for (const r of updatedRepsList) {
+        target = target.to(`user:${r.rep_id}`);
+      }
+      target.emit('trip-updated', { tripId: Number(tripId) });
+      for (const r of updatedRepsList) {
+        io.to(`user:${r.rep_id}`).emit(`rep-notification-${r.rep_id}`, {
           type: 'work_order_updated',
           tripId: Number(tripId),
           message: `تم تعديل بيانات أمر الشغل #${tripId}`
@@ -1214,7 +1349,10 @@ router.put('/:id', verifyToken, requireAdmin, async (req, res) => {
     res.json({ success: true, message: 'تم تعديل أمر الشغل وتحديث العمولات بنجاح', tripId: Number(tripId) });
   } catch (err) {
     console.error('Error updating trip:', err);
-    res.status(500).json({ success: false, message: 'خطأ في تحديث أمر الشغل: ' + err.message });
+    if (err.status) {
+      return res.status(err.status).json({ success: false, message: err.message });
+    }
+    res.status(500).json({ success: false, message: 'خطأ في تحديث أمر الشغل' });
   }
 });
 
@@ -1233,32 +1371,47 @@ router.post('/:id/prepare', verifyToken, async (req, res) => {
       return res.status(403).json({ success: false, message: 'غير مصرح لك بتجهيز هذا الأمر' });
     }
 
+    if (['confirmed', 'settled'].includes(trip.status)) {
+      return res.status(400).json({ success: false, message: 'لا يمكن إعادة تجهيز أمر شغل معتمد أو مسوّى بالفعل' });
+    }
+
     // Calculate total order amount
     const invTotalRow = await db.getAsync('SELECT COALESCE(SUM(total_amount), 0) as total FROM invoices WHERE trip_id = ?', [tripId]);
     const finalTotal = (invTotalRow && Number(invTotalRow.total) > 0) ? Number(invTotalRow.total) : Number(trip.service_fee || 0);
 
-    await db.runAsync(`
-      UPDATE trips 
-      SET status = 'prepared', 
-          work_order_status = 'prepared',
-          total_amount = ?
-      WHERE id = ?
-    `, [finalTotal, tripId]);
+    const repsRows = await db.runInTransaction(async (tx) => {
+      const claim = await tx.runAsync(`
+        UPDATE trips 
+        SET status = 'prepared', 
+            work_order_status = 'prepared',
+            total_amount = ?
+        WHERE id = ? AND status NOT IN ('confirmed', 'settled')
+      `, [finalTotal, tripId]);
+      if (!claim || claim.changes !== 1) {
+        const err = new Error('حالة أمر الشغل لا تسمح بالتجهيز');
+        err.status = 409;
+        throw err;
+      }
 
-    // Recalculate commissions for all assigned reps
-    const repsRows = await db.allAsync('SELECT * FROM trip_reps WHERE trip_id = ?', [tripId]);
-    for (const r of repsRows) {
-      const commAmount = (r.commission_type === 'percent')
-        ? ((finalTotal * Number(r.commission_value || 0)) / 100)
-        : Number(r.commission_value || 0);
-      await db.runAsync('UPDATE trip_reps SET commission_amount = ? WHERE id = ?', [commAmount, r.id]);
-    }
+      const rows = await tx.allAsync('SELECT * FROM trip_reps WHERE trip_id = ?', [tripId]);
+      for (const r of rows) {
+        const commAmount = (r.commission_type === 'percent')
+          ? ((finalTotal * Number(r.commission_value || 0)) / 100)
+          : Number(r.commission_value || 0);
+        await tx.runAsync('UPDATE trip_reps SET commission_amount = ? WHERE id = ?', [commAmount, r.id]);
+      }
+      return rows;
+    });
 
     const io = req.app.get('io');
     if (io) {
-      io.emit('trip-prepared', { tripId: Number(tripId), prepared_by: req.user.name, total_amount: finalTotal });
+      let target = io.to('role:admin').to('perm:active-trips').to('perm:work-plan');
       for (const r of repsRows) {
-        io.emit(`rep-notification-${r.rep_id}`, {
+        target = target.to(`user:${r.rep_id}`);
+      }
+      target.emit('trip-prepared', { tripId: Number(tripId), prepared_by: req.user.name, total_amount: finalTotal });
+      for (const r of repsRows) {
+        io.to(`user:${r.rep_id}`).emit(`rep-notification-${r.rep_id}`, {
           type: 'work_order_prepared',
           tripId: Number(tripId),
           message: `تم تجهيز أمر الشغل #${tripId} وبانتظار اعتماد الإدارة النهائي`
@@ -1274,6 +1427,9 @@ router.post('/:id/prepare', verifyToken, async (req, res) => {
     });
   } catch (err) {
     console.error('Error preparing trip:', err);
+    if (err.status) {
+      return res.status(err.status).json({ success: false, message: err.message });
+    }
     res.status(500).json({ success: false, message: 'فشل في تجهيز أمر الشغل' });
   }
 });
@@ -1287,59 +1443,70 @@ router.post('/:id/confirm', verifyToken, requireAdmin, async (req, res) => {
       return res.status(404).json({ success: false, message: 'أمر الشغل غير موجود' });
     }
 
+    if (trip.status === 'confirmed' || trip.work_order_status === 'confirmed' || trip.status === 'settled') {
+      return res.status(409).json({ success: false, message: 'تم اعتماد أمر الشغل هذا بالفعل ولا يمكن تكرار الاعتماد' });
+    }
+
     // Calculate total order amount
     const invTotalRow = await db.getAsync('SELECT COALESCE(SUM(total_amount), 0) as total FROM invoices WHERE trip_id = ?', [tripId]);
     const finalTotal = (invTotalRow && Number(invTotalRow.total) > 0) ? Number(invTotalRow.total) : Number(trip.service_fee || 0);
 
-    await db.runAsync(`
-      UPDATE trips 
-      SET status = 'confirmed',
-          work_order_status = 'confirmed',
-          total_amount = ?,
-          confirmed_at = CURRENT_TIMESTAMP,
-          confirmed_by = ?,
-          confirmed_by_name = ?,
-          end_time = COALESCE(end_time, CURRENT_TIMESTAMP)
-      WHERE id = ?
-    `, [finalTotal, req.user.id, req.user.name, tripId]);
+    const settledReps = await db.runInTransaction(async (tx) => {
+      const claim = await tx.runAsync(`
+        UPDATE trips 
+        SET status = 'confirmed',
+            work_order_status = 'confirmed',
+            total_amount = ?,
+            confirmed_at = CURRENT_TIMESTAMP,
+            confirmed_by = ?,
+            confirmed_by_name = ?,
+            end_time = COALESCE(end_time, CURRENT_TIMESTAMP)
+        WHERE id = ? AND status NOT IN ('confirmed', 'settled') AND COALESCE(work_order_status, '') != 'confirmed'
+      `, [finalTotal, req.user.id, req.user.name, tripId]);
 
-    // Fetch assigned reps
-    let repsRows = await db.allAsync(`
-      SELECT tr.*, u.name as rep_name, u.employment_type
-      FROM trip_reps tr
-      JOIN users u ON u.id = tr.rep_id
-      WHERE tr.trip_id = ?
-    `, [tripId]);
-
-    // If no trip_reps exist (legacy trip), create one for trip.rep_id
-    if (repsRows.length === 0 && trip.rep_id) {
-      const u = await db.getAsync('SELECT id, name, employment_type, default_commission_type, default_commission_value FROM users WHERE id = ?', [trip.rep_id]);
-      if (u) {
-        const cType = u.default_commission_type || 'fixed';
-        const cVal = Number(u.default_commission_value || 0);
-        const amt = cType === 'percent' ? ((finalTotal * cVal) / 100) : cVal;
-        await db.runAsync(
-          'INSERT INTO trip_reps (trip_id, rep_id, commission_type, commission_value, commission_amount, is_primary) VALUES (?, ?, ?, ?, ?, 1)',
-          [tripId, u.id, cType, cVal, amt]
-        );
-        repsRows.push({
-          id: 0,
-          rep_id: u.id,
-          rep_name: u.name,
-          employment_type: u.employment_type || 'salary',
-          commission_type: cType,
-          commission_value: cVal,
-          commission_amount: amt
-        });
+      if (!claim || claim.changes !== 1) {
+        const err = new Error('تم اعتماد أمر الشغل هذا بالفعل');
+        err.status = 409;
+        throw err;
       }
-    }
 
-    const settledReps = [];
-    for (const r of repsRows) {
-      let commAmount = 0;
-      if (r.commission_type === 'item_commissions') {
-        try {
-          const soldItems = await db.allAsync(`
+      // Fetch assigned reps inside transaction
+      let repsRows = await tx.allAsync(`
+        SELECT tr.*, u.name as rep_name, u.employment_type
+        FROM trip_reps tr
+        JOIN users u ON u.id = tr.rep_id
+        WHERE tr.trip_id = ?
+      `, [tripId]);
+
+      // If no trip_reps exist (legacy trip), create one for trip.rep_id
+      if (repsRows.length === 0 && trip.rep_id) {
+        const u = await tx.getAsync('SELECT id, name, employment_type, default_commission_type, default_commission_value FROM users WHERE id = ?', [trip.rep_id]);
+        if (u) {
+          const cType = u.default_commission_type || 'fixed';
+          const cVal = Number(u.default_commission_value || 0);
+          const amt = cType === 'percent' ? ((finalTotal * cVal) / 100) : cVal;
+          await tx.runAsync(
+            'INSERT INTO trip_reps (trip_id, rep_id, commission_type, commission_value, commission_amount, is_primary, is_settled) VALUES (?, ?, ?, ?, ?, 1, 0)',
+            [tripId, u.id, cType, cVal, amt]
+          );
+          repsRows.push({
+            id: 0,
+            rep_id: u.id,
+            rep_name: u.name,
+            employment_type: u.employment_type || 'salary',
+            commission_type: cType,
+            commission_value: cVal,
+            commission_amount: amt,
+            is_settled: 0
+          });
+        }
+      }
+
+      const settledList = [];
+      for (const r of repsRows) {
+        let commAmount = 0;
+        if (r.commission_type === 'item_commissions') {
+          const soldItems = await tx.allAsync(`
             SELECT ti.quantity_sold, p.name, p.unit_price, p.purchase_price,
                    p.commission_type as commission_type, p.commission_value as commission_value, p.commission_base as commission_base
             FROM trip_items ti
@@ -1355,59 +1522,63 @@ router.post('/:id/confirm', verifyToken, requireAdmin, async (req, res) => {
             commAmount += amount;
           }
           commAmount = Math.round(commAmount * 100) / 100;
-        } catch (commErr) {
-          console.error('Error calculating trip item commissions:', commErr);
+        } else if (r.commission_type === 'percent') {
+          commAmount = ((finalTotal * Number(r.commission_value || 0)) / 100);
+        } else {
+          commAmount = Number(r.commission_value || 0);
         }
-      } else if (r.commission_type === 'percent') {
-        commAmount = ((finalTotal * Number(r.commission_value || 0)) / 100);
-      } else {
-        commAmount = Number(r.commission_value || 0);
+
+        if (r.employment_type === 'piece_rate') {
+          // Guard against double payout if rep row was already settled
+          const repUpd = await tx.runAsync(`
+            UPDATE trip_reps 
+            SET commission_amount = ?, is_settled = 1, settled_at = CURRENT_TIMESTAMP
+            WHERE trip_id = ? AND rep_id = ? AND COALESCE(is_settled, 0) = 0
+          `, [commAmount, tripId, r.rep_id]);
+
+          if (repUpd && repUpd.changes === 1) {
+            await tx.runAsync(`
+              UPDATE users 
+              SET piece_rate_balance = piece_rate_balance + ?,
+                  is_on_trip = 0
+              WHERE id = ?
+            `, [commAmount, r.rep_id]);
+
+            await tx.runAsync(`
+              INSERT INTO piece_rate_payouts (rep_id, trip_id, amount, commission_type, commission_value, paid_by, paid_by_name, notes)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            `, [r.rep_id, tripId, commAmount, r.commission_type, r.commission_value, req.user.id, req.user.name, `محاسبة فورية لأمر شغل مؤكد #${tripId}`]);
+          }
+
+          settledList.push({ rep_id: r.rep_id, rep_name: r.rep_name, commission_amount: commAmount, employment_type: 'piece_rate', is_settled: 1 });
+        } else {
+          await tx.runAsync(`
+            UPDATE trip_reps 
+            SET commission_amount = ?, is_settled = 0
+            WHERE trip_id = ? AND rep_id = ?
+          `, [commAmount, tripId, r.rep_id]);
+
+          await tx.runAsync('UPDATE users SET is_on_trip = 0 WHERE id = ?', [r.rep_id]);
+
+          settledList.push({ rep_id: r.rep_id, rep_name: r.rep_name, commission_amount: commAmount, employment_type: 'salary', is_settled: 0 });
+        }
       }
 
-      if (r.employment_type === 'piece_rate') {
-        // Immediate settlement for piece-rate rep
-        await db.runAsync(`
-          UPDATE trip_reps 
-          SET commission_amount = ?, is_settled = 1, settled_at = CURRENT_TIMESTAMP
-          WHERE trip_id = ? AND rep_id = ?
-        `, [commAmount, tripId, r.rep_id]);
-
-        await db.runAsync(`
-          UPDATE users 
-          SET piece_rate_balance = piece_rate_balance + ?,
-              is_on_trip = 0
-          WHERE id = ?
-        `, [commAmount, r.rep_id]);
-
-        await db.runAsync(`
-          INSERT INTO piece_rate_payouts (rep_id, trip_id, amount, commission_type, commission_value, paid_by, paid_by_name, notes)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        `, [r.rep_id, tripId, commAmount, r.commission_type, r.commission_value, req.user.id, req.user.name, `محاسبة فورية لأمر شغل مؤكد #${tripId}`]);
-
-        settledReps.push({ rep_id: r.rep_id, rep_name: r.rep_name, commission_amount: commAmount, employment_type: 'piece_rate', is_settled: 1 });
-      } else {
-        // Salary rep: commission recorded
-        await db.runAsync(`
-          UPDATE trip_reps 
-          SET commission_amount = ?, is_settled = 0
-          WHERE trip_id = ? AND rep_id = ?
-        `, [commAmount, tripId, r.rep_id]);
-
-        await db.runAsync('UPDATE users SET is_on_trip = 0 WHERE id = ?', [r.rep_id]);
-
-        settledReps.push({ rep_id: r.rep_id, rep_name: r.rep_name, commission_amount: commAmount, employment_type: 'salary', is_settled: 0 });
+      for (const r of repsRows) {
+        await tx.runAsync('UPDATE users SET is_on_trip = 0 WHERE id = ?', [r.rep_id]);
       }
-    }
+      await tx.runAsync('UPDATE users SET is_on_trip = 0 WHERE id = ?', [trip.rep_id]);
 
-    // Free all assigned reps
-    for (const r of repsRows) {
-      await db.runAsync('UPDATE users SET is_on_trip = 0 WHERE id = ?', [r.rep_id]);
-    }
-    await db.runAsync('UPDATE users SET is_on_trip = 0 WHERE id = ?', [trip.rep_id]);
+      return settledList;
+    });
 
     const io = req.app.get('io');
     if (io) {
-      io.emit('trip-confirmed', { 
+      let target = io.to('role:admin').to('perm:active-trips').to('perm:work-plan').to('perm:settlement');
+      for (const r of settledReps) {
+        target = target.to(`user:${r.rep_id}`);
+      }
+      target.emit('trip-confirmed', { 
         tripId: Number(tripId), 
         confirmed_by: req.user.name, 
         total_amount: finalTotal,
@@ -1415,7 +1586,7 @@ router.post('/:id/confirm', verifyToken, requireAdmin, async (req, res) => {
       });
 
       for (const r of settledReps) {
-        io.emit(`rep-notification-${r.rep_id}`, {
+        io.to(`user:${r.rep_id}`).emit(`rep-notification-${r.rep_id}`, {
           type: 'work_order_confirmed',
           tripId: Number(tripId),
           amount: r.commission_amount,
@@ -1433,7 +1604,10 @@ router.post('/:id/confirm', verifyToken, requireAdmin, async (req, res) => {
     });
   } catch (err) {
     console.error('Error confirming trip:', err);
-    res.status(500).json({ success: false, message: 'فشل في اعتماد أمر الشغل: ' + err.message });
+    if (err.status) {
+      return res.status(err.status).json({ success: false, message: err.message });
+    }
+    res.status(500).json({ success: false, message: 'فشل في اعتماد أمر الشغل' });
   }
 });
 
@@ -1448,7 +1622,9 @@ router.put('/:id/maintenance', verifyToken, async (req, res) => {
       return res.status(404).json({ success: false, message: 'أمر الشغل غير موجود' });
     }
 
-    if (req.user.role === 'rep' && trip.rep_id !== req.user.id) {
+    const hasOpsPerm = Array.isArray(req.user.permissions) && (req.user.permissions.includes('work-plan') || req.user.permissions.includes('active-trips'));
+    const assignedRep = await isUserAssignedToTrip(trip, req.user.id);
+    if (req.user.role !== 'admin' && !hasOpsPerm && !assignedRep) {
       return res.status(403).json({ success: false, message: 'غير مصرح لك بتعديل هذا الأمر' });
     }
 
@@ -1473,7 +1649,7 @@ router.put('/:id/maintenance', verifyToken, async (req, res) => {
 
     const io = req.app.get('io');
     if (io) {
-      io.emit('trip-maintenance-updated', { tripId: Number(id), trip: updatedTrip });
+      io.to('role:admin').to('perm:active-trips').to('perm:work-plan').to(`user:${trip.rep_id}`).emit('trip-maintenance-updated', { tripId: Number(id), trip: updatedTrip });
     }
 
     res.json({
@@ -1503,7 +1679,9 @@ router.post('/:id/request-fee-change', verifyToken, async (req, res) => {
       return res.status(404).json({ success: false, message: 'أمر الشغل غير موجود' });
     }
 
-    if (req.user.role === 'rep' && trip.rep_id !== req.user.id) {
+    const hasOpsPerm = Array.isArray(req.user.permissions) && (req.user.permissions.includes('work-plan') || req.user.permissions.includes('active-trips'));
+    const assignedRep = await isUserAssignedToTrip(trip, req.user.id);
+    if (req.user.role !== 'admin' && !hasOpsPerm && !assignedRep) {
       return res.status(403).json({ success: false, message: 'غير مصرح لك بتعديل هذا الأمر' });
     }
 
@@ -1561,8 +1739,8 @@ router.post('/:id/request-fee-change', verifyToken, async (req, res) => {
 
     const io = req.app.get('io');
     if (io) {
-      io.emit('new-discount-request', payload);
-      io.emit('new-fee-change-request', payload);
+      io.to('role:admin').to('perm:work-plan').emit('new-discount-request', payload);
+      io.to('role:admin').to('perm:work-plan').emit('new-fee-change-request', payload);
     }
 
     res.status(201).json({

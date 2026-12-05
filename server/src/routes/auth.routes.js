@@ -94,7 +94,8 @@ router.post('/login', async (req, res) => {
         name: user.name,
         username: user.username,
         role: user.role,
-        phone: user.phone
+        phone: user.phone,
+        tv: Number(user.token_version || 1)
       },
       JWT_SECRET,
       { expiresIn: '30d' }
@@ -213,6 +214,16 @@ router.get('/me', verifyToken, async (req, res) => {
     });
   } catch (err) {
     res.status(500).json({ success: false, message: 'خطأ في جلب بيانات المستخدم' });
+  }
+});
+
+// POST /api/auth/logout - Revoke all currently issued JWTs for this user
+router.post('/logout', verifyToken, async (req, res) => {
+  try {
+    await db.runAsync('UPDATE users SET token_version = COALESCE(token_version, 1) + 1 WHERE id = ?', [req.user.id]);
+    res.json({ success: true, message: 'تم تسجيل الخروج وإبطال التوكنات السابقة بنجاح' });
+  } catch (err) {
+    res.status(500).json({ success: false, message: 'خطأ في إنهاء الجلسة' });
   }
 });
 

@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import JsBarcode from 'jsbarcode';
 import { api } from '../../services/api';
+import { escapeHtml } from '../../utils/htmlSanitizer';
 import { 
   Barcode, Printer, Search, Plus, Trash2, RefreshCw, 
   Settings, CheckSquare, Square, Layers, Store, DollarSign, 
@@ -281,17 +282,17 @@ export default function BarcodePrintPage() {
         });
         barcodeSvgHtml = svgNode.outerHTML;
       } catch (err) {
-        barcodeSvgHtml = `<div style="font-family:monospace; font-size:9px; font-weight:bold;">${stk.barcodeValue}</div>`;
+        barcodeSvgHtml = `<div style="font-family:monospace; font-size:9px; font-weight:bold;">${escapeHtml(stk.barcodeValue)}</div>`;
       }
 
       return `
         <div class="barcode-sticker-item">
-          ${showStoreName && storeName ? `<div class="store-name">${storeName}</div>` : ''}
-          ${showProductName ? `<div class="product-name">${stk.product.name}</div>` : ''}
+          ${showStoreName && storeName ? `<div class="store-name">${escapeHtml(storeName)}</div>` : ''}
+          ${showProductName ? `<div class="product-name">${escapeHtml(stk.product.name)}</div>` : ''}
           <div class="barcode-svg-container">${barcodeSvgHtml}</div>
           <div class="bottom-row">
-            ${showProductCode ? `<span class="product-code">#${stk.product.code || ''}</span>` : ''}
-            ${showPrice ? `<span class="product-price">${Number(stk.product.unit_price || 0).toLocaleString('ar-EG')} ${currencySymbol}</span>` : ''}
+            ${showProductCode ? `<span class="product-code">#${escapeHtml(stk.product.code || '')}</span>` : ''}
+            ${showPrice ? `<span class="product-price">${Number(stk.product.unit_price || 0).toLocaleString('ar-EG')} ${escapeHtml(currencySymbol)}</span>` : ''}
           </div>
         </div>
       `;

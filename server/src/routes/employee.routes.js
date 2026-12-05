@@ -1,7 +1,9 @@
 const express = require('express');
 const router = express.Router();
 const { db } = require('../config/db');
-const { verifyToken, requireAdmin, requireAdminOrActionToken } = require('../middleware/auth');
+const { verifyToken, requireAdmin, requireAdminOrPermission, requireScopedActionToken } = require('../middleware/auth');
+const { isValidRasterImageDataUrl } = require('../utils/securityHelpers');
+const requireEmployeeDeleteAction = requireScopedActionToken({ actionTypes: ['delete'], resourceNames: ['موظف', 'employee'] });
 
 // GET /api/employees - List all employees with linked accounts, commissions, advances & deductions
 router.get('/', verifyToken, requireAdmin, async (req, res) => {
@@ -182,9 +184,16 @@ router.post('/my-leave-request', verifyToken, async (req, res) => {
       return res.status(400).json({ success: false, message: 'تاريخ بداية ونهاية الإجازة مطلوبان' });
     }
 
+    const startD = new Date(`${start_date}T00:00:00Z`);
+    const endD = new Date(`${end_date}T00:00:00Z`);
+    if (isNaN(startD.getTime()) || isNaN(endD.getTime()) || endD < startD) {
+      return res.status(400).json({ success: false, message: 'تواريخ الإجازة غير صالحة أو تاريخ النهاية يسبق البداية' });
+    }
+    const calendarDays = Math.round((endD - startD) / 86400000) + 1;
+
     const numDays = Number(days_count);
-    if (!numDays || numDays <= 0) {
-      return res.status(400).json({ success: false, message: 'عدد أيام الإجازة يجب أن يكون أكبر من الصفر' });
+    if (!Number.isFinite(numDays) || !Number.isInteger(numDays) || numDays <= 0 || numDays > calendarDays) {
+      return res.status(400).json({ success: false, message: `عدد أيام الإجازة غير صالح (الحد الأقصى للفترة: ${calendarDays} يوم)` });
     }
 
     const user = await db.getAsync('SELECT * FROM users WHERE id = ?', [userId]);
@@ -248,7 +257,7 @@ router.post('/my-leave-request', verifyToken, async (req, res) => {
 
     const io = req.app.get('io');
     if (io) {
-      io.emit('leave_request_submitted', {
+      io.to('role:admin').to('perm:employees').emit('leave_request_submitted', {
         id: result.lastID,
         employee_name: emp.name,
         days_count: numDays,
@@ -256,7 +265,7 @@ router.post('/my-leave-request', verifyToken, async (req, res) => {
         end_date,
         reason
       });
-      io.emit('manager-action-request', {
+      io.to('role:admin').emit('manager-action-request', {
         action_type: 'leave',
         user_name: emp.name || 'موظف',
         resource_title: `طلب إجازة (${leave_type}) لمدة ${numDays} يوم (${start_date} إلى ${end_date})`,
@@ -340,20 +349,30 @@ router.put('/leaves/:leaveId/respond', verifyToken, requireAdmin, async (req, re
       return res.status(404).json({ success: false, message: 'طلب الإجازة غير موجود' });
     }
 
-    await db.runAsync(`
+    const upd = await db.runAsync(`
       UPDATE employee_leaves SET
         status = ?,
         admin_notes = ?,
         reviewed_at = CURRENT_TIMESTAMP,
         reviewed_by = ?
-      WHERE id = ?
+      WHERE id = ? AND status = 'pending'
     `, [status, admin_notes.trim(), req.user.id, leaveId]);
+
+    if (!upd || upd.changes !== 1) {
+      return res.status(409).json({ success: false, message: 'تم البت في طلب الإجازة مسبقاً' });
+    }
+
+    await db.runAsync(`
+      UPDATE manager_action_requests
+      SET status = ?, admin_id = ?, admin_name = ?, admin_notes = ?, resolved_at = CURRENT_TIMESTAMP
+      WHERE action_type = 'leave' AND resource_id = ? AND status = 'pending'
+    `, [status, req.user.id, req.user.name || 'المدير العام', admin_notes.trim(), String(leaveId)]);
 
     const updated = await db.getAsync('SELECT * FROM employee_leaves WHERE id = ?', [leaveId]);
 
     const io = req.app.get('io');
     if (io) {
-      io.emit('leave_request_responded', {
+      io.to('role:admin').to('perm:employees').to(`user:${leave.user_id}`).emit('leave_request_responded', {
         id: leaveId,
         employee_id: leave.employee_id,
         user_id: leave.user_id,
@@ -704,6 +723,10 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
       });
     }
 
+    if (!isValidRasterImageDataUrl(national_id_image)) {
+      return res.status(400).json({ success: false, message: 'صورة البطاقة يجب أن تكون بصيغة صورة صالحة (PNG/JPEG/WEBP حتى 5MB)' });
+    }
+
     // Generate or validate code
     let finalCode = (code || '').trim();
     if (!finalCode) {
@@ -795,6 +818,10 @@ router.put('/:id', verifyToken, requireAdmin, async (req, res) => {
     const finalName = name !== undefined ? name.trim() : existing.name;
     const finalCode = code !== undefined ? code.trim() : existing.code;
     const finalNid = national_id !== undefined ? String(national_id).trim() : existing.national_id;
+
+    if (national_id_image !== undefined && !isValidRasterImageDataUrl(national_id_image)) {
+      return res.status(400).json({ success: false, message: 'صورة البطاقة يجب أن تكون بصيغة صورة صالحة (PNG/JPEG/WEBP حتى 5MB)' });
+    }
 
     if (finalNid && (finalNid.length !== 14 || !/^\d{14}$/.test(finalNid))) {
       return res.status(400).json({ success: false, message: 'الرقم القومي يجب أن يتكون من 14 رقماً' });
@@ -960,7 +987,7 @@ router.delete('/:id/unlink-account/:userId', verifyToken, requireAdmin, async (r
 });
 
 // DELETE /api/employees/:id - Deactivate or Delete employee
-router.delete('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
+router.delete('/:id', verifyToken, requireAdminOrPermission('employees'), requireEmployeeDeleteAction, async (req, res) => {
   try {
     const { id } = req.params;
     const existing = await db.getAsync('SELECT * FROM employees WHERE id = ?', [id]);
@@ -1120,11 +1147,15 @@ router.post('/advance-requests/:id/respond', verifyToken, requireAdmin, async (r
       return res.status(400).json({ success: false, message: 'تم البت في هذا الطلب مسبقاً' });
     }
 
+    if (!['approve', 'modify', 'reject'].includes(action)) {
+      return res.status(400).json({ success: false, message: 'إجراء غير صالح' });
+    }
+
     const finalStatus = action === 'reject' ? 'rejected' : (action === 'modify' ? 'modified' : 'approved');
-    let finalAmount = request.requested_amount;
+    let finalAmount = Number(request.requested_amount);
     if (action === 'modify') {
       const parsed = parseFloat(approved_amount);
-      if (isNaN(parsed) || parsed <= 0) {
+      if (!Number.isFinite(parsed) || parsed <= 0) {
         return res.status(400).json({ success: false, message: 'يرجى إدخال مبلغ صحيح للسلفة المعتمدة' });
       }
       finalAmount = parsed;
@@ -1133,83 +1164,101 @@ router.post('/advance-requests/:id/respond', verifyToken, requireAdmin, async (r
       if (!admin_notes.trim()) {
         return res.status(400).json({ success: false, message: 'يرجى توضيح سبب رفض السلفة' });
       }
+    } else if (!Number.isFinite(finalAmount) || finalAmount <= 0) {
+      return res.status(400).json({ success: false, message: 'مبلغ السلفة المطلوبة غير صالح' });
     }
 
     const selectedMethod = payment_method || request.preferred_payment_method || 'cash';
 
-    await db.runAsync(`
-      UPDATE employee_advance_requests
-      SET status = ?, approved_amount = ?, payment_method = ?, admin_id = ?, admin_name = ?, admin_notes = ?, resolved_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `, [finalStatus, finalAmount, selectedMethod, req.user.id, req.user.name || 'المدير العام', admin_notes.trim(), id]);
+    const createdAdvance = await db.runInTransaction(async (tx) => {
+      const claim = await tx.runAsync(`
+        UPDATE employee_advance_requests
+        SET status = ?, approved_amount = ?, payment_method = ?, admin_id = ?, admin_name = ?, admin_notes = ?, resolved_at = CURRENT_TIMESTAMP
+        WHERE id = ? AND status = 'pending'
+      `, [finalStatus, finalAmount, selectedMethod, req.user.id, req.user.name || 'المدير العام', admin_notes.trim(), id]);
 
-    let createdAdvance = null;
-    if (finalStatus === 'approved' || finalStatus === 'modified') {
-      const emp = await db.getAsync('SELECT id, name FROM employees WHERE id = ?', [request.employee_id]);
-      const empName = emp?.name || request.user_name || 'موظف';
-
-      const advRes = await db.runAsync(`
-        INSERT INTO employee_advances (employee_id, advance_date, amount, reason, status, notes, payment_method)
-        VALUES (?, ?, ?, ?, 'deducted', ?, ?)
-      `, [
-        request.employee_id,
-        new Date().toISOString().slice(0, 10),
-        finalAmount,
-        request.reason || 'سلفة معتمدة بطلب',
-        admin_notes.trim() || (finalStatus === 'modified' ? `تم اعتماد ${finalAmount} ج.م من أصل ${request.requested_amount} ج.م` : 'معتمدة من الإدارة'),
-        selectedMethod
-      ]);
-
-      createdAdvance = await db.getAsync('SELECT * FROM employee_advances WHERE id = ?', [advRes.lastID]);
-
-      // Deduct from main_safe if safe
-      if (selectedMethod === 'safe') {
-        await db.runAsync('UPDATE main_safe SET balance = balance - ?, last_updated = CURRENT_TIMESTAMP WHERE id = 1', [finalAmount]);
+      if (!claim || claim.changes !== 1) {
+        const err = new Error('تم البت في هذا الطلب مسبقاً');
+        err.status = 409;
+        throw err;
       }
 
-      // Record outflow in Cash Drawer / Daily Journal
-      const txNum = 'JRN-ADV-' + advRes.lastID;
-      await db.runAsync(`
-        INSERT INTO cash_drawer_transactions
-        (transaction_number, transaction_type, category, amount, payment_method, user_id, user_name, reference_type, reference_id, notes, created_at)
-        VALUES (?, 'outflow', 'employee_advance', ?, ?, ?, ?, 'employee_advance', ?, ?, CURRENT_TIMESTAMP)
-      `, [
-        txNum,
-        finalAmount,
-        selectedMethod,
-        request.user_id || null,
-        empName,
-        String(advRes.lastID),
-        `صرف سلفة معتمدة للموظف: ${empName} (${request.reason || 'سلفة'}) [طريقة الصرف: ${selectedMethod}]`
-      ]);
-    }
+      let createdAdv = null;
+      if (finalStatus === 'approved' || finalStatus === 'modified') {
+        const emp = await tx.getAsync('SELECT id, name FROM employees WHERE id = ?', [request.employee_id]);
+        const empName = emp?.name || request.user_name || 'موظف';
 
-    // Sync status to manager_action_requests
-    await db.runAsync(`
-      UPDATE manager_action_requests
-      SET status = ?, admin_id = ?, admin_name = ?, admin_notes = ?, modifications = ?, resolved_at = CURRENT_TIMESTAMP
-      WHERE action_type = 'employee_advance' AND resource_id = ?
-    `, [
-      finalStatus,
-      req.user.id,
-      req.user.name || 'المدير العام',
-      admin_notes.trim(),
-      JSON.stringify({ approved_amount: finalAmount, payment_method: selectedMethod }),
-      String(id)
-    ]);
+        if (selectedMethod === 'safe') {
+          const safeUpd = await tx.runAsync(
+            'UPDATE main_safe SET balance = COALESCE(balance, 0) - ?, last_updated = CURRENT_TIMESTAMP WHERE id = 1 AND COALESCE(balance, 0) >= ?',
+            [finalAmount, finalAmount]
+          );
+          if (!safeUpd || safeUpd.changes !== 1) {
+            const err = new Error('رصيد الخزنة الرئيسية غير كافٍ لصرف السلفة');
+            err.status = 400;
+            throw err;
+          }
+        }
+
+        const advRes = await tx.runAsync(`
+          INSERT INTO employee_advances (employee_id, advance_date, amount, reason, status, notes, payment_method)
+          VALUES (?, ?, ?, ?, 'deducted', ?, ?)
+        `, [
+          request.employee_id,
+          new Date().toISOString().slice(0, 10),
+          finalAmount,
+          request.reason || 'سلفة معتمدة بطلب',
+          admin_notes.trim() || (finalStatus === 'modified' ? `تم اعتماد ${finalAmount} ج.م من أصل ${request.requested_amount} ج.م` : 'معتمدة من الإدارة'),
+          selectedMethod
+        ]);
+
+        createdAdv = await tx.getAsync('SELECT * FROM employee_advances WHERE id = ?', [advRes.lastID]);
+
+        const txNum = 'JRN-ADV-' + advRes.lastID;
+        await tx.runAsync(`
+          INSERT INTO cash_drawer_transactions
+          (transaction_number, transaction_type, category, amount, payment_method, user_id, user_name, reference_type, reference_id, notes, created_at)
+          VALUES (?, 'outflow', 'employee_advance', ?, ?, ?, ?, 'employee_advance', ?, ?, CURRENT_TIMESTAMP)
+        `, [
+          txNum,
+          finalAmount,
+          selectedMethod,
+          request.user_id || null,
+          empName,
+          String(advRes.lastID),
+          `صرف سلفة معتمدة للموظف: ${empName} (${request.reason || 'سلفة'}) [طريقة الصرف: ${selectedMethod}]`
+        ]);
+      }
+
+      // Sync status to manager_action_requests (both approved & rejected)
+      await tx.runAsync(`
+        UPDATE manager_action_requests
+        SET status = ?, admin_id = ?, admin_name = ?, admin_notes = ?, modifications = ?, resolved_at = CURRENT_TIMESTAMP
+        WHERE action_type = 'employee_advance' AND resource_id = ? AND status = 'pending'
+      `, [
+        finalStatus,
+        req.user.id,
+        req.user.name || 'المدير العام',
+        admin_notes.trim(),
+        JSON.stringify({ approved_amount: finalAmount, payment_method: selectedMethod }),
+        String(id)
+      ]);
+
+      return createdAdv;
+    });
 
     const io = req.app.get('io');
     if (io) {
-      io.emit(`advance-request-resolved-${id}`, {
+      io.to('role:admin').to('perm:employees').to(`user:${request.user_id}`).emit(`advance-request-resolved-${id}`, {
         id,
         status: finalStatus,
         approved_amount: finalAmount,
         payment_method: selectedMethod,
         admin_notes: admin_notes.trim()
       });
-      io.emit('advance-requests-updated', { id, status: finalStatus });
-      io.emit('employee-advances-updated');
-      io.emit('cash-drawer-updated');
+      io.to('role:admin').to('perm:employees').emit('advance-requests-updated', { id, status: finalStatus });
+      io.to('role:admin').to('perm:employees').emit('employee-advances-updated');
+      io.to('role:admin').to('perm:partners-accounts').to('perm:expenses').emit('cash-drawer-updated');
     }
 
     res.json({
@@ -1221,7 +1270,7 @@ router.post('/advance-requests/:id/respond', verifyToken, requireAdmin, async (r
     });
   } catch (error) {
     console.error('Error responding to advance request:', error);
-    res.status(500).json({ success: false, message: 'خطأ في معالجة طلب السلفة: ' + error.message });
+    res.status(error.status || 500).json({ success: false, message: error.status ? error.message : 'خطأ في معالجة طلب السلفة' });
   }
 });
 
@@ -1275,63 +1324,97 @@ router.post('/:id/settle-salary', verifyToken, requireAdmin, async (req, res) =>
       notes = ''
     } = req.body;
 
+    if (!/^\d{4}-\d{2}$/.test(String(month || ''))) {
+      return res.status(400).json({ success: false, message: 'صيغة الشهر غير صالحة (المطلوب YYYY-MM)' });
+    }
+
     const employee = await db.getAsync('SELECT id, name FROM employees WHERE id = ?', [id]);
     if (!employee) {
       return res.status(404).json({ success: false, message: 'الموظف غير موجود' });
     }
 
-    const finalPaid = paid_amount != null ? Number(paid_amount) : Number(net_salary);
-    const selectedMethod = payment_method || 'cash';
-
-    const ins = await db.runAsync(`
-      INSERT INTO employee_salary_settlements
-      (employee_id, month, basic_salary, total_commissions, total_advances, total_deductions, net_salary, paid_amount, payment_method, payment_date, admin_id, admin_name, notes, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-    `, [
-      id,
-      month,
-      Number(basic_salary) || 0,
-      Number(total_commissions) || 0,
-      Number(total_advances) || 0,
-      Number(total_deductions) || 0,
-      Number(net_salary) || 0,
-      finalPaid,
-      selectedMethod,
-      payment_date,
-      req.user.id,
-      req.user.name || 'المدير العام',
-      notes.trim()
-    ]);
-
-    const settlementId = ins.lastID;
-
-    // Deduct from main_safe if safe
-    if (selectedMethod === 'safe') {
-      await db.runAsync('UPDATE main_safe SET balance = balance - ?, last_updated = CURRENT_TIMESTAMP WHERE id = 1', [finalPaid]);
+    const basicNum = Number(basic_salary || 0);
+    const commNum = Number(total_commissions || 0);
+    const advNum = Number(total_advances || 0);
+    const dedNum = Number(total_deductions || 0);
+    if (!Number.isFinite(basicNum) || basicNum < 0 ||
+        !Number.isFinite(commNum) || commNum < 0 ||
+        !Number.isFinite(advNum) || advNum < 0 ||
+        !Number.isFinite(dedNum) || dedNum < 0) {
+      return res.status(400).json({ success: false, message: 'قيم الراتب أو الاستقطاعات غير صالحة' });
     }
 
-    // Insert outflow into Cash Drawer / Daily Journal
-    const txNum = 'JRN-SAL-' + settlementId;
-    await db.runAsync(`
-      INSERT INTO cash_drawer_transactions
-      (transaction_number, transaction_type, category, amount, payment_method, user_id, user_name, reference_type, reference_id, notes, created_at)
-      VALUES (?, 'outflow', 'salary_settlement', ?, ?, ?, ?, 'salary_settlement', ?, ?, CURRENT_TIMESTAMP)
-    `, [
-      txNum,
-      finalPaid,
-      selectedMethod,
-      req.user.id,
-      employee.name,
-      String(settlementId),
-      `تقفيل وصرف صافي مرتب شهر (${month}) للموظف: ${employee.name} [طريقة الدفع: ${selectedMethod}]`
-    ]);
+    const computedNet = Math.max(0, Math.round((basicNum + commNum - advNum - dedNum) * 100) / 100);
+    const finalPaid = paid_amount != null ? Number(paid_amount) : computedNet;
+    if (!Number.isFinite(finalPaid) || finalPaid < 0) {
+      return res.status(400).json({ success: false, message: 'المبلغ المصروف غير صالح' });
+    }
+    const selectedMethod = payment_method || 'cash';
 
-    const createdSettlement = await db.getAsync('SELECT * FROM employee_salary_settlements WHERE id = ?', [settlementId]);
+    const existingSettlement = await db.getAsync(
+      'SELECT id FROM employee_salary_settlements WHERE employee_id = ? AND month = ?',
+      [id, month]
+    );
+    if (existingSettlement) {
+      return res.status(409).json({ success: false, message: `تم تقفيل وصرف راتب هذا الموظف لشهر (${month}) مسبقاً` });
+    }
+
+    const createdSettlement = await db.runInTransaction(async (tx) => {
+      if (selectedMethod === 'safe' && finalPaid > 0) {
+        const safeUpd = await tx.runAsync(
+          'UPDATE main_safe SET balance = COALESCE(balance, 0) - ?, last_updated = CURRENT_TIMESTAMP WHERE id = 1 AND COALESCE(balance, 0) >= ?',
+          [finalPaid, finalPaid]
+        );
+        if (!safeUpd || safeUpd.changes !== 1) {
+          const err = new Error('رصيد الخزنة الرئيسية غير كافٍ لصرف الراتب');
+          err.status = 400;
+          throw err;
+        }
+      }
+
+      const ins = await tx.runAsync(`
+        INSERT INTO employee_salary_settlements
+        (employee_id, month, basic_salary, total_commissions, total_advances, total_deductions, net_salary, paid_amount, payment_method, payment_date, admin_id, admin_name, notes, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+      `, [
+        id,
+        month,
+        basicNum,
+        commNum,
+        advNum,
+        dedNum,
+        computedNet,
+        finalPaid,
+        selectedMethod,
+        payment_date,
+        req.user.id,
+        req.user.name || 'المدير العام',
+        notes.trim()
+      ]);
+
+      const settlementId = ins.lastID;
+      const txNum = 'JRN-SAL-' + settlementId;
+      await tx.runAsync(`
+        INSERT INTO cash_drawer_transactions
+        (transaction_number, transaction_type, category, amount, payment_method, user_id, user_name, reference_type, reference_id, notes, created_at)
+        VALUES (?, 'outflow', 'salary_settlement', ?, ?, ?, ?, 'salary_settlement', ?, ?, CURRENT_TIMESTAMP)
+      `, [
+        txNum,
+        finalPaid,
+        selectedMethod,
+        req.user.id,
+        employee.name,
+        String(settlementId),
+        `تقفيل وصرف صافي مرتب شهر (${month}) للموظف: ${employee.name} [طريقة الدفع: ${selectedMethod}]`
+      ]);
+
+      return tx.getAsync('SELECT * FROM employee_salary_settlements WHERE id = ?', [settlementId]);
+    });
 
     const io = req.app.get('io');
     if (io) {
-      io.emit('salary-settled', createdSettlement);
-      io.emit('cash-drawer-updated');
+      io.to('role:admin').to('perm:employees').emit('salary-settled', createdSettlement);
+      io.to('role:admin').to('perm:partners-accounts').to('perm:expenses').emit('cash-drawer-updated');
     }
 
     res.status(201).json({
@@ -1345,10 +1428,16 @@ router.post('/:id/settle-salary', verifyToken, requireAdmin, async (req, res) =>
   }
 });
 
-// Get employee's salary settlement history
+// Get employee's salary settlement history (Admin, HR/Reports permission, or self employee_id)
 router.get('/:id/salary-settlements', verifyToken, async (req, res) => {
   try {
     const { id } = req.params;
+    const isAdminOrHr = req.user.role === 'admin' ||
+      (Array.isArray(req.user.permissions) && (req.user.permissions.includes('employees') || req.user.permissions.includes('reports')));
+    const isSelfEmployee = req.user.employee_id && Number(req.user.employee_id) === Number(id);
+    if (!isAdminOrHr && !isSelfEmployee) {
+      return res.status(403).json({ success: false, message: 'غير مصرح لك بالاطلاع على سجل رواتب موظف آخر' });
+    }
     const settlements = await db.allAsync(`
       SELECT * FROM employee_salary_settlements 
       WHERE employee_id = ? 

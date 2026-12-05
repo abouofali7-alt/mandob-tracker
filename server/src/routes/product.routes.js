@@ -1,20 +1,41 @@
 const express = require('express');
 const router = express.Router();
 const { db } = require('../config/db');
-const { verifyToken, requireAdmin, requireAdminOrActionToken } = require('../middleware/auth');
+const { verifyToken, requireAdmin, requireAdminOrPermission, requireScopedActionToken } = require('../middleware/auth');
 const { resolveSideVehicleId, adjustVehicleProductStock } = require('../utils/vehicleStock');
 
-// GET /api/products (available for admin & rep)
-router.get('/', verifyToken, async (req, res) => {
+const requireProductsRead = requireAdminOrPermission(
+  'products', 'sales', 'returns', 'purchases', 'purchase-returns',
+  'side-warehouse', 'inventory-audit', 'barcode-print', 'customer-offers',
+  'dispatch', 'work-plan', 'users', 'reports'
+);
+const requireProductsManage = requireAdminOrPermission('products');
+const requireProductAction = requireScopedActionToken({ actionTypes: ['edit', 'delete'], resourceNames: ['منتج / صنف', 'product'] });
+const requireBulkPriceAction = requireScopedActionToken({ actionTypes: ['edit'], resourceNames: ['منتج / صنف', 'product'], idParam: null });
+
+// GET /api/products (Authorized staff roles, filtered by department & sensitive fields)
+router.get('/', verifyToken, requireProductsRead, async (req, res) => {
   try {
+    const userPerms = Array.isArray(req.user.permissions) ? req.user.permissions : [];
+    const canViewCostAndComm = req.user.role === 'admin' || ['products', 'purchases', 'purchase-returns', 'reports'].some(p => userPerms.includes(p));
+    const canViewAllDepts = req.user.role === 'admin' || ['products', 'purchases', 'purchase-returns', 'reports', 'inventory-audit', 'side-warehouse'].some(p => userPerms.includes(p));
+
+    let deptClause = '';
+    const params = [];
+    if (!canViewAllDepts && req.user.sales_department) {
+      deptClause = ' WHERE p.department = ?';
+      params.push(req.user.sales_department);
+    }
+
     const products = await db.allAsync(`
       SELECT p.*,
         COALESCE(p.status, 'active') as status,
         COALESCE(p.status_note, '') as status_note,
         p.status_updated_at
       FROM products p
+      ${deptClause}
       ORDER BY p.id ASC
-    `);
+    `, params);
 
     // Fetch bundle items for bundle products
     const bundleItemsMap = {};
@@ -78,7 +99,19 @@ router.get('/', verifyToken, async (req, res) => {
       }
     } catch (vbErr) {}
 
-    res.json({ success: true, products });
+    const serializedProducts = canViewCostAndComm
+      ? products
+      : products.map(({ purchase_price, commission_type, commission_value, commission_base, bundle_items, vehicle_breakdown, ...rest }) => ({
+          ...rest,
+          bundle_items: Array.isArray(bundle_items)
+            ? bundle_items.map(({ purchase_price: _bp, ...bRest }) => bRest)
+            : [],
+          vehicle_breakdown: Array.isArray(vehicle_breakdown)
+            ? vehicle_breakdown.map(({ plate_number: _pn, ...vRest }) => vRest)
+            : []
+        }));
+
+    res.json({ success: true, products: serializedProducts });
   } catch (err) {
     console.error('Error in GET /api/products:', err);
     res.status(500).json({ success: false, message: 'خطأ في جلب قائمة المنتجات' });
@@ -107,61 +140,94 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
       return res.status(400).json({ success: false, message: 'كود المنتج مسجل مسبقاً' });
     }
 
+    const retailPrice = Number(unit_price);
+    const resolvedWholesalePrice = wholesale_price !== undefined && wholesale_price !== null && wholesale_price !== ''
+      ? Number(wholesale_price)
+      : retailPrice;
+    const purchaseNum = Number(purchase_price || 0);
+    const stockNum = stock_quantity !== undefined && stock_quantity !== null && stock_quantity !== '' ? Number(stock_quantity) : 0;
+    const discountNum = Number(discount_value || 0);
+    const minStockNum = min_stock !== undefined && min_stock !== null && min_stock !== '' ? Number(min_stock) : 5;
+
+    if (!Number.isFinite(retailPrice) || retailPrice < 0 ||
+        !Number.isFinite(resolvedWholesalePrice) || resolvedWholesalePrice < 0 ||
+        !Number.isFinite(purchaseNum) || purchaseNum < 0 ||
+        !Number.isFinite(stockNum) || !Number.isInteger(stockNum) || stockNum < 0 ||
+        !Number.isFinite(discountNum) || discountNum < 0 ||
+        !Number.isFinite(minStockNum) || minStockNum < 0) {
+      return res.status(400).json({ success: false, message: 'يرجى إدخال أسعار وكميات غير سالبة وصالحة' });
+    }
+
+    if (item_type === 'bundle' && Array.isArray(bundle_items)) {
+      for (const bi of bundle_items) {
+        if (bi.product_id) {
+          const bQty = Number(bi.quantity);
+          if (!Number.isInteger(bQty) || bQty <= 0) {
+            return res.status(400).json({ success: false, message: 'كمية مكونات الباقة يجب أن تكون عدداً صحيحاً موجباً' });
+          }
+        }
+      }
+    }
+
     const resolvedDept = (department || '').trim();
     const resolvedSub = (subcategory || '').trim();
     const resolvedCat = (category || (resolvedSub ? (resolvedDept ? `${resolvedDept} > ${resolvedSub}` : resolvedSub) : resolvedDept)).trim();
-    const resolvedWholesalePrice = wholesale_price !== undefined && wholesale_price !== null && wholesale_price !== ''
-      ? Number(wholesale_price)
-      : Number(unit_price);
     const cleanStatus = ['active', 'inactive'].includes(status) ? status : 'active';
     const cleanStatusNote = (status_note || '').trim();
     const cleanCommType = ['percent', 'fixed', 'none'].includes(commission_type) ? commission_type : 'percent';
     const cleanCommValue = cleanCommType === 'none' ? 0 : (Number(commission_value) || 0);
+    if (!Number.isFinite(cleanCommValue) || cleanCommValue < 0) {
+      return res.status(400).json({ success: false, message: 'قيمة العمولة غير صالحة' });
+    }
     const cleanCommBase = ['sales', 'profit'].includes(commission_base) ? commission_base : 'sales';
 
-    const result = await db.runAsync(
-      `INSERT INTO products 
-       (code, name, category, department, subcategory, unit, unit_price, wholesale_price, purchase_price, stock_quantity, item_type, barcode, has_serial, discount_type, discount_value, discount_end_date, min_stock, status, status_note, status_updated_at, commission_type, commission_value, commission_base)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?)`,
-      [
-        code.trim(), 
-        name.trim(), 
-        resolvedCat,
-        resolvedDept,
-        resolvedSub,
-        unit || (item_type === 'service' ? 'خدمة' : (item_type === 'bundle' ? 'سلة' : 'قطعة')), 
-        Number(unit_price), 
-        resolvedWholesalePrice,
-        Number(purchase_price) || 0,
-        Number(stock_quantity || 0), 
-        item_type,
-        barcode ? barcode.trim() : null,
-        has_serial ? 1 : 0,
-        discount_type || null,
-        Number(discount_value) || 0,
-        discount_end_date || null,
-        Number(min_stock) || 5,
-        cleanStatus,
-        cleanStatusNote,
-        cleanCommType,
-        cleanCommValue,
-        cleanCommBase
-      ]
-    );
+    const newProductId = await db.runInTransaction(async (tx) => {
+      const result = await tx.runAsync(
+        `INSERT INTO products 
+         (code, name, category, department, subcategory, unit, unit_price, wholesale_price, purchase_price, stock_quantity, item_type, barcode, has_serial, discount_type, discount_value, discount_end_date, min_stock, status, status_note, status_updated_at, commission_type, commission_value, commission_base)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?)`,
+        [
+          code.trim(), 
+          name.trim(), 
+          resolvedCat,
+          resolvedDept,
+          resolvedSub,
+          unit || (item_type === 'service' ? 'خدمة' : (item_type === 'bundle' ? 'سلة' : 'قطعة')), 
+          retailPrice, 
+          resolvedWholesalePrice,
+          purchaseNum,
+          stockNum, 
+          item_type,
+          barcode ? barcode.trim() : null,
+          has_serial ? 1 : 0,
+          discount_type || null,
+          discountNum,
+          discount_end_date || null,
+          minStockNum,
+          cleanStatus,
+          cleanStatusNote,
+          cleanCommType,
+          cleanCommValue,
+          cleanCommBase
+        ]
+      );
 
-    const newProductId = result.lastID;
+      const insertedId = result.lastID;
 
-    // Save bundle items if item_type is bundle
-    if (item_type === 'bundle' && Array.isArray(bundle_items) && bundle_items.length > 0) {
-      for (const bi of bundle_items) {
-        if (bi.product_id) {
-          await db.runAsync(
-            `INSERT INTO product_bundle_items (bundle_id, product_id, quantity) VALUES (?, ?, ?)`,
-            [newProductId, Number(bi.product_id), Number(bi.quantity) || 1]
-          );
+      // Save bundle items if item_type is bundle
+      if (item_type === 'bundle' && Array.isArray(bundle_items) && bundle_items.length > 0) {
+        for (const bi of bundle_items) {
+          if (bi.product_id) {
+            await tx.runAsync(
+              `INSERT INTO product_bundle_items (bundle_id, product_id, quantity) VALUES (?, ?, ?)`,
+              [insertedId, Number(bi.product_id), Number(bi.quantity)]
+            );
+          }
         }
       }
-    }
+
+      return insertedId;
+    });
 
     const product = await db.getAsync('SELECT * FROM products WHERE id = ?', [newProductId]);
     if (item_type === 'bundle') {
@@ -183,7 +249,7 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
 });
 
 // PUT /api/products/:id (Admin or Action Token)
-router.put('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
+router.put('/:id', verifyToken, requireProductsManage, requireProductAction, async (req, res) => {
   const { 
     code, name, category, department = '', subcategory = '', unit, unit_price, wholesale_price, purchase_price, stock_quantity, 
     item_type = 'product', barcode = '', has_serial = 0,
@@ -212,6 +278,32 @@ router.put('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
     const newPurchase = purchase_price !== undefined && purchase_price !== null && purchase_price !== ''
       ? Number(purchase_price)
       : (existing.purchase_price || 0);
+    // Preserve existing stock_quantity if client omits it instead of zeroing stock
+    const newStockQty = stock_quantity !== undefined && stock_quantity !== null && stock_quantity !== ''
+      ? Number(stock_quantity)
+      : Number(existing.stock_quantity || 0);
+    const discountNum = Number(discount_value || 0);
+    const minStockNum = min_stock !== undefined && min_stock !== null && min_stock !== '' ? Number(min_stock) : (existing.min_stock || 5);
+
+    if (!Number.isFinite(newRetail) || newRetail < 0 ||
+        !Number.isFinite(newWholesale) || newWholesale < 0 ||
+        !Number.isFinite(newPurchase) || newPurchase < 0 ||
+        !Number.isFinite(newStockQty) || !Number.isInteger(newStockQty) || newStockQty < 0 ||
+        !Number.isFinite(discountNum) || discountNum < 0 ||
+        !Number.isFinite(minStockNum) || minStockNum < 0) {
+      return res.status(400).json({ success: false, message: 'يرجى إدخال أسعار وكميات غير سالبة وصالحة' });
+    }
+
+    if (item_type === 'bundle' && Array.isArray(bundle_items)) {
+      for (const bi of bundle_items) {
+        if (bi.product_id) {
+          const bQty = Number(bi.quantity);
+          if (!Number.isInteger(bQty) || bQty <= 0) {
+            return res.status(400).json({ success: false, message: 'كمية مكونات الباقة يجب أن تكون عدداً صحيحاً موجباً' });
+          }
+        }
+      }
+    }
 
     const oldRetail = Number(existing.unit_price) || 0;
     const oldWholesale = Number(existing.wholesale_price && existing.wholesale_price > 0 ? existing.wholesale_price : existing.unit_price);
@@ -222,81 +314,82 @@ router.put('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
     const cleanCommValue = cleanCommType === 'none'
       ? 0
       : (commission_value !== undefined ? (Number(commission_value) || 0) : (Number(existing.commission_value) || 0));
+    if (!Number.isFinite(cleanCommValue) || cleanCommValue < 0) {
+      return res.status(400).json({ success: false, message: 'قيمة العمولة غير صالحة' });
+    }
     const cleanCommBase = commission_base !== undefined
       ? (['sales', 'profit'].includes(commission_base) ? commission_base : 'sales')
       : (existing.commission_base || 'sales');
 
-    await db.runAsync(
-      `UPDATE products 
-       SET code = ?, name = ?, category = ?, department = ?, subcategory = ?, unit = ?, 
-           unit_price = ?, wholesale_price = ?, purchase_price = ?, stock_quantity = ?, 
-           item_type = ?, barcode = ?, has_serial = ?, discount_type = ?, discount_value = ?, discount_end_date = ?, min_stock = ?,
-           commission_type = ?, commission_value = ?, commission_base = ?
-       WHERE id = ?`,
-      [
-        code.trim(), 
-        name.trim(), 
-        resolvedCat,
-        resolvedDept,
-        resolvedSub,
-        unit || (item_type === 'service' ? 'خدمة' : (item_type === 'bundle' ? 'سلة' : 'قطعة')), 
-        newRetail, 
-        newWholesale,
-        newPurchase,
-        Number(stock_quantity || 0), 
-        item_type || 'product',
-        barcode ? barcode.trim() : null,
-        has_serial ? 1 : 0,
-        discount_type || null,
-        Number(discount_value) || 0,
-        discount_end_date || null,
-        Number(min_stock) || 5,
-        cleanCommType,
-        cleanCommValue,
-        cleanCommBase,
-        productId
-      ]
-    );
+    await db.runInTransaction(async (tx) => {
+      await tx.runAsync(
+        `UPDATE products 
+         SET code = ?, name = ?, category = ?, department = ?, subcategory = ?, unit = ?, 
+             unit_price = ?, wholesale_price = ?, purchase_price = ?, stock_quantity = ?, 
+             item_type = ?, barcode = ?, has_serial = ?, discount_type = ?, discount_value = ?, discount_end_date = ?, min_stock = ?,
+             commission_type = ?, commission_value = ?, commission_base = ?
+         WHERE id = ?`,
+        [
+          code.trim(), 
+          name.trim(), 
+          resolvedCat,
+          resolvedDept,
+          resolvedSub,
+          unit || (item_type === 'service' ? 'خدمة' : (item_type === 'bundle' ? 'سلة' : 'قطعة')), 
+          newRetail, 
+          newWholesale,
+          newPurchase,
+          newStockQty, 
+          item_type || 'product',
+          barcode ? barcode.trim() : null,
+          has_serial ? 1 : 0,
+          discount_type || null,
+          discountNum,
+          discount_end_date || null,
+          minStockNum,
+          cleanCommType,
+          cleanCommValue,
+          cleanCommBase,
+          productId
+        ]
+      );
 
-    // Update bundle items if item_type is bundle
-    if (item_type === 'bundle') {
-      await db.runAsync('DELETE FROM product_bundle_items WHERE bundle_id = ?', [productId]);
-      if (Array.isArray(bundle_items) && bundle_items.length > 0) {
-        for (const bi of bundle_items) {
-          if (bi.product_id) {
-            await db.runAsync(
-              `INSERT INTO product_bundle_items (bundle_id, product_id, quantity) VALUES (?, ?, ?)`,
-              [productId, Number(bi.product_id), Number(bi.quantity) || 1]
-            );
+      // Update bundle items if item_type is bundle
+      if (item_type === 'bundle') {
+        await tx.runAsync('DELETE FROM product_bundle_items WHERE bundle_id = ?', [productId]);
+        if (Array.isArray(bundle_items) && bundle_items.length > 0) {
+          for (const bi of bundle_items) {
+            if (bi.product_id) {
+              await tx.runAsync(
+                `INSERT INTO product_bundle_items (bundle_id, product_id, quantity) VALUES (?, ?, ?)`,
+                [productId, Number(bi.product_id), Number(bi.quantity)]
+              );
+            }
           }
         }
       }
-    }
 
-    // Update status if passed
-    if (status && ['active', 'inactive'].includes(status)) {
-      const oldStatus = existing.status || 'active';
-      const cleanReason = (status_note || '').trim();
-      await db.runAsync(
-        `UPDATE products SET status = ?, status_note = ?, status_updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
-        [status, cleanReason, productId]
-      );
+      // Update status if passed
+      if (status && ['active', 'inactive'].includes(status)) {
+        const oldStatus = existing.status || 'active';
+        const cleanReason = (status_note || '').trim();
+        await tx.runAsync(
+          `UPDATE products SET status = ?, status_note = ?, status_updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+          [status, cleanReason, productId]
+        );
 
-      if (oldStatus !== status || cleanReason) {
-        try {
-          await db.runAsync(
+        if (oldStatus !== status || cleanReason) {
+          await tx.runAsync(
             `INSERT INTO status_change_logs (entity_type, entity_id, old_status, new_status, reason, user_id, user_name)
              VALUES ('product', ?, ?, ?, ?, ?, ?)`,
             [productId, oldStatus, status, cleanReason, req.user?.id || null, req.user?.name || 'المدير العام']
           );
-        } catch (logErr) {}
+        }
       }
-    }
 
-    // Record price history if prices changed
-    if (Math.abs(newRetail - oldRetail) > 0.001 || Math.abs(newWholesale - oldWholesale) > 0.001) {
-      try {
-        await db.runAsync(`
+      // Record price history if prices changed
+      if (Math.abs(newRetail - oldRetail) > 0.001 || Math.abs(newWholesale - oldWholesale) > 0.001) {
+        await tx.runAsync(`
           INSERT INTO product_price_history
           (product_id, old_retail_price, new_retail_price, old_wholesale_price, new_wholesale_price, change_type, adjustment_method, change_value, reason, user_id, user_name, batch_id)
           VALUES (?, ?, ?, ?, ?, 'single', 'direct', ?, ?, ?, ?, ?)
@@ -312,10 +405,8 @@ router.put('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
           req.user?.name || 'المدير',
           `SINGLE-${Date.now()}`
         ]);
-      } catch (histErr) {
-        console.error('Error logging price history:', histErr);
       }
-    }
+    });
 
     const product = await db.getAsync('SELECT * FROM products WHERE id = ?', [productId]);
     res.json({ success: true, message: 'تم تعديل المنتج بنجاح', product });
@@ -326,7 +417,7 @@ router.put('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
 });
 
 // PATCH /api/products/:id/status - Update product active/inactive status with note/reason
-router.patch('/:id/status', verifyToken, requireAdminOrActionToken, async (req, res) => {
+router.patch('/:id/status', verifyToken, requireProductsManage, requireProductAction, async (req, res) => {
   const productId = req.params.id;
   const { status, status_note, note } = req.body;
   const reason = (note !== undefined ? note : (status_note || '')).trim();
@@ -373,7 +464,7 @@ router.patch('/:id/status', verifyToken, requireAdminOrActionToken, async (req, 
 });
 
 // POST /api/products/bulk-price-update (Admin or Action Token)
-router.post('/bulk-price-update', verifyToken, requireAdminOrActionToken, async (req, res) => {
+router.post('/bulk-price-update', verifyToken, requireProductsManage, requireBulkPriceAction, async (req, res) => {
   const {
     target_type = 'selected', // 'single' | 'selected' | 'category' | 'department' | 'all'
     product_ids = [],
@@ -387,19 +478,43 @@ router.post('/bulk-price-update', verifyToken, requireAdminOrActionToken, async 
   } = req.body;
 
   try {
+    if (!['single', 'selected', 'category', 'department', 'all'].includes(target_type)) {
+      return res.status(400).json({ success: false, message: 'نوع الاستهداف غير صالح' });
+    }
+    if (!['percentage', 'fixed', 'set_price'].includes(adjustment_method)) {
+      return res.status(400).json({ success: false, message: 'طريقة تعديل السعر غير صالحة' });
+    }
+
+    const val = Number(adjustment_value);
+    if (!Number.isFinite(val)) {
+      return res.status(400).json({ success: false, message: 'قيمة التعديل غير صالحة' });
+    }
+    if (adjustment_method === 'set_price' && val < 0) {
+      return res.status(400).json({ success: false, message: 'السعر المحدد لا يمكن أن يكون سالباً' });
+    }
+    if (adjustment_method === 'percentage' && val < -100) {
+      return res.status(400).json({ success: false, message: 'نسبة الخصم لا يمكن أن تتجاوز -100%' });
+    }
+
     let query = 'SELECT * FROM products WHERE 1=1';
     const params = [];
 
     if (target_type === 'single' || target_type === 'selected') {
-      if (!product_ids || !product_ids.length) {
+      if (!product_ids || !Array.isArray(product_ids) || !product_ids.length) {
         return res.status(400).json({ success: false, message: 'يرجى تحديد المنتجات المراد تعديل أسعارها' });
       }
       query += ` AND id IN (${product_ids.map(() => '?').join(',')})`;
       params.push(...product_ids);
-    } else if (target_type === 'category' && category && category !== 'all') {
+    } else if (target_type === 'category') {
+      if (!category || category === 'all') {
+        return res.status(400).json({ success: false, message: 'يرجى تحديد الفئة المطلوبة' });
+      }
       query += ' AND category = ?';
       params.push(category);
-    } else if (target_type === 'department' && department && department !== 'all') {
+    } else if (target_type === 'department') {
+      if (!department || department === 'all') {
+        return res.status(400).json({ success: false, message: 'يرجى تحديد القسم المطلوب' });
+      }
       query += ' AND department = ?';
       params.push(department);
     }
@@ -417,7 +532,6 @@ router.post('/bulk-price-update', verifyToken, requireAdminOrActionToken, async 
       return Math.round(price * 100) / 100;
     };
 
-    const val = Number(adjustment_value) || 0;
     const calculateNewPrice = (oldPrice) => {
       let p = oldPrice;
       if (adjustment_method === 'percentage') {
@@ -430,47 +544,50 @@ router.post('/bulk-price-update', verifyToken, requireAdminOrActionToken, async 
       return Math.max(0, roundPrice(p));
     };
 
-    const updatedList = [];
-    for (const prod of targetProducts) {
-      const oldRetail = Number(prod.unit_price) || 0;
-      const oldWholesale = Number(prod.wholesale_price && prod.wholesale_price > 0 ? prod.wholesale_price : prod.unit_price);
+    const updatedList = await db.runInTransaction(async (tx) => {
+      const updates = [];
+      for (const prod of targetProducts) {
+        const oldRetail = Number(prod.unit_price) || 0;
+        const oldWholesale = Number(prod.wholesale_price && prod.wholesale_price > 0 ? prod.wholesale_price : prod.unit_price);
 
-      let newRetail = oldRetail;
-      let newWholesale = oldWholesale;
+        let newRetail = oldRetail;
+        let newWholesale = oldWholesale;
 
-      if (apply_to === 'retail' || apply_to === 'both') {
-        newRetail = calculateNewPrice(oldRetail);
+        if (apply_to === 'retail' || apply_to === 'both') {
+          newRetail = calculateNewPrice(oldRetail);
+        }
+        if (apply_to === 'wholesale' || apply_to === 'both') {
+          newWholesale = calculateNewPrice(oldWholesale);
+        }
+
+        await tx.runAsync(
+          'UPDATE products SET unit_price = ?, wholesale_price = ? WHERE id = ?',
+          [newRetail, newWholesale, prod.id]
+        );
+
+        await tx.runAsync(`
+          INSERT INTO product_price_history
+          (product_id, old_retail_price, new_retail_price, old_wholesale_price, new_wholesale_price, change_type, adjustment_method, change_value, reason, user_id, user_name, batch_id)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `, [
+          prod.id,
+          oldRetail,
+          newRetail,
+          oldWholesale,
+          newWholesale,
+          target_type,
+          adjustment_method,
+          val,
+          reason || 'تعديل أسعار جماعي',
+          req.user?.id || null,
+          req.user?.name || 'المدير العام',
+          batchId
+        ]);
+
+        updates.push({ id: prod.id, name: prod.name, oldRetail, newRetail, oldWholesale, newWholesale });
       }
-      if (apply_to === 'wholesale' || apply_to === 'both') {
-        newWholesale = calculateNewPrice(oldWholesale);
-      }
-
-      await db.runAsync(
-        'UPDATE products SET unit_price = ?, wholesale_price = ? WHERE id = ?',
-        [newRetail, newWholesale, prod.id]
-      );
-
-      await db.runAsync(`
-        INSERT INTO product_price_history
-        (product_id, old_retail_price, new_retail_price, old_wholesale_price, new_wholesale_price, change_type, adjustment_method, change_value, reason, user_id, user_name, batch_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `, [
-        prod.id,
-        oldRetail,
-        newRetail,
-        oldWholesale,
-        newWholesale,
-        target_type,
-        adjustment_method,
-        val,
-        reason || 'تعديل أسعار جماعي',
-        req.user?.id || null,
-        req.user?.name || 'المدير العام',
-        batchId
-      ]);
-
-      updatedList.push({ id: prod.id, name: prod.name, oldRetail, newRetail, oldWholesale, newWholesale });
-    }
+      return updates;
+    });
 
     res.json({
       success: true,
@@ -486,7 +603,7 @@ router.post('/bulk-price-update', verifyToken, requireAdminOrActionToken, async 
 });
 
 // GET /api/products/price-history (Admin or authorized)
-router.get('/price-history', verifyToken, async (req, res) => {
+router.get('/price-history', verifyToken, requireAdminOrPermission('products', 'reports'), async (req, res) => {
   try {
     const { product_id, batch_id, limit = 150 } = req.query;
     let query = `
@@ -543,14 +660,15 @@ router.put('/:id/discount', verifyToken, requireAdmin, async (req, res) => {
 });
 
 // GET /api/products/:id/serials (Get all serials for a product with optional status / warehouse filter)
-router.get('/:id/serials', verifyToken, async (req, res) => {
+router.get('/:id/serials', verifyToken, requireAdminOrPermission('products', 'side-warehouse', 'inventory-audit', 'returns', 'purchases', 'purchase-returns', 'sales'), async (req, res) => {
   const productId = req.params.id;
   const { status, warehouse } = req.query;
   try {
+    const userPerms = Array.isArray(req.user.permissions) ? req.user.permissions : [];
+    const canViewCustomerSales = req.user.role === 'admin' || ['all-invoices', 'customers', 'returns', 'purchases', 'sales'].some(p => userPerms.includes(p));
     let query = `
-      SELECT ps.*, 
-             inv.invoice_number as sold_invoice_number,
-             c.name as customer_name
+      SELECT ps.*
+             ${canViewCustomerSales ? ', inv.invoice_number as sold_invoice_number, c.name as customer_name' : ''}
       FROM product_serials ps
       LEFT JOIN invoices inv ON ps.sold_invoice_id = inv.id
       LEFT JOIN customers c ON inv.customer_id = c.id
@@ -581,8 +699,8 @@ router.get('/:id/serials', verifyToken, async (req, res) => {
   }
 });
 
-// DELETE /api/products/:id (Admin only)
-router.delete('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
+// DELETE /api/products/:id (Admin or action token)
+router.delete('/:id', verifyToken, requireProductsManage, requireProductAction, async (req, res) => {
   const productId = req.params.id;
   try {
     const product = await db.getAsync('SELECT * FROM products WHERE id = ?', [productId]);
@@ -622,46 +740,52 @@ router.delete('/:id', verifyToken, requireAdminOrActionToken, async (req, res) =
       }
     } catch (e) {}
 
+    // 3b. Check purchase returns
+    const prCount = await db.getAsync('SELECT COUNT(*) as count FROM purchase_return_items WHERE product_id = ?', [productId]);
+    if (prCount && prCount.count > 0) {
+      return res.status(400).json({
+        success: false,
+        canDeactivate: true,
+        message: `لا يمكن حذف الصنف (${product.name}) لارتباطه بسجلات مرتجع مشتريات.`
+      });
+    }
+
     // 4. Check if item is inside another bundle
-    try {
-      const bundleUsage = await db.getAsync('SELECT COUNT(*) as count FROM product_bundle_items WHERE product_id = ? AND bundle_id != ?', [productId, productId]);
-      if (bundleUsage && bundleUsage.count > 0) {
-        return res.status(400).json({
-          success: false,
-          message: `لا يمكن حذف هذا الصنف لأنه مدرج كعنصر مكوّن داخل باقة/سلة أخرى. يرجى تعديل الباقة وحذفه منها أولاً.`
-        });
-      }
-    } catch (e) {}
+    const bundleUsage = await db.getAsync('SELECT COUNT(*) as count FROM product_bundle_items WHERE product_id = ? AND bundle_id != ?', [productId, productId]);
+    if (bundleUsage && bundleUsage.count > 0) {
+      return res.status(400).json({
+        success: false,
+        message: `لا يمكن حذف هذا الصنف لأنه مدرج كعنصر مكوّن داخل باقة/سلة أخرى. يرجى تعديل الباقة وحذفه منها أولاً.`
+      });
+    }
 
-    // 5. Check if currently assigned in an active trip
-    try {
-      const tripCheck = await db.getAsync(`
-        SELECT COUNT(*) as count 
-        FROM trip_items ti 
-        JOIN trips t ON ti.trip_id = t.id 
-        WHERE ti.product_id = ? AND t.status IN ('active', 'in_progress', 'paused')
-      `, [productId]);
-      if (tripCheck && tripCheck.count > 0) {
-        return res.status(400).json({
-          success: false,
-          message: `لا يمكن حذف الصنف (${product.name}) لأنه محمل حالياً في عهدة رحلة مندوب جارية.`
-        });
-      }
-    } catch (e) {}
+    // 5. Check if currently assigned in an unsettled trip
+    const tripCheck = await db.getAsync(`
+      SELECT COUNT(*) as count 
+      FROM trip_items ti 
+      JOIN trips t ON ti.trip_id = t.id 
+      WHERE ti.product_id = ? AND t.status NOT IN ('settled', 'confirmed')
+    `, [productId]);
+    if (tripCheck && tripCheck.count > 0) {
+      return res.status(400).json({
+        success: false,
+        message: `لا يمكن حذف الصنف (${product.name}) لأنه محمل حالياً في عهدة أمر شغل نشط.`
+      });
+    }
 
-    // Clean up dependent child records safely
-    await db.runAsync('DELETE FROM product_bundle_items WHERE bundle_id = ? OR product_id = ?', [productId, productId]);
-    await db.runAsync('DELETE FROM product_price_history WHERE product_id = ?', [productId]);
-    await db.runAsync('DELETE FROM product_serials WHERE product_id = ?', [productId]);
-    await db.runAsync('DELETE FROM customer_offer_items WHERE product_id = ?', [productId]);
-    await db.runAsync('DELETE FROM inventory_audit_items WHERE product_id = ?', [productId]);
-    try { await db.runAsync('DELETE FROM inventory_transfers WHERE product_id = ?', [productId]); } catch (e) {}
-    try { await db.runAsync('DELETE FROM stock_requests WHERE product_id = ?', [productId]); } catch (e) {}
-    try { await db.runAsync('DELETE FROM side_warehouse_stock WHERE product_id = ?', [productId]); } catch (e) {}
-    try { await db.runAsync('DELETE FROM trip_items WHERE product_id = ?', [productId]); } catch (e) {}
-
-    // Delete the product
-    await db.runAsync('DELETE FROM products WHERE id = ?', [productId]);
+    // Clean up dependent child records & delete inside transaction
+    await db.runInTransaction(async (tx) => {
+      await tx.runAsync('DELETE FROM product_bundle_items WHERE bundle_id = ? OR product_id = ?', [productId, productId]);
+      await tx.runAsync('DELETE FROM product_price_history WHERE product_id = ?', [productId]);
+      await tx.runAsync('DELETE FROM product_serials WHERE product_id = ?', [productId]);
+      await tx.runAsync('DELETE FROM customer_offer_items WHERE product_id = ?', [productId]);
+      await tx.runAsync('DELETE FROM inventory_audit_items WHERE product_id = ?', [productId]);
+      await tx.runAsync('DELETE FROM inventory_transfers WHERE product_id = ?', [productId]);
+      await tx.runAsync('DELETE FROM stock_requests WHERE product_id = ?', [productId]);
+      await tx.runAsync('DELETE FROM side_warehouse_stock WHERE product_id = ?', [productId]);
+      await tx.runAsync('DELETE FROM trip_items WHERE product_id = ?', [productId]);
+      await tx.runAsync('DELETE FROM products WHERE id = ?', [productId]);
+    });
 
     res.json({ success: true, message: 'تم حذف المنتج وكافة ملحقاته بنجاح' });
   } catch (err) {
@@ -674,6 +798,11 @@ router.delete('/:id', verifyToken, requireAdminOrActionToken, async (req, res) =
 router.post('/:id/adjust-stock', verifyToken, requireAdmin, async (req, res) => {
   const { adjustment, reason, warehouse = 'main', side_warehouse_id } = req.body; // adjustment can be positive or negative
   const productId = req.params.id;
+  const adj = Number(adjustment);
+
+  if (adjustment === undefined || !Number.isFinite(adj) || !Number.isInteger(adj) || adj === 0) {
+    return res.status(400).json({ success: false, message: 'مقدار التعديل يجب أن يكون عدداً صحيحاً غير صفري' });
+  }
 
   try {
     const product = await db.getAsync('SELECT * FROM products WHERE id = ?', [productId]);
@@ -682,63 +811,64 @@ router.post('/:id/adjust-stock', verifyToken, requireAdmin, async (req, res) => 
     }
 
     const targetWh = warehouse === 'side' ? 'side' : 'main';
-    let targetVehicleId = null;
-    if (targetWh === 'main') {
-      const newStock = Number(product.stock_quantity) + Number(adjustment);
-      if (newStock < 0) {
-        return res.status(400).json({ success: false, message: 'الكمية المطلوبة تتجاوز الرصيد المتاح' });
+    await db.runInTransaction(async (tx) => {
+      let targetVehicleId = null;
+      if (targetWh === 'main') {
+        const upd = await tx.runAsync(
+          'UPDATE products SET stock_quantity = stock_quantity + ? WHERE id = ? AND stock_quantity + ? >= 0',
+          [adj, productId, adj]
+        );
+        if (!upd || upd.changes !== 1) {
+          const err = new Error('الكمية المطلوبة تتجاوز الرصيد المتاح');
+          err.status = 400;
+          throw err;
+        }
+      } else {
+        targetVehicleId = await resolveSideVehicleId(side_warehouse_id, tx);
+        await adjustVehicleProductStock(targetVehicleId, productId, adj, tx);
       }
-      await db.runAsync('UPDATE products SET stock_quantity = ? WHERE id = ?', [newStock, productId]);
-    } else {
-      targetVehicleId = await resolveSideVehicleId(side_warehouse_id);
-      try {
-        await adjustVehicleProductStock(targetVehicleId, productId, Number(adjustment));
-      } catch (adjErr) {
-        return res.status(400).json({ success: false, message: adjErr.message });
-      }
-    }
 
-    // Log in inventory_transfers
-    try {
       const dateStr = new Date().toISOString().slice(2, 10).replace(/-/g, '');
       const randNum = Math.floor(1000 + Math.random() * 9000);
-      await db.runAsync(`
+      await tx.runAsync(`
         INSERT INTO inventory_transfers 
         (transfer_number, product_id, from_warehouse, to_warehouse, quantity, transfer_type, side_warehouse_id, notes, user_id)
         VALUES (?, ?, ?, ?, ?, 'adjustment', ?, ?, ?)
       `, [
         `ADJ-${dateStr}-${randNum}`, 
         productId, 
-        Number(adjustment) < 0 ? targetWh : 'adjustment', 
-        Number(adjustment) > 0 ? targetWh : 'adjustment', 
-        Math.abs(Number(adjustment)), 
+        adj < 0 ? targetWh : 'adjustment', 
+        adj > 0 ? targetWh : 'adjustment', 
+        Math.abs(adj), 
         targetVehicleId,
         reason || 'تسوية رصيد', 
-        req.user?.id || 1
+        req.user.id
       ]);
-    } catch (e) {}
+    });
 
     const updated = await db.getAsync('SELECT * FROM products WHERE id = ?', [productId]);
     res.json({ success: true, message: `تم تعديل رصيد ${targetWh === 'main' ? 'المقر الرئيسي' : 'المخزن الجانبي'} بنجاح`, product: updated });
   } catch (err) {
-    res.status(500).json({ success: false, message: 'خطأ في تعديل الرصيد' });
+    res.status(err.status || 500).json({ success: false, message: err.message || 'خطأ في تعديل الرصيد' });
   }
 });
 
 
 // GET /api/products/serial-lookup/:serial - Fast lookup for cashier / returns
-router.get('/serial-lookup/:serial', verifyToken, async (req, res) => {
+router.get('/serial-lookup/:serial', verifyToken, requireAdminOrPermission('products', 'side-warehouse', 'inventory-audit', 'returns', 'purchases', 'purchase-returns', 'sales'), async (req, res) => {
   try {
     const serial = (req.params.serial || '').trim();
     if (!serial) {
       return res.status(400).json({ success: false, message: 'يرجى إدخال رقم السيريال' });
     }
 
+    const userPerms = Array.isArray(req.user.permissions) ? req.user.permissions : [];
+    const canViewCustomerSales = req.user.role === 'admin' || ['all-invoices', 'customers', 'returns', 'purchases', 'sales'].some(p => userPerms.includes(p));
+
     const serialRecord = await db.getAsync(`
       SELECT ps.*, 
-             p.name as product_name, p.code as product_code, p.unit_price, p.stock_quantity, p.side_stock_quantity, p.has_serial,
-             inv.invoice_number as sold_invoice_number, inv.created_at as sold_at,
-             c.name as customer_name
+             p.name as product_name, p.code as product_code, p.unit_price, p.stock_quantity, p.side_stock_quantity, p.has_serial
+             ${canViewCustomerSales ? ', inv.invoice_number as sold_invoice_number, inv.created_at as sold_at, c.name as customer_name' : ''}
       FROM product_serials ps
       JOIN products p ON ps.product_id = p.id
       LEFT JOIN invoices inv ON ps.sold_invoice_id = inv.id

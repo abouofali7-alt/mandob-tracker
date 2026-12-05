@@ -1,4 +1,5 @@
 import QRCode from 'qrcode';
+import { escapeHtml, sanitizeImageSrc } from './htmlSanitizer';
 
 export const generateDeviceScanUrl = (serial, orderId, invoiceNum) => {
   const target = (serial && String(serial).trim()) 
@@ -48,15 +49,20 @@ export const printDeviceSticker = async ({
     return;
   }
 
-  const formattedDate = date || new Date().toLocaleDateString('ar-EG');
-  const docRef = orderNumber ? `#أمر-${orderNumber}` : (invoiceNumber || '');
+  const formattedDate = escapeHtml(date || new Date().toLocaleDateString('ar-EG'));
+  const docRef = escapeHtml(orderNumber ? `#أمر-${orderNumber}` : (invoiceNumber || ''));
+  const safeEscSerial = escapeHtml(safeSerial);
+  const safeDeviceModel = escapeHtml(deviceModel || 'جهاز صيانة');
+  const safeCustomerName = escapeHtml(customerName || 'عميل مسجل');
+  const safeCustomerPhone = escapeHtml(customerPhone || '');
+  const safeQrSrc = sanitizeImageSrc(finalQrUrl);
 
   const html = `
     <!DOCTYPE html>
     <html lang="ar" dir="rtl">
     <head>
       <meta charset="UTF-8">
-      <title>استيكر جهاز - ${safeSerial || invoiceNumber || orderNumber || 'جهاز'}</title>
+      <title>استيكر جهاز - ${safeEscSerial || escapeHtml(invoiceNumber) || escapeHtml(orderNumber) || 'جهاز'}</title>
       <style>
         @page {
           size: 60mm 40mm;
@@ -171,14 +177,14 @@ export const printDeviceSticker = async ({
         </div>
         <div class="body">
           <div class="info">
-            <div class="model">${deviceModel || 'جهاز صيانة'}</div>
-            <div class="sn">S/N: ${safeSerial || 'بدون سيريال'}</div>
-            <div class="cust">العميل: ${customerName || 'عميل مسجل'}</div>
-            ${customerPhone ? `<div class="cust" style="direction: ltr; text-align: right; font-family: monospace;">${customerPhone}</div>` : ''}
+            <div class="model">${safeDeviceModel}</div>
+            <div class="sn">S/N: ${safeEscSerial || 'بدون سيريال'}</div>
+            <div class="cust">العميل: ${safeCustomerName}</div>
+            ${safeCustomerPhone ? `<div class="cust" style="direction: ltr; text-align: right; font-family: monospace;">${safeCustomerPhone}</div>` : ''}
             <div class="cust" style="font-size: 5.5pt; color: #555555;">تاريخ: ${formattedDate}</div>
           </div>
           <div class="qr-wrap">
-            ${finalQrUrl ? `<img src="${finalQrUrl}" alt="QR" />` : '<div style="font-size:6pt;">QR</div>'}
+            ${safeQrSrc ? `<img src="${safeQrSrc}" alt="QR" />` : '<div style="font-size:6pt;">QR</div>'}
           </div>
         </div>
         <div class="footer">

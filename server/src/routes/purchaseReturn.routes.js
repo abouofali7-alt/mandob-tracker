@@ -1,10 +1,13 @@
 const express = require('express');
 const router = express.Router();
 const { db } = require('../config/db');
-const { verifyToken, requireAdmin } = require('../middleware/auth');
+const { verifyToken, requireAdmin, requireAdminOrPermission } = require('../middleware/auth');
+const { resolveSideVehicleId, getVehicleProductQty, adjustVehicleProductStock } = require('../utils/vehicleStock');
+
+const requirePurchaseReturnsRead = requireAdminOrPermission('purchase-returns', 'purchases');
 
 // GET /api/purchase-returns/lookup-serial/:serial (Lookup supplier & cost by serial)
-router.get('/lookup-serial/:serial', verifyToken, async (req, res) => {
+router.get('/lookup-serial/:serial', verifyToken, requirePurchaseReturnsRead, async (req, res) => {
   const serial = req.params.serial ? req.params.serial.trim() : '';
   if (!serial) {
     return res.status(400).json({ success: false, message: 'يرجى إدخال رقم السيريال' });
@@ -99,7 +102,7 @@ router.get('/lookup-serial/:serial', verifyToken, async (req, res) => {
 });
 
 // GET /api/purchase-returns (List all purchase returns)
-router.get('/', verifyToken, async (req, res) => {
+router.get('/', verifyToken, requirePurchaseReturnsRead, async (req, res) => {
   try {
     const { supplier_id, from_date, to_date } = req.query;
     let query = `
@@ -138,7 +141,7 @@ router.get('/', verifyToken, async (req, res) => {
 });
 
 // GET /api/purchase-returns/:id (Get full purchase return details)
-router.get('/:id', verifyToken, async (req, res) => {
+router.get('/:id', verifyToken, requirePurchaseReturnsRead, async (req, res) => {
   const returnId = req.params.id;
   try {
     const returnRecord = await db.getAsync(`
@@ -209,24 +212,38 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
 
     let totalRefundAmount = 0;
     const validatedItems = [];
+    const seenSerialKeys = new Set();
 
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
       const pId = Number(it.product_id);
       const qty = Number(it.quantity);
-      const cost = Number(it.unit_cost) || 0;
+      const cost = Number(it.unit_cost);
       const wh = it.warehouse === 'side' ? 'side' : 'main';
 
-      if (qty <= 0) continue;
+      if (!Number.isInteger(pId) || pId <= 0) {
+        return res.status(400).json({ success: false, message: 'معرّف الصنف غير صالح' });
+      }
+      if (!Number.isInteger(qty) || qty <= 0) {
+        return res.status(400).json({ success: false, message: 'كمية المرتجع يجب أن تكون عدداً صحيحاً موجباً' });
+      }
+      if (!Number.isFinite(cost) || cost < 0) {
+        return res.status(400).json({ success: false, message: 'تكلفة الصنف المرتجع غير صالحة' });
+      }
 
       const product = await db.getAsync('SELECT * FROM products WHERE id = ?', [pId]);
       if (!product) {
         return res.status(400).json({ success: false, message: `الصنف رقم ${pId} غير موجود` });
       }
 
-      // Check current stock in warehouse
-      const availableStock = wh === 'side' 
-        ? Number(product.side_stock_quantity || 0) 
+      let sideVId = null;
+      if (wh === 'side') {
+        sideVId = await resolveSideVehicleId(it.side_warehouse_id || null);
+      }
+
+      // Check current stock in target warehouse / side vehicle
+      const availableStock = wh === 'side'
+        ? await getVehicleProductQty(sideVId, pId)
         : Number(product.stock_quantity || 0);
 
       if (availableStock < qty) {
@@ -248,9 +265,18 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
         });
       }
 
-      // Validate each serial
+      // Validate each serial (uniqueness across items + in_stock + supplier ownership)
       if (cleanSerials.length > 0) {
         for (const sn of cleanSerials) {
+          const dupKey = `${pId}:${sn}`;
+          if (seenSerialKeys.has(dupKey)) {
+            return res.status(400).json({
+              success: false,
+              message: `السيريال (${sn}) مكرر في طلب مرتجع المشتريات!`
+            });
+          }
+          seenSerialKeys.add(dupKey);
+
           const serialRow = await db.getAsync(`
             SELECT ps.*, pur.supplier_id as original_supp_id
             FROM product_serials ps
@@ -272,7 +298,6 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
             });
           }
 
-          // Optional warning/check if serial belongs to a different supplier
           if (serialRow.original_supp_id && Number(serialRow.original_supp_id) !== Number(supplier_id)) {
             const originalSupp = await db.getAsync('SELECT name FROM suppliers WHERE id = ?', [serialRow.original_supp_id]);
             return res.status(400).json({
@@ -293,6 +318,7 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
         unit_cost: cost,
         total_refund: itemTotal,
         warehouse: wh,
+        side_warehouse_id: sideVId,
         serial_numbers: cleanSerials
       });
     }
@@ -306,81 +332,86 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
     const rand = Math.floor(1000 + Math.random() * 9000);
     const returnNumber = `PRTN-${dateStr}-${rand}`;
 
-    // 1. Insert Purchase Return
-    const prRes = await db.runAsync(`
-      INSERT INTO purchase_returns 
-      (return_number, supplier_id, purchase_id, total_refund_amount, refund_method, notes, created_by_user_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `, [
-      returnNumber, 
-      supplier_id, 
-      purchase_id ? Number(purchase_id) : null, 
-      totalRefundAmount, 
-      refund_method, 
-      notes || '', 
-      req.user?.id || 1
-    ]);
-
-    const purchaseReturnId = prRes.lastID;
-
-    // 2. Insert items, deduct warehouse stock & update serial status
-    for (const vItem of validatedItems) {
-      const serialsJson = JSON.stringify(vItem.serial_numbers || []);
-      await db.runAsync(`
-        INSERT INTO purchase_return_items 
-        (purchase_return_id, product_id, quantity, unit_cost, total_refund, warehouse, serial_numbers)
+    const purchaseReturnId = await db.runInTransaction(async (tx) => {
+      const prRes = await tx.runAsync(`
+        INSERT INTO purchase_returns 
+        (return_number, supplier_id, purchase_id, total_refund_amount, refund_method, notes, created_by_user_id)
         VALUES (?, ?, ?, ?, ?, ?, ?)
       `, [
-        purchaseReturnId, 
-        vItem.product_id, 
-        vItem.quantity, 
-        vItem.unit_cost, 
-        vItem.total_refund, 
-        vItem.warehouse, 
-        serialsJson
+        returnNumber, 
+        supplier_id, 
+        purchase_id ? Number(purchase_id) : null, 
+        totalRefundAmount, 
+        refund_method, 
+        notes || '', 
+        req.user.id
       ]);
 
-      // Deduct stock from respective warehouse
-      if (vItem.warehouse === 'side') {
-        await db.runAsync(
-          'UPDATE products SET side_stock_quantity = MAX(0, side_stock_quantity - ?) WHERE id = ?',
-          [vItem.quantity, vItem.product_id]
-        );
-      } else {
-        await db.runAsync(
-          'UPDATE products SET stock_quantity = MAX(0, stock_quantity - ?) WHERE id = ?',
-          [vItem.quantity, vItem.product_id]
-        );
-      }
+      const newPrId = prRes.lastID;
 
-      // Mark serials as returned_to_supplier
-      if (vItem.serial_numbers && vItem.serial_numbers.length > 0) {
-        for (const sn of vItem.serial_numbers) {
-          await db.runAsync(`
-            UPDATE product_serials 
-            SET status = 'returned_to_supplier', 
-                notes = COALESCE(notes || ' ', '') || ?
-            WHERE product_id = ? AND serial_number = ?
-          `, [`مرتجع للمورد بفاتورة ${returnNumber}`, vItem.product_id, sn.trim()]);
+      for (const vItem of validatedItems) {
+        const serialsJson = JSON.stringify(vItem.serial_numbers || []);
+        await tx.runAsync(`
+          INSERT INTO purchase_return_items 
+          (purchase_return_id, product_id, quantity, unit_cost, total_refund, warehouse, serial_numbers)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+        `, [
+          newPrId, 
+          vItem.product_id, 
+          vItem.quantity, 
+          vItem.unit_cost, 
+          vItem.total_refund, 
+          vItem.warehouse, 
+          serialsJson
+        ]);
+
+        // Deduct atomically from target warehouse / vehicle
+        if (vItem.warehouse === 'side') {
+          await adjustVehicleProductStock(vItem.side_warehouse_id, vItem.product_id, -vItem.quantity, tx);
+        } else {
+          const upd = await tx.runAsync(
+            'UPDATE products SET stock_quantity = stock_quantity - ? WHERE id = ? AND stock_quantity >= ?',
+            [vItem.quantity, vItem.product_id, vItem.quantity]
+          );
+          if (!upd || upd.changes !== 1) {
+            const err = new Error(`الرصيد المتاح بالمقر الرئيسي للصنف (${vItem.product_name}) غير كافٍ!`);
+            err.status = 400;
+            throw err;
+          }
+        }
+
+        // Atomically mark serials returned_to_supplier
+        if (vItem.serial_numbers && vItem.serial_numbers.length > 0) {
+          for (const sn of vItem.serial_numbers) {
+            const sUpd = await tx.runAsync(`
+              UPDATE product_serials 
+              SET status = 'returned_to_supplier', 
+                  notes = COALESCE(notes || ' ', '') || ?
+              WHERE product_id = ? AND serial_number = ? AND status = 'in_stock'
+            `, [`مرتجع للمورد بفاتورة ${returnNumber}`, vItem.product_id, sn.trim()]);
+            if (!sUpd || sUpd.changes !== 1) {
+              const err = new Error(`السيريال (${sn}) لم يعد متاحاً بالمخزن!`);
+              err.status = 409;
+              throw err;
+            }
+          }
         }
       }
-    }
 
-    // 3. Adjust supplier balance if balance deduction
-    if (refund_method === 'balance_deduction') {
-      await db.runAsync(
-        'UPDATE suppliers SET balance = balance - ? WHERE id = ?',
-        [totalRefundAmount, supplier_id]
-      );
-    } else if (refund_method === 'cash') {
-      // Record cash refund receipt in supplier_payments
-      try {
-        await db.runAsync(`
+      if (refund_method === 'balance_deduction') {
+        await tx.runAsync(
+          'UPDATE suppliers SET balance = MAX(0, COALESCE(balance, 0) - ?) WHERE id = ?',
+          [totalRefundAmount, supplier_id]
+        );
+      } else if (refund_method === 'cash') {
+        await tx.runAsync(`
           INSERT INTO supplier_payments (supplier_id, purchase_id, amount, payment_method, notes)
           VALUES (?, ?, ?, 'cash', ?)
         `, [supplier_id, purchase_id || null, -totalRefundAmount, `استرداد نقدي لمرتجع مشتريات ${returnNumber}`]);
-      } catch (pErr) {}
-    }
+      }
+
+      return newPrId;
+    });
 
     const completeReturn = {
       id: purchaseReturnId,
@@ -403,7 +434,7 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
 
   } catch (err) {
     console.error('Error creating purchase return:', err);
-    res.status(500).json({ success: false, message: 'خطأ أثناء حفظ مرتجع المشتريات: ' + err.message });
+    res.status(err.status || 500).json({ success: false, message: err.status ? err.message : 'خطأ أثناء حفظ مرتجع المشتريات' });
   }
 });
 

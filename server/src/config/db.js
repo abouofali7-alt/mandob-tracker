@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const path = require('path');
 require('dotenv').config({ path: path.join(__dirname, '..', '..', '.env') });
 require('dotenv').config({ path: path.join(__dirname, '..', '..', '..', '.env') });
@@ -7,7 +8,7 @@ const bcrypt = require('bcryptjs');
 
 let db;
 
-const SCHEMA_VERSION = '2026.12.04.3';
+const SCHEMA_VERSION = '2026.12.05.1';
 
 const rawTursoUrl = process.env.TURSO_DATABASE_URL ? process.env.TURSO_DATABASE_URL.trim() : '';
 const rawTursoAuthToken = process.env.TURSO_AUTH_TOKEN ? process.env.TURSO_AUTH_TOKEN.trim() : '';
@@ -98,7 +99,7 @@ if (normalizedTursoUrl) {
     console.warn('⚠️ تحذير: السيرفر يعمل بدون TURSO_DATABASE_URL — سيتم استخدام SQLite المحلي المؤقت (server/data.db).');
   }
 
-  const dbPath = path.join(__dirname, '..', '..', 'data.db');
+  const dbPath = process.env.LOCAL_SQLITE_PATH || path.join(__dirname, '..', '..', 'data.db');
   const sqliteDb = new sqlite3.Database(dbPath);
 
   db = sqliteDb;
@@ -419,20 +420,28 @@ async function initDB() {
   // Seed default Admin & Rep if users empty
   const userCount = await db.getAsync("SELECT COUNT(*) as count FROM users");
   if (userCount.count === 0) {
-    const adminPass = await bcrypt.hash('admin123', 10);
-    const repPass = await bcrypt.hash('rep123', 10);
+    const isProd = process.env.NODE_ENV === 'production';
+    const allowDefault = process.env.ALLOW_DEFAULT_SEED === 'true' || !isProd;
+    const rawAdminPass = process.env.ADMIN_INIT_PASSWORD || (allowDefault ? 'admin123' : crypto.randomBytes(12).toString('base64url'));
+    const adminPass = await bcrypt.hash(rawAdminPass, 10);
 
     await db.runAsync(
       `INSERT INTO users (name, username, password_hash, role, phone) VALUES (?, ?, ?, ?, ?)`,
       ['المدير العام', 'admin', adminPass, 'admin', '01000000001']
     );
 
-    await db.runAsync(
-      `INSERT INTO users (name, username, password_hash, role, phone, current_lat, current_lng) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      ['أحمد المندوب', 'rep1', repPass, 'rep', '01123456789', 30.0444, 31.2357]
-    );
-
-    console.log('✅ تم إنشاء حساب الأدمن (admin / admin123) والمندوب (rep1 / rep123)');
+    if (allowDefault) {
+      const repPass = await bcrypt.hash('rep123', 10);
+      await db.runAsync(
+        `INSERT INTO users (name, username, password_hash, role, phone, current_lat, current_lng) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        ['أحمد المندوب', 'rep1', repPass, 'rep', '01123456789', 30.0444, 31.2357]
+      );
+      console.log('✅ تم إنشاء حساب الأدمن والمندوب الافتراضي لبيئة التطوير');
+    } else if (!process.env.ADMIN_INIT_PASSWORD) {
+      console.log(`🔐 تم إنشاء حساب المدير المبدئي (username: admin | one-time password: ${rawAdminPass}) — يرجى تغيير كلمة المرور فور تسجيل الدخول`);
+    } else {
+      console.log('🔐 تم إنشاء حساب المدير المبدئي (username: admin) باستخدام ADMIN_INIT_PASSWORD');
+    }
   }
 
   // Automatic migrations for item_type & order_type
@@ -1938,6 +1947,28 @@ async function initDB() {
   } catch (e) {}
   try {
     await db.runAsync("ALTER TABLE products ADD COLUMN commission_base TEXT DEFAULT 'sales';");
+  } catch (e) {}
+
+  // 7. Security Hardening Schema Additions (JWT revocation, WebAuthn challenge persistence, single-use action tokens)
+  try {
+    await db.runAsync("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE manager_action_requests ADD COLUMN consumed_at DATETIME;");
+  } catch (e) {}
+  try {
+    await db.runAsync(`
+      CREATE TABLE IF NOT EXISTS webauthn_challenges (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        challenge TEXT NOT NULL,
+        purpose TEXT NOT NULL DEFAULT 'auth',
+        expires_at DATETIME NOT NULL,
+        used_at DATETIME,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (user_id) REFERENCES users(id)
+      );
+    `);
   } catch (e) {}
 
   await db.runAsync(`

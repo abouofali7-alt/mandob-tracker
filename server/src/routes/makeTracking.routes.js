@@ -1,21 +1,47 @@
 const https = require('https');
+const crypto = require('crypto');
 const express = require('express');
 const router = express.Router();
 const { db } = require('../config/db');
-const { verifyToken, requireAdmin, JWT_SECRET } = require('../middleware/auth');
-const jwt = require('jsonwebtoken');
+const { verifyToken, requireAdmin, requireAdminOrPermission } = require('../middleware/auth');
+const { validateSafeOutboundWebhookUrl } = require('../utils/securityHelpers');
 
-function optionalVerifyToken(req, res, next) {
-  const authHeader = req.headers['authorization'];
-  if (authHeader) {
-    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : authHeader;
-    try {
-      req.user = jwt.verify(token, JWT_SECRET);
-    } catch (e) {
-      // Ignore invalid token, proceed unauthenticated
-    }
+// Simple per-user rate limiter for external geocoding queries
+const placesRateMap = new Map();
+function checkPlacesRateLimit(userId) {
+  const now = Date.now();
+  const key = String(userId);
+  const entry = placesRateMap.get(key);
+  if (!entry || now - entry.windowStart > 60000) {
+    placesRateMap.set(key, { windowStart: now, count: 1 });
+    return true;
   }
-  next();
+  if (entry.count >= 60) return false;
+  entry.count += 1;
+  return true;
+}
+
+async function resolveOrInitInboundSecret() {
+  const envSec = process.env.MAKE_INBOUND_SECRET ? process.env.MAKE_INBOUND_SECRET.trim() : '';
+  if (envSec) return envSec;
+  const row = await db.getAsync(`SELECT value FROM system_settings WHERE key = 'make_inbound_secret'`);
+  if (row && row.value && row.value.trim()) return row.value.trim();
+  const generated = crypto.randomBytes(24).toString('hex');
+  await db.runAsync(
+    `INSERT INTO system_settings (key, value, updated_at) VALUES ('make_inbound_secret', ?, CURRENT_TIMESTAMP)
+     ON CONFLICT(key) DO NOTHING`,
+    [generated]
+  );
+  const fresh = await db.getAsync(`SELECT value FROM system_settings WHERE key = 'make_inbound_secret'`);
+  return fresh?.value || generated;
+}
+
+function constantTimeMatch(provided, expected) {
+  if (!provided || !expected || typeof provided !== 'string') return false;
+  const a = Buffer.from(provided.trim());
+  const b = Buffer.from(expected.trim());
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
 }
 
 
@@ -81,42 +107,54 @@ const handleLocationIngest = async (req, res) => {
   const trip_id = body.trip_id ? parseInt(body.trip_id, 10) : null;
   const timestamp = body.timestamp || new Date().toISOString();
 
-  if (isNaN(latitude) || isNaN(longitude)) {
+  if (isNaN(latitude) || isNaN(longitude) || latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180) {
     return res.status(400).json({
       success: false,
-      message: 'إحداثيات غير صحيحة (latitude و longitude مطلوبان)'
+      message: 'إحداثيات غير صحيحة (latitude و longitude خارج النطاق المسموح)'
     });
   }
 
   try {
-    // 0. Verify that the rep user exists in database
-    const user = await db.getAsync(`SELECT id, role FROM users WHERE id = ?`, [rep_id]);
-    if (!user) {
+    // 0. Verify that the rep user exists with role = 'rep'
+    const user = await db.getAsync(`SELECT id, role FROM users WHERE id = ? AND status = 'active'`, [rep_id]);
+    if (!user || user.role !== 'rep') {
       return res.status(404).json({
         success: false,
-        message: `المندوب غير مسجل بالنظام (rep_id: ${rep_id})`
+        message: 'تعذر مطابقة بيانات المندوب النشط'
       });
     }
 
-    // 1. Update latest coordinates on rep user record
+    // 1. Resolve & authorize trip_id BEFORE mutating logs
+    let activeTripId = trip_id;
+    if (activeTripId) {
+      const targetTrip = await db.getAsync(`SELECT id, rep_id, status FROM trips WHERE id = ?`, [activeTripId]);
+      const isCoRep = targetTrip ? await db.getAsync(`SELECT 1 FROM trip_reps WHERE trip_id = ? AND rep_id = ?`, [activeTripId, rep_id]) : null;
+      if (!targetTrip || (Number(targetTrip.rep_id) !== rep_id && !isCoRep)) {
+        return res.status(403).json({ success: false, message: 'غير مصرح لك بتسجيل إحداثيات على هذه الرحلة' });
+      }
+      if (targetTrip.status !== 'in_progress') {
+        activeTripId = null;
+      }
+    } else {
+      const activeTripRow = await db.getAsync(
+        `SELECT t.id FROM trips t
+         LEFT JOIN trip_reps tr ON tr.trip_id = t.id
+         WHERE (t.rep_id = ? OR tr.rep_id = ?) AND t.status = 'in_progress'
+         ORDER BY t.id DESC LIMIT 1`,
+        [rep_id, rep_id]
+      );
+      if (activeTripRow) {
+        activeTripId = activeTripRow.id;
+      }
+    }
+
+    // 2. Update latest coordinates on rep user record
     await db.runAsync(
       `UPDATE users 
        SET current_lat = ?, current_lng = ?, last_active = CURRENT_TIMESTAMP 
        WHERE id = ?`,
       [latitude, longitude, rep_id]
     );
-
-    // 2. Resolve active trip if trip_id wasn't explicitly supplied
-    let activeTripId = trip_id;
-    if (!activeTripId) {
-      const activeTripRow = await db.getAsync(
-        `SELECT id FROM trips WHERE rep_id = ? AND status = 'in_progress' ORDER BY id DESC LIMIT 1`,
-        [rep_id]
-      );
-      if (activeTripRow) {
-        activeTripId = activeTripRow.id;
-      }
-    }
 
     // 3. Stationary jitter filter for trip logs
     let savedToTrail = false;
@@ -159,8 +197,8 @@ const handleLocationIngest = async (req, res) => {
     };
 
     if (io) {
-      io.emit('live-tracking-update', payload);
-      io.emit('rep-location-update', payload);
+      io.to('tracking:viewers').to(`user:${rep_id}`).emit('live-tracking-update', payload);
+      io.to('tracking:viewers').to(`user:${rep_id}`).emit('rep-location-update', payload);
     }
 
     return res.json({
@@ -174,8 +212,21 @@ const handleLocationIngest = async (req, res) => {
   }
 };
 
-router.post('/make-webhook', handleLocationIngest);
-router.post('/webhook', handleLocationIngest);
+const verifyInboundWebhookSecret = async (req, res, next) => {
+  try {
+    const provided = req.headers['x-webhook-secret'] || req.query?.secret || req.body?.webhook_secret || req.body?.secret;
+    const expected = await resolveOrInitInboundSecret();
+    if (!constantTimeMatch(provided, expected)) {
+      return res.status(401).json({ success: false, message: 'غير مصرح: مفتاح الـ Webhook غير صحيح أو مفقود (X-Webhook-Secret)' });
+    }
+    return next();
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'خطأ في التحقق من صلاحية الـ Webhook' });
+  }
+};
+
+router.post('/make-webhook', verifyInboundWebhookSecret, handleLocationIngest);
+router.post('/webhook', verifyInboundWebhookSecret, handleLocationIngest);
 
 // 1.1 Direct Authenticated Live Ping from Rep App/PWA
 router.post('/rep-ping', verifyToken, async (req, res) => {
@@ -189,7 +240,7 @@ router.post('/rep-ping', verifyToken, async (req, res) => {
 // 2. GET /api/tracking/live
 // Returns all reps with their latest live position and active trip status
 // --------------------------------------------------------------------------
-router.get('/live', verifyToken, async (req, res) => {
+router.get('/live', verifyToken, requireAdminOrPermission('mapbox-tracking', 'active-trips', 'work-plan'), async (req, res) => {
   try {
     const reps = await db.allAsync(`
       SELECT 
@@ -238,6 +289,15 @@ router.get('/trail/:tripId', verifyToken, async (req, res) => {
 
     if (!trip) {
       return res.status(404).json({ success: false, message: 'الرحلة غير موجودة' });
+    }
+
+    const userPerms = Array.isArray(req.user.permissions) ? req.user.permissions : [];
+    const canViewAllTrails = req.user.role === 'admin' || ['mapbox-tracking', 'active-trips', 'work-plan', 'reports'].some(p => userPerms.includes(p));
+    if (!canViewAllTrails) {
+      const coRep = await db.getAsync('SELECT 1 FROM trip_reps WHERE trip_id = ? AND rep_id = ?', [tripId, req.user.id]);
+      if (Number(trip.rep_id) !== Number(req.user.id) && !coRep) {
+        return res.status(403).json({ success: false, message: 'غير مصرح لك بعرض مسار رحلة لمندوب آخر' });
+      }
     }
 
     // 1. Fetch Store / Headquarters Location (نقطة الخروج من المقر)
@@ -343,12 +403,6 @@ router.get('/trail/:tripId', verifyToken, async (req, res) => {
         const resolved = resolveAreaCoords(s.address || s.business_name || s.customer_name);
         lat = resolved.lat;
         lng = resolved.lng;
-
-        // Persist resolved coords back to database so it's permanently stored
-        db.runAsync(
-          `UPDATE customers SET latitude = ?, longitude = ? WHERE id = ? AND (latitude IS NULL OR longitude IS NULL)`,
-          [lat, lng, s.customer_id]
-        ).catch(() => {});
       }
 
       return {
@@ -387,7 +441,10 @@ router.get('/trail/:tripId', verifyToken, async (req, res) => {
 // --------------------------------------------------------------------------
 // 4.0 Intelligent Places Search (Internal Customers/Branches + POIs + Google + OSM)
 // --------------------------------------------------------------------------
-router.get('/places-search', optionalVerifyToken, async (req, res) => {
+router.get('/places-search', verifyToken, async (req, res) => {
+  if (!checkPlacesRateLimit(req.user.id)) {
+    return res.status(429).json({ success: false, message: 'تم تجاوز الحد المسموح لطلبات البحث، يرجى الانتظار قليلاً' });
+  }
   const query = (req.query.q || '').trim();
   const limit = Math.min(parseInt(req.query.limit, 10) || 6, 12);
   const userLat = parseFloat(req.query.lat) || 30.0444;
@@ -514,19 +571,28 @@ router.get('/places-search', optionalVerifyToken, async (req, res) => {
 router.get('/config', verifyToken, async (req, res) => {
   try {
     const mapboxRow = await db.getAsync(`SELECT value FROM system_settings WHERE key = 'mapbox_access_token'`);
-    const makeRow = await db.getAsync(`SELECT value FROM system_settings WHERE key = 'make_webhook_url'`);
-    const googleRow = await db.getAsync(`SELECT value FROM system_settings WHERE key = 'google_places_api_key'`);
-
     const defaultMapboxToken = Buffer.from('cGsuZXlKMUlqb2lZV0p2ZFc5bVlXeHBOeUlzSW1FaU9pSmpiWGM0Wkd0MWEzQXhOVEZvTXpCek4zQjJOWFJ3WnpsaEluMC5qZFhsMUQyLUlFWi10dlI5XzJlRlFR', 'base64').toString('utf8');
     const resolvedMapboxToken = (mapboxRow && mapboxRow.value && mapboxRow.value.trim().startsWith('pk.'))
       ? mapboxRow.value.trim()
       : (process.env.MAPBOX_ACCESS_TOKEN || defaultMapboxToken);
 
+    if (req.user.role !== 'admin') {
+      return res.json({
+        success: true,
+        mapboxToken: resolvedMapboxToken
+      });
+    }
+
+    const makeRow = await db.getAsync(`SELECT value FROM system_settings WHERE key = 'make_webhook_url'`);
+    const googleRow = await db.getAsync(`SELECT value FROM system_settings WHERE key = 'google_places_api_key'`);
+    const inboundSecret = await resolveOrInitInboundSecret();
+
     res.json({
       success: true,
       mapboxToken: resolvedMapboxToken,
       makeWebhookUrl: makeRow && makeRow.value ? makeRow.value.trim() : (process.env.MAKE_WEBHOOK_URL || ''),
-      googlePlacesKey: googleRow && googleRow.value ? googleRow.value.trim() : (process.env.GOOGLE_PLACES_API_KEY || '')
+      googlePlacesKey: googleRow && googleRow.value ? googleRow.value.trim() : (process.env.GOOGLE_PLACES_API_KEY || ''),
+      inboundWebhookSecret: inboundSecret
     });
   } catch (err) {
     console.error('Error fetching tracking config:', err);
@@ -538,6 +604,13 @@ router.post('/config', verifyToken, requireAdmin, async (req, res) => {
   const { mapboxToken, makeWebhookUrl, googlePlacesKey } = req.body;
 
   try {
+    if (makeWebhookUrl !== undefined && typeof makeWebhookUrl === 'string' && makeWebhookUrl.trim()) {
+      const check = await validateSafeOutboundWebhookUrl(makeWebhookUrl);
+      if (!check.valid) {
+        return res.status(400).json({ success: false, message: check.error });
+      }
+    }
+
     if (mapboxToken !== undefined) {
       await db.runAsync(`
         INSERT INTO system_settings (key, value, updated_at) 
@@ -618,7 +691,7 @@ router.get('/store-settings', verifyToken, async (req, res) => {
   }
 });
 
-router.post('/store-settings', verifyToken, async (req, res) => {
+router.post('/store-settings', verifyToken, requireAdminOrPermission('settings'), async (req, res) => {
   const {
     name, phone, address, lat, lng, notes,
     default_invoice_printer, default_barcode_printer,
@@ -626,18 +699,12 @@ router.post('/store-settings', verifyToken, async (req, res) => {
     system_font, system_theme
   } = req.body;
 
-  // If modifying store configuration (other than purely personal/UI theme & font), require admin
-  const isOnlyThemeOrFont = Object.keys(req.body).every(k => k === 'system_theme' || k === 'system_font');
-  if (!isOnlyThemeOrFont && req.user?.role !== 'admin') {
-    return res.status(403).json({ success: false, message: 'غير مصرح: تعديل إعدادات المقر يتطلب صلاحيات المدير' });
-  }
-
   const entries = [
     { key: 'store_name', val: name },
     { key: 'store_phone', val: phone },
     { key: 'store_address', val: address },
-    { key: 'store_lat', val: lat != null ? String(lat) : '' },
-    { key: 'store_lng', val: lng != null ? String(lng) : '' },
+    { key: 'store_lat', val: lat !== undefined ? (lat !== null ? String(lat) : '') : undefined },
+    { key: 'store_lng', val: lng !== undefined ? (lng !== null ? String(lng) : '') : undefined },
     { key: 'store_notes', val: notes },
     { key: 'default_invoice_printer', val: default_invoice_printer },
     { key: 'default_barcode_printer', val: default_barcode_printer },
@@ -673,7 +740,7 @@ router.post('/store-settings', verifyToken, async (req, res) => {
 // 5. POST /api/tracking/send-to-make
 // Proxies test pings or real coordinates to the configured Make.com Webhook URL
 // --------------------------------------------------------------------------
-router.post('/send-to-make', verifyToken, async (req, res) => {
+router.post('/send-to-make', verifyToken, requireAdmin, async (req, res) => {
   const payload = req.body;
 
   try {
@@ -687,25 +754,28 @@ router.post('/send-to-make', verifyToken, async (req, res) => {
       });
     }
 
-    const response = await fetch(webhookUrl, {
+    const ssrfCheck = await validateSafeOutboundWebhookUrl(webhookUrl);
+    if (!ssrfCheck.valid) {
+      return res.status(400).json({ success: false, message: ssrfCheck.error });
+    }
+
+    const response = await fetch(ssrfCheck.url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      redirect: 'error',
       body: JSON.stringify(payload)
     });
-
-    const responseText = await response.text();
 
     res.json({
       success: true,
       status: response.status,
-      message: `تم إرسال الإشعار لـ Make بنجاح (HTTP ${response.status})`,
-      makeResponse: responseText
+      message: `تم إرسال الإشعار لـ Make بنجاح (HTTP ${response.status})`
     });
   } catch (err) {
     console.error('Error sending to Make webhook:', err);
     res.status(500).json({
       success: false,
-      message: `تعذر الاتصال بـ Make Webhook: ${err.message}`
+      message: 'تعذر الاتصال بـ Make Webhook'
     });
   }
 });

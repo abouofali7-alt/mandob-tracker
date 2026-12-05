@@ -8,6 +8,7 @@ import { api, socket } from '../../services/api';
 import Modal from '../../components/Modal';
 import QRScannerModal from '../../components/QRScannerModal';
 import { useDebounce } from '../../hooks/useDebounce';
+import { escapeHtml } from '../../utils/htmlSanitizer';
 
 export default function PurchaseReturnsPage() {
   const [purchaseReturns, setPurchaseReturns] = useState([]);
@@ -244,13 +245,13 @@ export default function PurchaseReturnsPage() {
       <tr>
         <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; text-align: center;">${idx + 1}</td>
         <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold;">
-          ${it.product_name}
-          ${it.serial_numbers && it.serial_numbers.length ? `<br><small style="color: #4338ca; font-family: monospace;">سيريال: ${it.serial_numbers.join(', ')}</small>` : ''}
+          ${escapeHtml(it.product_name)}
+          ${it.serial_numbers && it.serial_numbers.length ? `<br><small style="color: #4338ca; font-family: monospace;">سيريال: ${it.serial_numbers.map(escapeHtml).join(', ')}</small>` : ''}
         </td>
         <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; text-align: center;">
           ${it.warehouse === 'side' ? 'المخزن الجانبي' : 'المقر الرئيسي'}
         </td>
-        <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; text-align: center;">${it.quantity}</td>
+        <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; text-align: center;">${Number(it.quantity || 0)}</td>
         <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; text-align: center; font-family: monospace;">${Number(it.unit_cost).toFixed(2)} ج.م</td>
         <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; text-align: left; font-weight: bold; font-family: monospace;">${(Number(it.quantity) * Number(it.unit_cost)).toFixed(2)} ج.م</td>
       </tr>
@@ -261,7 +262,7 @@ export default function PurchaseReturnsPage() {
       <html dir="rtl" lang="ar">
       <head>
         <meta charset="utf-8">
-        <title>إشعار مرتجع مشتريات للمورد - ${ret.return_number}</title>
+        <title>إشعار مرتجع مشتريات للمورد - ${escapeHtml(ret.return_number)}</title>
         <style>
           body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; margin: 0; padding: 20px; color: #1e293b; }
           .receipt { max-width: 650px; margin: 0 auto; border: 1px solid #cbd5e1; border-radius: 12px; padding: 24px; }
@@ -278,15 +279,15 @@ export default function PurchaseReturnsPage() {
         <div class="receipt">
           <div class="header">
             <h2>إشعار مرتجع مشتريات (إرجاع لمورد)</h2>
-            <div style="font-size: 12px; color: #64748b;">رقم الإشعار: <b>${ret.return_number}</b></div>
-            <div style="font-size: 11px; color: #94a3b8;">تاريخ العملية: ${new Date(ret.created_at).toLocaleString('ar-EG')}</div>
+            <div style="font-size: 12px; color: #64748b;">رقم الإشعار: <b>${escapeHtml(ret.return_number)}</b></div>
+            <div style="font-size: 11px; color: #94a3b8;">تاريخ العملية: ${escapeHtml(new Date(ret.created_at).toLocaleString('ar-EG'))}</div>
           </div>
 
           <div class="info-grid">
-            <div><b>المورد المسترجع إليه:</b> ${ret.supplier_name || 'غير محدد'}</div>
-            <div><b>هاتف المورد:</b> ${ret.supplier_phone || '-'}</div>
+            <div><b>المورد المسترجع إليه:</b> ${escapeHtml(ret.supplier_name || 'غير محدد')}</div>
+            <div><b>هاتف المورد:</b> ${escapeHtml(ret.supplier_phone || '-')}</div>
             <div><b>طريقة التسوية:</b> ${ret.refund_method === 'balance_deduction' ? 'خصم وتخفيض من رصيد المورد' : 'استرداد نقدي للخزينة'}</div>
-            <div><b>مسجل العملية:</b> ${ret.created_by_name || 'الإدارة'}</div>
+            <div><b>مسجل العملية:</b> ${escapeHtml(ret.created_by_name || 'الإدارة')}</div>
           </div>
 
           <table>
@@ -310,7 +311,7 @@ export default function PurchaseReturnsPage() {
               <span>إجمالي قيمة المرتجع المسترد:</span>
               <span style="font-family: monospace;">${Number(ret.total_amount).toFixed(2)} ج.م</span>
             </div>
-            ${ret.notes ? `<div style="font-size: 11px; color: #64748b; margin-top: 4px;"><b>سبب/ملاحظات المرتجع:</b> ${ret.notes}</div>` : ''}
+            ${ret.notes ? `<div style="font-size: 11px; color: #64748b; margin-top: 4px;"><b>سبب/ملاحظات المرتجع:</b> ${escapeHtml(ret.notes)}</div>` : ''}
           </div>
 
           <div class="footer">

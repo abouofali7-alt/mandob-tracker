@@ -2,6 +2,7 @@
  * Customer Account Statement Printer & PDF Generator
  * Handles professional A4 printing, PDF saving, and Excel/CSV exporting for customer ledger statements.
  */
+import { escapeHtml, csvSafeCell } from './htmlSanitizer';
 
 export function printCustomerStatementDocument({
   customer,
@@ -343,18 +344,18 @@ export function printCustomerStatementDocument({
         <table class="header-table">
           <tr>
             <td style="width: 35%;">
-              <div class="store-brand">${storeName}</div>
-              ${storePhone ? `<div class="store-sub">هاتف: ${storePhone}</div>` : ''}
-              ${storeAddress ? `<div class="store-sub">العنوان: ${storeAddress}</div>` : ''}
-              ${commercialRecord ? `<div class="store-sub">س.ت / ب.ض: ${commercialRecord}</div>` : ''}
+              <div class="store-brand">${escapeHtml(storeName)}</div>
+              ${storePhone ? `<div class="store-sub">هاتف: ${escapeHtml(storePhone)}</div>` : ''}
+              ${storeAddress ? `<div class="store-sub">العنوان: ${escapeHtml(storeAddress)}</div>` : ''}
+              ${commercialRecord ? `<div class="store-sub">س.ت / ب.ض: ${escapeHtml(commercialRecord)}</div>` : ''}
             </td>
             <td style="width: 38%;" class="doc-title-box">
               <div class="doc-title">كشف حساب عميل تفصيلي</div>
-              <div class="doc-period">${periodStr}</div>
+              <div class="doc-period">${escapeHtml(periodStr)}</div>
             </td>
             <td style="width: 27%;" class="header-meta">
-              <div><strong>تاريخ الإصدار:</strong> ${dateStr}</div>
-              <div><strong>كود العميل:</strong> #${customer.id}</div>
+              <div><strong>تاريخ الإصدار:</strong> ${escapeHtml(dateStr)}</div>
+              <div><strong>كود العميل:</strong> #${escapeHtml(customer.id)}</div>
               <div><strong>الحالة:</strong> ${customer.status === 'inactive' ? 'غير نشط' : 'نشط'}</div>
             </td>
           </tr>
@@ -364,15 +365,15 @@ export function printCustomerStatementDocument({
         <table class="info-grid">
           <tr>
             <td class="info-label">اسم العميل / المحل:</td>
-            <td class="info-val">${custName}</td>
+            <td class="info-val">${escapeHtml(custName)}</td>
             <td class="info-label">أرقام التواصل:</td>
-            <td class="info-val" style="font-family: monospace;">${allPhones || 'غير مسجل'}</td>
+            <td class="info-val" style="font-family: monospace;">${escapeHtml(allPhones) || 'غير مسجل'}</td>
           </tr>
           <tr>
             <td class="info-label">العنوان الجغرافي:</td>
-            <td class="info-val">${customer.address || 'غير محدد'} ${customer.location_basket ? `(سلة: ${customer.location_basket})` : ''}</td>
+            <td class="info-val">${escapeHtml(customer.address) || 'غير محدد'} ${customer.location_basket ? `(سلة: ${escapeHtml(customer.location_basket)})` : ''}</td>
             <td class="info-label">إجمالي الفواتير:</td>
-            <td class="info-val">${customer.invoices_count || 0} فاتورة (بقيمة: ${Number(customer.total_invoices_amount || 0).toLocaleString('ar-EG')} ج.م)</td>
+            <td class="info-val">${Number(customer.invoices_count || 0)} فاتورة (بقيمة: ${Number(customer.total_invoices_amount || 0).toLocaleString('ar-EG')} ج.م)</td>
           </tr>
         </table>
 
@@ -416,7 +417,7 @@ export function printCustomerStatementDocument({
             ${openingBalance !== 0 ? `
               <tr style="background: #f1f5f9; font-weight: bold;">
                 <td class="text-center">-</td>
-                <td class="text-center">${dateRange?.startDate || '-'}</td>
+                <td class="text-center">${escapeHtml(dateRange?.startDate || '-')}</td>
                 <td class="text-center"><span class="tag-badge" style="background:#e2e8f0; color:#334155;">رصيد سابق</span></td>
                 <td class="text-center">-</td>
                 <td>الرصيد الافتتاحي السابق حتى تاريخ بداية الفترة</td>
@@ -440,18 +441,22 @@ export function printCustomerStatementDocument({
               // Items summary string if available
               let itemsDesc = '';
               if (tx.items && tx.items.length > 0) {
-                const preview = tx.items.map(it => `${it.product_name || 'صنف'} (${it.quantity})`).slice(0, 3).join('، ');
+                const preview = tx.items.map(it => `${escapeHtml(it.product_name || 'صنف')} (${Number(it.quantity)})`).slice(0, 3).join('، ');
                 itemsDesc = `<div style="font-size: 8px; color: #64748b; margin-top: 2px;">الأصناف: ${preview}${tx.items.length > 3 ? '...' : ''}</div>`;
               }
+
+              const descText = escapeHtml(
+                tx.notes || (tx.type === 'invoice' ? `مبيعات للعميل بواسطة: ${tx.user_name || 'الإدارة'}` : `تحصيل دفعة نقدية بواسطة: ${tx.user_name || 'الإدارة'}`)
+              );
 
               return `
                 <tr>
                   <td class="text-center">${idx + 1}</td>
-                  <td class="text-center font-mono">${dateText}</td>
+                  <td class="text-center font-mono">${escapeHtml(dateText)}</td>
                   <td class="text-center"><span class="tag-badge ${badgeClass}">${typeName}</span></td>
-                  <td class="text-center font-mono font-bold">${tx.ref || '-'}</td>
+                  <td class="text-center font-mono font-bold">${escapeHtml(tx.ref || '-')}</td>
                   <td>
-                    <div>${tx.notes || (tx.type === 'invoice' ? `مبيعات للعميل بواسطة: ${tx.user_name || 'الإدارة'}` : `تحصيل دفعة نقدية بواسطة: ${tx.user_name || 'الإدارة'}`)}</div>
+                    <div>${descText}</div>
                     ${itemsDesc}
                   </td>
                   <td class="text-center debit-val">${tx.debit > 0 ? Number(tx.debit).toLocaleString('ar-EG') : '-'}</td>
@@ -565,8 +570,8 @@ export function exportCustomerLedgerToCsv({ customer, transactions = [], summary
   rows.push([]);
   rows.push(['الإجمالي العام', '', '', '', '', '', totalDebit, totalCredit, closingBalance]);
 
-  // Convert to CSV with UTF-8 BOM
-  const csvContent = '\uFEFF' + rows.map(r => r.map(cell => `"${String(cell !== undefined && cell !== null ? cell : '').replace(/"/g, '""')}"`).join(',')).join('\r\n');
+  // Convert to CSV with UTF-8 BOM + Formula Injection Defense
+  const csvContent = '\uFEFF' + rows.map(r => r.map(csvSafeCell).join(',')).join('\r\n');
   const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
@@ -660,7 +665,7 @@ export function exportCustomersListToCsv(customers = []) {
     ]);
   });
 
-  const csvContent = '\uFEFF' + rows.map(r => r.map(cell => `"${String(cell !== undefined && cell !== null ? cell : '').replace(/"/g, '""')}"`).join(',')).join('\r\n');
+  const csvContent = '\uFEFF' + rows.map(r => r.map(csvSafeCell).join(',')).join('\r\n');
   const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');

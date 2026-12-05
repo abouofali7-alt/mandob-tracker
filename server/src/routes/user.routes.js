@@ -2,7 +2,8 @@ const express = require('express');
 const router = express.Router();
 const bcrypt = require('bcryptjs');
 const { db } = require('../config/db');
-const { verifyToken, requireAdmin } = require('../middleware/auth');
+const { verifyToken, requireAdmin, requireAdminOrPermission } = require('../middleware/auth');
+const { isValidRasterImageDataUrl } = require('../utils/securityHelpers');
 const {
   addDays,
   getCairoTimeData,
@@ -107,6 +108,9 @@ router.post('/reps', verifyToken, requireAdmin, async (req, res) => {
 
   if (!name || !username || !password) {
     return res.status(400).json({ success: false, message: 'الاسم واسم المستخدم وكلمة المرور مطلوبة' });
+  }
+  if (!isValidRasterImageDataUrl(face_photo)) {
+    return res.status(400).json({ success: false, message: 'صيغة صورة الوجه غير صالحة أو حجمها يتجاوز الحد المسموح (PNG/JPEG/WEBP حتى 5MB)' });
   }
 
   try {
@@ -219,17 +223,20 @@ router.put('/reps/:id', verifyToken, requireAdmin, async (req, res) => {
       await db.runAsync(
         `UPDATE users 
          SET name = ?, username = ?, phone = ?, password_hash = ?, status = ?, employee_id = ?,
-             employment_type = ?, default_commission_type = ?, default_commission_value = ?
+             employment_type = ?, default_commission_type = ?, default_commission_value = ?,
+             token_version = COALESCE(token_version, 1) + 1
          WHERE id = ? AND role = 'rep'`,
         [name.trim(), finalUsername, phone ? phone.trim() : '', passwordHash, status || 'active', finalEmpId, finalEmploymentType, finalCommType, finalCommValue, repId]
       );
     } else {
+      const shouldRevoke = (status && status !== existingRep.status);
       await db.runAsync(
         `UPDATE users 
          SET name = ?, username = ?, phone = ?, status = ?, employee_id = ?,
-             employment_type = ?, default_commission_type = ?, default_commission_value = ?
+             employment_type = ?, default_commission_type = ?, default_commission_value = ?,
+             token_version = COALESCE(token_version, 1) + ?
          WHERE id = ? AND role = 'rep'`,
-        [name.trim(), finalUsername, phone ? phone.trim() : '', status || 'active', finalEmpId, finalEmploymentType, finalCommType, finalCommValue, repId]
+        [name.trim(), finalUsername, phone ? phone.trim() : '', status || 'active', finalEmpId, finalEmploymentType, finalCommType, finalCommValue, shouldRevoke ? 1 : 0, repId]
       );
     }
 
@@ -252,7 +259,7 @@ router.delete('/reps/:id', verifyToken, requireAdmin, async (req, res) => {
       return res.status(400).json({ success: false, message: 'لا يمكن حذف المندوب أثناء وجود رحلة جارية' });
     }
 
-    await db.runAsync(`UPDATE users SET status = 'inactive' WHERE id = ?`, [repId]);
+    await db.runAsync(`UPDATE users SET status = 'inactive', token_version = COALESCE(token_version, 1) + 1 WHERE id = ?`, [repId]);
     res.json({ success: true, message: 'تم تعطيل حساب المندوب بنجاح' });
   } catch (err) {
     res.status(500).json({ success: false, message: 'خطأ في حذف المندوب' });
@@ -310,6 +317,9 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
 
   if (!name || !username || !password) {
     return res.status(400).json({ success: false, message: 'الاسم واسم المستخدم وكلمة المرور مطلوبة' });
+  }
+  if (!isValidRasterImageDataUrl(face_photo)) {
+    return res.status(400).json({ success: false, message: 'صيغة صورة الوجه غير صالحة أو حجمها يتجاوز الحد المسموح (PNG/JPEG/WEBP حتى 5MB)' });
   }
 
   try {
@@ -481,13 +491,18 @@ router.put('/:id', verifyToken, requireAdmin, async (req, res) => {
       return res.status(400).json({ success: false, message: 'لا يمكن أن يكون موعد الحضور مطابقاً تماماً لموعد الانصراف' });
     }
 
+    if (face_photo !== undefined && !isValidRasterImageDataUrl(face_photo)) {
+      return res.status(400).json({ success: false, message: 'صيغة صورة الوجه غير صالحة أو حجمها يتجاوز الحد المسموح (PNG/JPEG/WEBP حتى 5MB)' });
+    }
+
     if (password && password.trim().length > 0) {
       const passwordHash = await bcrypt.hash(password.trim(), 10);
       await db.runAsync(`
         UPDATE users 
         SET name = ?, username = ?, phone = ?, job_title = ?, role = ?, permissions = ?, status = ?, 
             employee_id = ?, sales_department = ?, face_photo = ?, fingerprint_credential = ?,
-            work_start_time = ?, work_end_time = ?, password_hash = ?
+            work_start_time = ?, work_end_time = ?, password_hash = ?,
+            token_version = COALESCE(token_version, 1) + 1
         WHERE id = ?
       `, [
         newName, newUsername, newPhone, newJob, newRole, newPerms, newStatus, 
@@ -495,16 +510,18 @@ router.put('/:id', verifyToken, requireAdmin, async (req, res) => {
         finalStartTime, finalEndTime, passwordHash, userId
       ]);
     } else {
+      const securityChanged = (newRole !== existing.role || newStatus !== existing.status || newPerms !== (existing.permissions || '[]'));
       await db.runAsync(`
         UPDATE users 
         SET name = ?, username = ?, phone = ?, job_title = ?, role = ?, permissions = ?, status = ?, 
             employee_id = ?, sales_department = ?, face_photo = ?, fingerprint_credential = ?,
-            work_start_time = ?, work_end_time = ?
+            work_start_time = ?, work_end_time = ?,
+            token_version = COALESCE(token_version, 1) + ?
         WHERE id = ?
       `, [
         newName, newUsername, newPhone, newJob, newRole, newPerms, newStatus, 
         finalEmpId, finalSalesDept, finalFacePhoto, finalFingerprint,
-        finalStartTime, finalEndTime, userId
+        finalStartTime, finalEndTime, securityChanged ? 1 : 0, userId
       ]);
     }
 
@@ -548,7 +565,7 @@ router.delete('/:id', verifyToken, requireAdmin, async (req, res) => {
     const linkedTrips = await db.getAsync('SELECT COUNT(*) as count FROM trips WHERE rep_id = ?', [userId]);
 
     if ((linkedInvoices?.count || 0) > 0 || (linkedTrips?.count || 0) > 0) {
-      await db.runAsync("UPDATE users SET status = 'inactive' WHERE id = ?", [userId]);
+      await db.runAsync("UPDATE users SET status = 'inactive', token_version = COALESCE(token_version, 1) + 1 WHERE id = ?", [userId]);
       return res.json({ success: true, message: 'تم تعطيل الحساب بنجاح نظراً لوجود معاملات سابقة مرتبطة به' });
     } else {
       await db.runAsync('DELETE FROM users WHERE id = ?', [userId]);

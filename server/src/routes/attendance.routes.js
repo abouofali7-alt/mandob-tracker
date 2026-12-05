@@ -13,6 +13,7 @@ const {
   getAttendanceSettings,
   resolveEffectiveShift
 } = require('../utils/shiftTime');
+const { isValidRasterImageDataUrl } = require('../utils/securityHelpers');
 
 const getLocalTimeData = getCairoTimeData;
 
@@ -240,28 +241,33 @@ router.post('/clock-in', verifyToken, async (req, res) => {
       return res.status(404).json({ success: false, message: 'المستخدم غير موجود' });
     }
 
-    if (credential && (!user.fingerprint_credential || user.fingerprint_credential !== credential)) {
-      await db.runAsync('UPDATE users SET fingerprint_credential = ? WHERE id = ?', [credential, userId]);
-      if (user.employee_id) {
-        await db.runAsync('UPDATE users SET fingerprint_credential = ? WHERE employee_id = ?', [credential, user.employee_id]);
+    if (!isValidRasterImageDataUrl(photo, { allowEmpty: user.role === 'admin' })) {
+      return res.status(400).json({
+        success: false,
+        message: 'صورة شخصية حية بصيغة صالحة (PNG/JPEG/WEBP وبحد أقصى 5MB) مطلوبة لتأكيد الحضور.'
+      });
+    }
+
+    if (user.role !== 'admin' && user.fingerprint_credential) {
+      const enrolledRow = credential ? await db.getAsync(
+        `SELECT id FROM user_biometrics WHERE credential_id = ? AND (user_id = ? OR user_id IN (SELECT id FROM users WHERE employee_id = ? AND employee_id IS NOT NULL))`,
+        [credential, userId, user.employee_id || 0]
+      ) : null;
+      if (!credential || (user.fingerprint_credential !== credential && !enrolledRow)) {
+        return res.status(403).json({
+          success: false,
+          message: 'بصمة الجهاز غير مطابقة للبصمة المسجلة لهذا الحساب.'
+        });
       }
+    } else if (credential && !user.fingerprint_credential) {
+      await db.runAsync('UPDATE users SET fingerprint_credential = ? WHERE id = ?', [credential, userId]);
       try {
         await db.runAsync(`
           INSERT INTO user_biometrics (user_id, credential_id, public_key, biometric_type, device_name)
-          VALUES (?, ?, '', 'platform', 'تسجيل حضور تلقائي')
+          VALUES (?, ?, '', 'platform', 'تسجيل حضور أولي')
           ON CONFLICT(credential_id) DO NOTHING
         `, [userId, credential]);
       } catch (e) {}
-    }
-
-    // Two-step verification requirement: live front camera selfie is mandatory after fingerprint
-    if (user.role !== 'admin') {
-      if (!photo || typeof photo !== 'string' || !photo.startsWith('data:image/')) {
-        return res.status(400).json({
-          success: false,
-          message: 'صورة شخصية حية ومباشرة من الكاميرا مطلوبة لتأكيد تسجيل الحضور بعد البصمة.'
-        });
-      }
     }
 
     // Check if on approved leave today
@@ -472,28 +478,33 @@ router.post('/clock-out', verifyToken, async (req, res) => {
       return res.status(404).json({ success: false, message: 'المستخدم غير موجود' });
     }
 
-    if (credential && (!user.fingerprint_credential || user.fingerprint_credential !== credential)) {
-      await db.runAsync('UPDATE users SET fingerprint_credential = ? WHERE id = ?', [credential, userId]);
-      if (user.employee_id) {
-        await db.runAsync('UPDATE users SET fingerprint_credential = ? WHERE employee_id = ?', [credential, user.employee_id]);
+    if (!isValidRasterImageDataUrl(photo, { allowEmpty: user.role === 'admin' })) {
+      return res.status(400).json({
+        success: false,
+        message: 'صورة شخصية حية بصيغة صالحة (PNG/JPEG/WEBP وبحد أقصى 5MB) مطلوبة لتأكيد الانصراف.'
+      });
+    }
+
+    if (user.role !== 'admin' && user.fingerprint_credential) {
+      const enrolledRow = credential ? await db.getAsync(
+        `SELECT id FROM user_biometrics WHERE credential_id = ? AND (user_id = ? OR user_id IN (SELECT id FROM users WHERE employee_id = ? AND employee_id IS NOT NULL))`,
+        [credential, userId, user.employee_id || 0]
+      ) : null;
+      if (!credential || (user.fingerprint_credential !== credential && !enrolledRow)) {
+        return res.status(403).json({
+          success: false,
+          message: 'بصمة الجهاز غير مطابقة للبصمة المسجلة لهذا الحساب.'
+        });
       }
+    } else if (credential && !user.fingerprint_credential) {
+      await db.runAsync('UPDATE users SET fingerprint_credential = ? WHERE id = ?', [credential, userId]);
       try {
         await db.runAsync(`
           INSERT INTO user_biometrics (user_id, credential_id, public_key, biometric_type, device_name)
-          VALUES (?, ?, '', 'platform', 'تسجيل انصراف تلقائي')
+          VALUES (?, ?, '', 'platform', 'تسجيل انصراف أولي')
           ON CONFLICT(credential_id) DO NOTHING
         `, [userId, credential]);
       } catch (e) {}
-    }
-
-    // Two-step verification requirement: live front camera selfie is mandatory after fingerprint
-    if (user.role !== 'admin') {
-      if (!photo || typeof photo !== 'string' || !photo.startsWith('data:image/')) {
-        return res.status(400).json({
-          success: false,
-          message: 'صورة شخصية حية ومباشرة من الكاميرا مطلوبة لتأكيد تسجيل الانصراف بعد البصمة.'
-        });
-      }
     }
 
     const emp = await getOrCreateEmployeeForUser(user);
@@ -545,13 +556,13 @@ router.post('/clock-out', verifyToken, async (req, res) => {
     if (user.role !== 'admin') {
       const actionToken = req.headers['x-action-token'] || req.body?.action_token || req.query?.action_token;
       let approvedClockOutReq = null;
-      if (actionToken) {
+      if (actionToken && typeof actionToken === 'string') {
         approvedClockOutReq = await db.getAsync(
           `SELECT * FROM manager_action_requests
-           WHERE token = ? AND user_id = ? AND action_type = 'clock_out' AND status = 'approved'
+           WHERE token = ? AND user_id = ? AND action_type = 'clock_out' AND status = 'approved' AND consumed_at IS NULL
              AND datetime(resolved_at, '+30 minutes') >= datetime('now')
            ORDER BY id DESC LIMIT 1`,
-          [actionToken, userId]
+          [actionToken.trim(), userId]
         );
       }
       if (!approvedClockOutReq) {
@@ -559,6 +570,18 @@ router.post('/clock-out', verifyToken, async (req, res) => {
           success: false,
           require_manager_approval: true,
           message: 'يتطلب تسجيل الانصراف موافقة مسبقة من المدير العام أولاً، حتى في موعد الانصراف الرسمي.'
+        });
+      }
+      const consumedClockOut = await db.runAsync(
+        `UPDATE manager_action_requests SET status = 'used', consumed_at = CURRENT_TIMESTAMP
+         WHERE id = ? AND status = 'approved' AND consumed_at IS NULL`,
+        [approvedClockOutReq.id]
+      );
+      if ((consumedClockOut?.changes || 0) !== 1) {
+        return res.status(403).json({
+          success: false,
+          require_manager_approval: true,
+          message: 'تم استخدام إذن الانصراف مسبقاً، يرجى طلب موافقة جديدة.'
         });
       }
     }
@@ -984,7 +1007,14 @@ router.post('/biometrics/challenge', verifyToken, async (req, res) => {
   try {
     const userId = req.user.id;
     const challenge = crypto.randomBytes(32).toString('base64url');
-    
+    const purpose = req.body?.purpose === 'register' ? 'register' : 'auth';
+
+    await db.runAsync(
+      `INSERT INTO webauthn_challenges (user_id, challenge, purpose, expires_at)
+       VALUES (?, ?, ?, datetime('now', '+5 minutes'))`,
+      [userId, challenge, purpose]
+    );
+
     const existing = await db.allAsync('SELECT credential_id, biometric_type, device_name, created_at FROM user_biometrics WHERE user_id = ?', [userId]);
 
     res.json({
@@ -1010,6 +1040,25 @@ router.post('/biometrics/register', verifyToken, async (req, res) => {
     if (!credential_id && !face_photo) {
       return res.status(400).json({ success: false, message: 'معرف البصمة أو صورة الوجه مطلوبة' });
     }
+    if (face_photo && !isValidRasterImageDataUrl(face_photo)) {
+      return res.status(400).json({ success: false, message: 'صيغة صورة الوجه غير صالحة أو تتجاوز الحد المسموح (PNG/JPEG/WEBP حتى 5MB)' });
+    }
+
+    const currentUser = await db.getAsync('SELECT role, employee_id, fingerprint_credential, face_photo FROM users WHERE id = ?', [userId]);
+    const isAdmin = currentUser?.role === 'admin' || req.user.role === 'admin';
+
+    if (!isAdmin && credential_id && currentUser?.fingerprint_credential && currentUser.fingerprint_credential !== credential_id) {
+      return res.status(403).json({
+        success: false,
+        message: 'لا يمكن استبدال بصمة الجهاز المسجلة مسبقاً إلا من خلال الإدارة'
+      });
+    }
+    if (!isAdmin && face_photo && currentUser?.face_photo) {
+      return res.status(403).json({
+        success: false,
+        message: 'بصمة الوجه مسجلة مسبقاً، يرجى مراجعة المدير لتحديثها'
+      });
+    }
 
     if (credential_id) {
       await db.runAsync(`
@@ -1021,17 +1070,16 @@ router.post('/biometrics/register', verifyToken, async (req, res) => {
       await db.runAsync('UPDATE users SET fingerprint_credential = ? WHERE id = ?', [credential_id, userId]);
     }
 
-    if (face_photo && typeof face_photo === 'string' && face_photo.startsWith('data:image/')) {
+    if (face_photo) {
       await db.runAsync('UPDATE users SET face_photo = ? WHERE id = ?', [face_photo, userId]);
     }
 
-    const u = await db.getAsync('SELECT employee_id FROM users WHERE id = ?', [userId]);
-    if (u?.employee_id) {
+    if (isAdmin && currentUser?.employee_id) {
       if (credential_id) {
-        await db.runAsync('UPDATE users SET fingerprint_credential = ? WHERE employee_id = ?', [credential_id, u.employee_id]);
+        await db.runAsync('UPDATE users SET fingerprint_credential = ? WHERE employee_id = ?', [credential_id, currentUser.employee_id]);
       }
-      if (face_photo && typeof face_photo === 'string' && face_photo.startsWith('data:image/')) {
-        await db.runAsync('UPDATE users SET face_photo = ? WHERE employee_id = ?', [face_photo, u.employee_id]);
+      if (face_photo) {
+        await db.runAsync('UPDATE users SET face_photo = ? WHERE employee_id = ?', [face_photo, currentUser.employee_id]);
       }
     }
 
@@ -1045,20 +1093,27 @@ router.post('/biometrics/register', verifyToken, async (req, res) => {
   }
 });
 
-// Register or Update Face Photo directly by the user from their phone
+// Register or Update Face Photo directly by the user from their phone (first-time self-enroll or admin only overwrite)
 router.post('/biometrics/register-face', verifyToken, async (req, res) => {
   try {
     const userId = req.user.id;
     const { photo } = req.body;
 
-    if (!photo || typeof photo !== 'string' || !photo.startsWith('data:image/')) {
-      return res.status(400).json({ success: false, message: 'صورة الوجه المباشرة مطلوبة بصيغة صحيحة' });
+    if (!isValidRasterImageDataUrl(photo, { allowEmpty: false })) {
+      return res.status(400).json({ success: false, message: 'صورة الوجه المباشرة مطلوبة بصيغة صحيحة (PNG/JPEG/WEBP حتى 5MB)' });
+    }
+
+    const u = await db.getAsync('SELECT role, employee_id, face_photo FROM users WHERE id = ?', [userId]);
+    if (req.user.role !== 'admin' && u?.face_photo) {
+      return res.status(403).json({
+        success: false,
+        message: 'صورة الوجه مسجلة مسبقاً، يتطلب تغييرها تدخل المدير'
+      });
     }
 
     await db.runAsync('UPDATE users SET face_photo = ? WHERE id = ?', [photo, userId]);
 
-    const u = await db.getAsync('SELECT employee_id FROM users WHERE id = ?', [userId]);
-    if (u?.employee_id) {
+    if (req.user.role === 'admin' && u?.employee_id) {
       await db.runAsync('UPDATE users SET face_photo = ? WHERE employee_id = ?', [photo, u.employee_id]);
     }
 

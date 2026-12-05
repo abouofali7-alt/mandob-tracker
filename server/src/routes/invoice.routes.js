@@ -1,7 +1,8 @@
 const express = require('express');
 const router = express.Router();
 const { db } = require('../config/db');
-const { verifyToken, requireAdminOrActionToken } = require('../middleware/auth');
+const { verifyToken, requireAdminOrPermission, requireScopedActionToken } = require('../middleware/auth');
+const requireInvoiceEditAction = requireScopedActionToken({ actionTypes: ['edit'], resourceNames: ['فاتورة / حركة مالية', 'invoice'] });
 const { checkAndTriggerCustomerMilestone } = require('../utils/milestoneHelper');
 const { computeProductLineCommission } = require('../utils/productCommission');
 
@@ -282,6 +283,7 @@ router.post('/', verifyToken, async (req, res) => {
 
     // 2. Validate custody & fetch official fixed prices (PRICES ARE READ-ONLY & BACKEND CONTROLLED!)
     let itemsTotal = 0;
+    let itemsDiscountSum = 0;
     const validatedItems = [];
 
     if (items && Array.isArray(items)) {
@@ -289,7 +291,9 @@ router.post('/', verifyToken, async (req, res) => {
         const pId = Number(item.product_id);
         const qty = Number(item.quantity);
 
-        if (qty <= 0) continue;
+        if (!Number.isInteger(qty) || qty <= 0) {
+          return res.status(400).json({ success: false, message: 'الكمية المباعة يجب أن تكون عدداً صحيحاً أكبر من الصفر' });
+        }
 
         // Check official product price from database (PREVENTS ANY PRICE TAMPERING!)
         const product = await db.getAsync('SELECT id, name, unit_price, wholesale_price, has_serial FROM products WHERE id = ?', [pId]);
@@ -359,13 +363,14 @@ router.post('/', verifyToken, async (req, res) => {
         let dAmount = 0;
         let dPercent = 0;
         if (dType === 'percent') {
-          dPercent = Number(item.discount_percent || item.discount || 0);
+          dPercent = Math.max(0, Math.min(100, Number(item.discount_percent || item.discount || 0) || 0));
           dAmount = Math.round(((rawPrice * dPercent) / 100) * 100) / 100;
         } else {
-          dAmount = Number(item.discount_amount !== undefined ? item.discount_amount : (item.discount || 0));
+          dAmount = Math.max(0, Number(item.discount_amount !== undefined ? item.discount_amount : (item.discount || 0)) || 0);
           dPercent = rawPrice > 0 ? Math.round(((dAmount / rawPrice) * 100) * 100) / 100 : 0;
         }
         dAmount = Math.min(rawPrice, Math.max(0, dAmount));
+        itemsDiscountSum += dAmount;
         const itemTotal = Math.max(0, rawPrice - dAmount);
         itemsTotal += itemTotal;
 
@@ -388,15 +393,18 @@ router.post('/', verifyToken, async (req, res) => {
     }
 
     // Gross subtotal = items total + maintenance service fee
-    const grossSubtotal = itemsTotal + serviceFee;
+    const safeServiceFee = Math.max(0, Number(serviceFee) || 0);
+    const grossSubtotal = itemsTotal + safeServiceFee;
 
-    // 3. Handle Discount & Admin Approval Verification
-    const requestedDiscount = Number(req.body.discount_amount) || 0;
+    // 3. Handle Discount & Admin Approval Verification (covers top-level AND per-item discounts)
+    const requestedDiscount = Math.max(0, Number(req.body.discount_amount) || 0);
+    const totalRequestedDiscount = requestedDiscount + itemsDiscountSum;
     const discountRequestId = req.body.discount_request_id ? Number(req.body.discount_request_id) : null;
     let appliedDiscount = 0;
     let discountNotes = '';
+    let consumeDiscountReqId = null;
 
-    if (requestedDiscount > 0) {
+    if (totalRequestedDiscount > 0) {
       if (req.user.role === 'rep') {
         if (!discountRequestId) {
           return res.status(400).json({ 
@@ -418,36 +426,37 @@ router.post('/', verifyToken, async (req, res) => {
           });
         }
 
-        if (requestedDiscount > discReq.approved_discount) {
+        const approvedCap = Number(discReq.approved_discount !== null ? discReq.approved_discount : discReq.requested_discount) || 0;
+        if (totalRequestedDiscount > approvedCap + 0.01) {
           return res.status(400).json({ 
             success: false, 
-            message: `قيمة الخصم المطلوبة (${requestedDiscount} ج.م) تتجاوز الحد المعتمد من الإدارة وهو (${discReq.approved_discount} ج.م)` 
+            message: `قيمة الخصم المطلوبة (${totalRequestedDiscount} ج.م) تتجاوز الحد المعتمد من الإدارة وهو (${approvedCap} ج.م)` 
           });
         }
 
-        appliedDiscount = requestedDiscount;
+        appliedDiscount = Math.min(requestedDiscount, grossSubtotal);
         discountNotes = discReq.admin_notes || '';
-
-        // Mark discount request as used
-        await db.runAsync("UPDATE discount_requests SET status = 'used' WHERE id = ?", [discountRequestId]);
+        consumeDiscountReqId = discountRequestId;
       } else {
-        // Admin user can apply discount directly
         appliedDiscount = Math.min(requestedDiscount, grossSubtotal);
       }
     }
 
     const netTotal = Math.max(0, grossSubtotal - appliedDiscount);
 
-    // 4. Payment calculations & method
+    // 4. Payment calculations & method (strict bounds)
     const paymentMethod = req.body.payment_method || 'cash';
+    const normalizedPaymentStatus = ['paid', 'partial', 'credit'].includes(payment_status || 'paid')
+      ? (payment_status || 'paid')
+      : 'paid';
     let paidAmt = netTotal;
     let remainingAmt = 0;
 
-    if (payment_status === 'credit') {
-      paidAmt = Number(req.body.paid_amount) || 0;
-      remainingAmt = Math.max(0, netTotal - paidAmt);
-    } else if (payment_status === 'partial') {
-      paidAmt = Number(req.body.paid_amount) || 0;
+    if (normalizedPaymentStatus === 'credit') {
+      paidAmt = 0;
+      remainingAmt = netTotal;
+    } else if (normalizedPaymentStatus === 'partial') {
+      paidAmt = Math.max(0, Math.min(netTotal, Number(req.body.paid_amount) || 0));
       remainingAmt = Math.max(0, netTotal - paidAmt);
     }
 
@@ -476,104 +485,117 @@ router.post('/', verifyToken, async (req, res) => {
       }
     }
 
-    // 6. Create Invoice
-    const invoiceResult = await db.runAsync(
-      `INSERT INTO invoices 
-       (invoice_number, trip_id, rep_id, customer_id, total_amount, subtotal, discount_amount, discount_request_id, discount_notes, payment_status, paid_amount, remaining_amount, payment_method, due_date, lat_at_sale, lng_at_sale, notes, service_fee, device_model, serial_number, maintenance_notes, sale_type, customer_location_id, customer_location_name, customer_location_address)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        invoiceNumber,
-        trip.id,
-        req.user.id,
-        customer_id,
-        netTotal,
-        grossSubtotal,
-        appliedDiscount,
-        discountRequestId,
-        discountNotes,
-        payment_status || 'paid',
-        paidAmt,
-        remainingAmt,
-        paymentMethod,
-        req.body.due_date || null,
-        lat ? Number(lat) : null,
-        lng ? Number(lng) : null,
-        notes || '',
-        serviceFee,
-        trip.device_model || '',
-        trip.serial_number || '',
-        trip.technician_notes || trip.maintenance_notes || '',
-        sale_type || 'retail',
-        resolvedLocId,
-        resolvedLocName,
-        resolvedLocAddress
-      ]
-    );
-
-    const invoiceId = invoiceResult.lastID;
-
-    // If there is a remaining debt, add it to customer balance
-    if (remainingAmt > 0) {
-      await db.runAsync(
-        'UPDATE customers SET balance = balance + ? WHERE id = ?',
-        [remainingAmt, customer_id]
-      );
-    }
-
-    // If maintenance was done, mark trip maintenance status as delivered
-    if (hasService) {
-      await db.runAsync(
-        "UPDATE trips SET maintenance_status = 'delivered' WHERE id = ?",
-        [trip.id]
-      );
-    }
-
-    // 7. Create Invoice Items & update custody (quantity_sold) & serial tracking
-    for (const vItem of validatedItems) {
-      const serialsJson = (vItem.serial_numbers && vItem.serial_numbers.length > 0)
-        ? JSON.stringify(vItem.serial_numbers)
-        : null;
-
-      await db.runAsync(
-        `INSERT INTO invoice_items (invoice_id, product_id, quantity, unit_price, total_price, serial_numbers, discount_type, discount_percent, discount_amount)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [invoiceId, vItem.product_id, vItem.quantity, vItem.unit_price, vItem.total_price, serialsJson, vItem.discount_type || 'fixed', vItem.discount_percent || 0, vItem.discount_amount || 0]
-      );
-
-      // Update serial numbers in product_serials table to 'sold'
-      if (vItem.serial_numbers && vItem.serial_numbers.length > 0) {
-        for (const sNum of vItem.serial_numbers) {
-          await db.runAsync(
-            `UPDATE product_serials 
-             SET status = 'sold', sold_invoice_id = ?, notes = COALESCE(notes || ' ', '') || ?
-             WHERE serial_number = ? AND product_id = ?`,
-            [invoiceId, `تم البيع بفاتورة ${invoiceNumber}`, sNum.trim(), vItem.product_id]
-          );
+    // 6-9. Execute atomically in a database transaction
+    const invoiceId = await db.runInTransaction(async (tx) => {
+      if (consumeDiscountReqId) {
+        const dRes = await tx.runAsync(
+          "UPDATE discount_requests SET status = 'used' WHERE id = ? AND status IN ('approved', 'modified')",
+          [consumeDiscountReqId]
+        );
+        if ((dRes?.changes || 0) !== 1) {
+          throw new Error('تم استخدام طلب الخصم المعتمد مسبقاً');
         }
       }
 
-      // Deduct from rep's active custody
-      await db.runAsync(
-        `UPDATE trip_items 
-         SET quantity_sold = quantity_sold + ? 
-         WHERE trip_id = ? AND product_id = ?`,
-        [vItem.quantity, trip.id, vItem.product_id]
+      const invoiceResult = await tx.runAsync(
+        `INSERT INTO invoices 
+         (invoice_number, trip_id, rep_id, customer_id, total_amount, subtotal, discount_amount, discount_request_id, discount_notes, payment_status, paid_amount, remaining_amount, payment_method, due_date, lat_at_sale, lng_at_sale, notes, service_fee, device_model, serial_number, maintenance_notes, sale_type, customer_location_id, customer_location_name, customer_location_address)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          invoiceNumber,
+          trip.id,
+          req.user.id,
+          customer_id,
+          netTotal,
+          grossSubtotal,
+          appliedDiscount,
+          discountRequestId,
+          discountNotes,
+          normalizedPaymentStatus,
+          paidAmt,
+          remainingAmt,
+          paymentMethod,
+          req.body.due_date || null,
+          lat ? Number(lat) : null,
+          lng ? Number(lng) : null,
+          notes || '',
+          safeServiceFee,
+          trip.device_model || '',
+          trip.serial_number || '',
+          trip.technician_notes || trip.maintenance_notes || '',
+          sale_type || 'retail',
+          resolvedLocId,
+          resolvedLocName,
+          resolvedLocAddress
+        ]
       );
-    }
 
-    // 8. Update trip total sales with net total
-    await db.runAsync(
-      `UPDATE trips SET total_sales_amount = total_sales_amount + ? WHERE id = ?`,
-      [netTotal, trip.id]
-    );
+      const newInvoiceId = invoiceResult.lastID;
 
-    // 9. Update assigned trip customer status to 'delivered'
-    await db.runAsync(
-      `UPDATE trip_customers 
-       SET status = 'delivered', invoice_id = ?
-       WHERE trip_id = ? AND customer_id = ?`,
-      [invoiceId, trip.id, customer_id]
-    );
+      if (remainingAmt > 0) {
+        await tx.runAsync(
+          'UPDATE customers SET balance = balance + ? WHERE id = ?',
+          [remainingAmt, customer_id]
+        );
+      }
+
+      if (hasService) {
+        await tx.runAsync(
+          "UPDATE trips SET maintenance_status = 'delivered' WHERE id = ?",
+          [trip.id]
+        );
+      }
+
+      for (const vItem of validatedItems) {
+        const serialsJson = (vItem.serial_numbers && vItem.serial_numbers.length > 0)
+          ? JSON.stringify(vItem.serial_numbers)
+          : null;
+
+        await tx.runAsync(
+          `INSERT INTO invoice_items (invoice_id, product_id, quantity, unit_price, total_price, serial_numbers, discount_type, discount_percent, discount_amount)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [newInvoiceId, vItem.product_id, vItem.quantity, vItem.unit_price, vItem.total_price, serialsJson, vItem.discount_type || 'fixed', vItem.discount_percent || 0, vItem.discount_amount || 0]
+        );
+
+        if (vItem.serial_numbers && vItem.serial_numbers.length > 0) {
+          for (const sNum of vItem.serial_numbers) {
+            const sUpd = await tx.runAsync(
+              `UPDATE product_serials 
+               SET status = 'sold', sold_invoice_id = ?, notes = COALESCE(notes || ' ', '') || ?
+               WHERE serial_number = ? AND product_id = ? AND status = 'with_rep' AND used_trip_id = ?`,
+              [newInvoiceId, `تم البيع بفاتورة ${invoiceNumber}`, sNum.trim(), vItem.product_id, trip.id]
+            );
+            if ((sUpd?.changes || 0) !== 1) {
+              throw new Error(`عفواً، السيريال (${sNum}) لم يعد متاحاً بعهدة هذه الرحلة`);
+            }
+          }
+        }
+
+        const custodyUpd = await tx.runAsync(
+          `UPDATE trip_items 
+           SET quantity_sold = quantity_sold + ? 
+           WHERE trip_id = ? AND product_id = ? AND (quantity_given - quantity_sold) >= ?`,
+          [vItem.quantity, trip.id, vItem.product_id, vItem.quantity]
+        );
+        if ((custodyUpd?.changes || 0) !== 1) {
+          throw new Error(`عفواً، الكمية المتبقية في العهدة للصنف "${vItem.product_name}" غير كافية لإتمام الفاتورة`);
+        }
+      }
+
+      await tx.runAsync(
+        `UPDATE trips SET total_sales_amount = total_sales_amount + ? WHERE id = ?`,
+        [netTotal, trip.id]
+      );
+
+      await tx.runAsync(
+        `UPDATE trip_customers 
+         SET status = 'delivered', invoice_id = ?
+         WHERE trip_id = ? AND customer_id = ?`,
+        [newInvoiceId, trip.id, customer_id]
+      );
+
+      return newInvoiceId;
+    });
 
     // 10. Fetch full invoice details for response & real-time socket emit to admin
     const customer = await db.getAsync('SELECT name, business_name, phone, address FROM customers WHERE id = ?', [customer_id]);
@@ -621,7 +643,7 @@ router.post('/', verifyToken, async (req, res) => {
     // Emit live notification to Admin dashboard via WebSocket
     const io = req.app.get('io');
     if (io) {
-      io.emit('new-invoice', completeInvoice);
+      io.to('role:admin').to('perm:all-invoices').to('perm:sales').to(`user:${req.user.id}`).emit('new-invoice', completeInvoice);
     }
 
     // Check if customer hit their target invoices milestone
@@ -640,7 +662,7 @@ router.post('/', verifyToken, async (req, res) => {
 });
 
 // POST /api/invoices/direct (Direct POS Sale from Warehouse / Store)
-router.post('/direct', verifyToken, async (req, res) => {
+router.post('/direct', verifyToken, requireAdminOrPermission('sales', 'work-plan', 'customer-offers'), async (req, res) => {
   const {
     customer_id,
     items,
@@ -690,14 +712,22 @@ router.post('/direct', verifyToken, async (req, res) => {
     }
 
     // 2. Validate items & warehouse stock
-    let grossSubtotal = Number(service_fee || 0);
+    const safeServiceFeeDirect = Number(service_fee || 0);
+    if (!Number.isFinite(safeServiceFeeDirect) || safeServiceFeeDirect < 0) {
+      return res.status(400).json({ success: false, message: 'قيمة رسوم الخدمة غير صالحة (يجب أن تكون 0 أو أكبر)' });
+    }
+    let grossSubtotal = safeServiceFeeDirect;
+    let directItemsDiscountSum = 0;
+    const consumedActionRequestIds = [];
     const validatedItems = [];
 
     for (const item of items) {
       const pId = Number(item.product_id);
       const qty = Number(item.quantity);
 
-      if (qty <= 0) continue;
+      if (!Number.isInteger(qty) || qty <= 0) {
+        return res.status(400).json({ success: false, message: 'كمية الصنف يجب أن تكون عدداً صحيحاً أكبر من الصفر' });
+      }
 
       const product = await db.getAsync('SELECT id, name, code, unit_price, wholesale_price, stock_quantity, item_type, has_serial, department, category, subcategory FROM products WHERE id = ?', [pId]);
       if (!product) {
@@ -762,17 +792,20 @@ router.post('/direct', verifyToken, async (req, res) => {
               });
             }
           } else {
-            // Non-admin user (cashier/rep/employee): must have approved action token from manager
+            // Non-admin user (cashier/rep/employee): must have valid, unused, unexpired approved action token belonging to caller
             const effectiveActionToken = req.headers['x-action-token'] || action_token;
             let authorized = false;
-            if (effectiveActionToken) {
+            if (effectiveActionToken && typeof effectiveActionToken === 'string') {
               const tokenRecord = await db.getAsync(
                 `SELECT * FROM manager_action_requests 
-                 WHERE token = ? AND action_type = 'sell_reserved_stock' AND status = 'approved' AND resource_id = ?`,
-                [effectiveActionToken, String(pId)]
+                 WHERE token = ? AND user_id = ? AND action_type = 'sell_reserved_stock'
+                   AND status = 'approved' AND consumed_at IS NULL AND resource_id = ?
+                   AND datetime(resolved_at, '+30 minutes') >= datetime('now')`,
+                [effectiveActionToken.trim(), req.user.id, String(pId)]
               );
               if (tokenRecord) {
                 authorized = true;
+                consumedActionRequestIds.push(tokenRecord.id);
               }
             }
 
@@ -794,9 +827,13 @@ router.post('/direct', verifyToken, async (req, res) => {
         }
       }
 
+      // Enforce official server prices for non-admins (prevents price tampering on /direct)
+      const clientUnitPrice = Number(item.unit_price);
       const effectiveUnitPrice = sale_type === 'wholesale'
         ? (product.wholesale_price && product.wholesale_price > 0 ? Number(product.wholesale_price) : Number(product.unit_price))
-        : (item.unit_price !== undefined && item.unit_price !== null ? Number(item.unit_price) : Number(product.unit_price));
+        : (req.user.role === 'admin' && item.unit_price !== undefined && item.unit_price !== null && Number.isFinite(clientUnitPrice) && clientUnitPrice >= 0
+            ? clientUnitPrice
+            : Number(product.unit_price));
 
       // Calculate per-item discount
       const rawItemPrice = qty * effectiveUnitPrice;
@@ -804,13 +841,14 @@ router.post('/direct', verifyToken, async (req, res) => {
       let dAmount = 0;
       let dPercent = 0;
       if (dType === 'percent') {
-        dPercent = Number(item.discount_percent || item.discount || 0);
+        dPercent = Math.max(0, Math.min(100, Number(item.discount_percent || item.discount || 0) || 0));
         dAmount = Math.round(((rawItemPrice * dPercent) / 100) * 100) / 100;
       } else {
-        dAmount = Number(item.discount_amount !== undefined ? item.discount_amount : (item.discount || 0));
+        dAmount = Math.max(0, Number(item.discount_amount !== undefined ? item.discount_amount : (item.discount || 0)) || 0);
         dPercent = rawItemPrice > 0 ? Math.round(((dAmount / rawItemPrice) * 100) * 100) / 100 : 0;
       }
       dAmount = Math.min(rawItemPrice, Math.max(0, dAmount));
+      directItemsDiscountSum += dAmount;
       const itemTotal = Math.max(0, rawItemPrice - dAmount);
       grossSubtotal += itemTotal;
 
@@ -827,7 +865,14 @@ router.post('/direct', verifyToken, async (req, res) => {
         `, [pId]);
 
         for (const comp of bundleComponents) {
-          const reqCompQty = (Number(comp.bundle_qty) || 1) * qty;
+          const bQty = Number(comp.bundle_qty);
+          if (!Number.isFinite(bQty) || bQty <= 0) {
+            return res.status(400).json({
+              success: false,
+              message: `خطأ في تكوين السلة (${product.name}): كمية المكون (${comp.name}) غير صالحة`
+            });
+          }
+          const reqCompQty = bQty * qty;
 
           // Check warehouse stock for this bundle component
           if (comp.item_type !== 'service' && comp.stock_quantity < reqCompQty) {
@@ -958,11 +1003,13 @@ router.post('/direct', verifyToken, async (req, res) => {
       return res.status(400).json({ success: false, message: 'يرجى تحديد كميات صالحة للمنتجات المباعة' });
     }
 
-    // 3. Discount calculation & Non-Admin Approval Validation
+    // 3. Discount calculation & Non-Admin Approval Validation (includes per-item discounts & atomic usage)
     const requestedDiscount = Math.max(0, Number(discount_amount) || 0);
+    const totalRequestedDirectDiscount = requestedDiscount + directItemsDiscountSum;
     const { discount_request_id } = req.body;
+    let consumeDirectDiscountId = null;
 
-    if (requestedDiscount > 0 && req.user.role !== 'admin') {
+    if (totalRequestedDirectDiscount > 0 && req.user.role !== 'admin') {
       if (!discount_request_id) {
         return res.status(403).json({
           success: false,
@@ -972,25 +1019,28 @@ router.post('/direct', verifyToken, async (req, res) => {
       }
 
       const discReq = await db.getAsync(
-        "SELECT * FROM discount_requests WHERE id = ? AND rep_id = ? AND status IN ('approved', 'modified')",
-        [discount_request_id, req.user.id]
+        `SELECT * FROM discount_requests
+         WHERE id = ? AND rep_id = ? AND status IN ('approved', 'modified')
+           AND (customer_id IS NULL OR customer_id = ?)`,
+        [discount_request_id, req.user.id, targetCustomerId]
       );
 
       if (!discReq) {
         return res.status(403).json({
           success: false,
           require_discount_approval: true,
-          message: 'طلب الخصم غير موجود أو لم يتم اعتماده من المدير العام بعد.'
+          message: 'طلب الخصم غير موجود أو غير مخصص لهذا العميل أو تم استخدامه مسبقاً.'
         });
       }
 
       const maxAllowed = Number(discReq.approved_discount !== null ? discReq.approved_discount : discReq.requested_discount);
-      if (requestedDiscount > maxAllowed + 0.01) {
+      if (totalRequestedDirectDiscount > maxAllowed + 0.01) {
         return res.status(403).json({
           success: false,
-          message: `قيمة الخصم المدخلة (${requestedDiscount} ج.م) تتجاوز القيمة المعتمدة من المدير (${maxAllowed} ج.م)`
+          message: `قيمة الخصم المدخلة (${totalRequestedDirectDiscount} ج.م) تتجاوز القيمة المعتمدة من المدير (${maxAllowed} ج.م)`
         });
       }
+      consumeDirectDiscountId = discReq.id;
     }
 
     const appliedDiscount = Math.min(requestedDiscount, grossSubtotal);
@@ -1050,8 +1100,29 @@ router.post('/direct', verifyToken, async (req, res) => {
     const isAdminIssuer = req.user && req.user.role === 'admin';
     const workOrderRequestStatus = isWorkOrderMode ? (isAdminIssuer ? 'ready' : 'pending_approval') : null;
 
-    // 6-8. Insert Invoice, deduct stock/serials & update customer balance inside an atomic transaction
+    // 6-8. Insert Invoice, consume approvals, deduct stock/serials & update customer balance inside an atomic transaction
     const invoiceId = await db.runInTransaction(async (tx) => {
+      if (consumeDirectDiscountId) {
+        const dRes = await tx.runAsync(
+          "UPDATE discount_requests SET status = 'used' WHERE id = ? AND status IN ('approved', 'modified')",
+          [consumeDirectDiscountId]
+        );
+        if ((dRes?.changes || 0) !== 1) {
+          throw new Error('تم استخدام طلب الخصم المعتمد مسبقاً');
+        }
+      }
+
+      for (const actId of [...new Set(consumedActionRequestIds)]) {
+        const aRes = await tx.runAsync(
+          `UPDATE manager_action_requests SET status = 'used', consumed_at = CURRENT_TIMESTAMP
+           WHERE id = ? AND status = 'approved' AND consumed_at IS NULL`,
+          [actId]
+        );
+        if ((aRes?.changes || 0) !== 1) {
+          throw new Error('إذن بيع الرصيد المحجوز تم استخدامه مسبقاً');
+        }
+      }
+
       const invoiceResult = await tx.runAsync(
         `INSERT INTO invoices 
          (invoice_number, trip_id, rep_id, customer_id, total_amount, subtotal, discount_amount, discount_notes, payment_status, paid_amount, remaining_amount, payment_method, due_date, notes, service_fee, device_model, serial_number, is_direct_sale, sale_type, customer_location_id, customer_location_name, customer_location_address, invoice_mode, work_order_request_status)
@@ -1232,7 +1303,7 @@ router.post('/direct', verifyToken, async (req, res) => {
     // Emit live socket event
     const io = req.app.get('io');
     if (io) {
-      io.emit('new-invoice', completeInvoice);
+      io.to('role:admin').to('perm:all-invoices').to('perm:sales').to(`user:${req.user.id}`).emit('new-invoice', completeInvoice);
     }
 
     // If Non-Admin Cashier converted invoice to Work Order, create Manager Approval Request automatically
@@ -1289,8 +1360,8 @@ router.post('/direct', verifyToken, async (req, res) => {
           new_values: JSON.stringify(draftPayload),
           created_at: new Date().toISOString()
         };
-        io.emit('manager-action-request', reqPayload);
-        io.emit('action-request-new', reqPayload);
+        io.to('role:admin').emit('manager-action-request', reqPayload);
+        io.to('role:admin').emit('action-request-new', reqPayload);
       }
     }
 
@@ -1370,7 +1441,7 @@ router.get('/', verifyToken, async (req, res) => {
 });
 
 // GET /api/invoices/all-transactions (Unified Ledger: Sales, Purchases, Returns, Work Orders)
-router.get('/all-transactions', verifyToken, async (req, res) => {
+router.get('/all-transactions', verifyToken, requireAdminOrPermission('all-invoices', 'reports', 'sales', 'partners-accounts'), async (req, res) => {
   const { type = 'all', search = '', limit = 300 } = req.query;
 
   try {
@@ -1553,6 +1624,12 @@ router.get('/:id', verifyToken, async (req, res) => {
       return res.status(404).json({ success: false, message: 'الفاتورة غير موجودة' });
     }
 
+    const canViewAllInvoices = req.user.role === 'admin' ||
+      (Array.isArray(req.user.permissions) && ['all-invoices', 'reports', 'sales', 'returns'].some(p => req.user.permissions.includes(p)));
+    if (!canViewAllInvoices && Number(invoice.rep_id) !== Number(req.user.id)) {
+      return res.status(403).json({ success: false, message: 'غير مصرح لك بالاطلاع على فاتورة مندوب آخر' });
+    }
+
     const items = await db.allAsync(`
       SELECT ii.*, p.name as product_name, p.code as product_code, p.unit, p.has_serial
       FROM invoice_items ii
@@ -1576,7 +1653,7 @@ router.get('/:id', verifyToken, async (req, res) => {
 });
 
 // PUT /api/invoices/:id - Edit sales invoice (payment status, amounts, discount, customer, notes)
-router.put('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
+router.put('/:id', verifyToken, requireAdminOrPermission('all-invoices', 'sales'), requireInvoiceEditAction, async (req, res) => {
   const invoiceId = req.params.id;
   const {
     customer_id,
@@ -1619,43 +1696,44 @@ router.put('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
       newRemaining = 0;
     }
 
-    // Update customer balances:
-    // 1. Revert old remaining debt on old customer
-    if (oldRemaining > 0 && oldCustomerId) {
-      await db.runAsync('UPDATE customers SET balance = balance - ? WHERE id = ?', [oldRemaining, oldCustomerId]);
-    }
-    // 2. Apply new remaining debt on new customer
-    if (newRemaining > 0 && targetCustomerId) {
-      await db.runAsync('UPDATE customers SET balance = balance + ? WHERE id = ?', [newRemaining, targetCustomerId]);
-    }
+    await db.runInTransaction(async (tx) => {
+      // 1. Revert old remaining debt on old customer
+      if (oldRemaining > 0 && oldCustomerId) {
+        await tx.runAsync('UPDATE customers SET balance = balance - ? WHERE id = ?', [oldRemaining, oldCustomerId]);
+      }
+      // 2. Apply new remaining debt on new customer
+      if (newRemaining > 0 && targetCustomerId) {
+        await tx.runAsync('UPDATE customers SET balance = balance + ? WHERE id = ?', [newRemaining, targetCustomerId]);
+      }
 
-    // Update invoice record
-    await db.runAsync(`
-      UPDATE invoices
-      SET customer_id = ?,
-          total_amount = ?,
-          discount_amount = ?,
-          discount_notes = ?,
-          payment_method = ?,
-          payment_status = ?,
-          paid_amount = ?,
-          remaining_amount = ?,
-          due_date = ?,
-          notes = ?
-      WHERE id = ?
-    `, [
-      targetCustomerId,
-      newTotal,
-      newDiscount,
-      discount_notes !== undefined ? discount_notes : existing.discount_notes,
-      payment_method !== undefined ? payment_method : existing.payment_method,
-      newStatus,
-      newPaid,
-      newRemaining,
-      due_date !== undefined ? due_date : existing.due_date,
-      notes !== undefined ? notes : existing.notes,
-      invoiceId
-    ]);
+      // Update invoice record
+      await tx.runAsync(`
+        UPDATE invoices
+        SET customer_id = ?,
+            total_amount = ?,
+            discount_amount = ?,
+            discount_notes = ?,
+            payment_method = ?,
+            payment_status = ?,
+            paid_amount = ?,
+            remaining_amount = ?,
+            due_date = ?,
+            notes = ?
+        WHERE id = ?
+      `, [
+        targetCustomerId,
+        newTotal,
+        newDiscount,
+        discount_notes !== undefined ? discount_notes : existing.discount_notes,
+        payment_method !== undefined ? payment_method : existing.payment_method,
+        newStatus,
+        newPaid,
+        newRemaining,
+        due_date !== undefined ? due_date : existing.due_date,
+        notes !== undefined ? notes : existing.notes,
+        invoiceId
+      ]);
+    });
 
     const updated = await db.getAsync(`
       SELECT inv.*, c.name as customer_name, c.business_name

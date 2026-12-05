@@ -8,7 +8,8 @@ require('dotenv').config({ path: path.join(__dirname, '..', '..', '.env') });
 require('dotenv').config();
 
 const { db, initDB } = require('./config/db');
-const { verifyToken } = require('./middleware/auth');
+const { verifyToken, hydrateUserFromDb, JWT_SECRET, requireAdmin, requireAdminOrPermission } = require('./middleware/auth');
+const jwt = require('jsonwebtoken');
 
 const compression = require('compression');
 
@@ -19,11 +20,60 @@ const server = http.createServer(app);
 server.keepAliveTimeout = 65000;
 server.headersTimeout = 66000;
 
-// Setup Socket.io
+const allowedOriginsList = process.env.ALLOWED_ORIGINS
+  ? process.env.ALLOWED_ORIGINS.split(',').map(o => o.trim()).filter(Boolean)
+  : null;
+
+const corsOriginValidator = allowedOriginsList
+  ? (origin, callback) => {
+      if (!origin || allowedOriginsList.includes(origin)) return callback(null, true);
+      return callback(new Error('Not allowed by CORS policy'), false);
+    }
+  : true;
+
+// Setup Socket.io with JWT handshake auth & room isolation
 const io = new Server(server, {
   cors: {
-    origin: '*',
-    methods: ['GET', 'POST', 'PUT', 'DELETE']
+    origin: corsOriginValidator,
+    methods: ['GET', 'POST', 'PUT', 'DELETE'],
+    credentials: true
+  }
+});
+
+io.use(async (socket, next) => {
+  try {
+    const authToken = socket.handshake?.auth?.token ||
+      (socket.handshake?.headers?.authorization || '').replace(/^Bearer\s+/i, '').trim();
+    if (!authToken) {
+      return next(new Error('Authentication required'));
+    }
+    const decoded = jwt.verify(authToken, JWT_SECRET);
+    const activeUser = await hydrateUserFromDb(decoded);
+    if (!activeUser) {
+      return next(new Error('Invalid or inactive session'));
+    }
+    socket.user = activeUser;
+    return next();
+  } catch (err) {
+    return next(new Error('Authentication failed'));
+  }
+});
+
+io.on('connection', (socket) => {
+  const u = socket.user;
+  if (!u) return socket.disconnect(true);
+  socket.join(`user:${u.id}`);
+  if (u.role === 'admin') {
+    socket.join('role:admin');
+    socket.join('tracking:viewers');
+  } else {
+    const perms = Array.isArray(u.permissions) ? u.permissions : [];
+    for (const p of perms) {
+      socket.join(`perm:${p}`);
+    }
+    if (perms.includes('mapbox-tracking') || perms.includes('active-trips') || perms.includes('work-plan')) {
+      socket.join('tracking:viewers');
+    }
   }
 });
 
@@ -31,10 +81,10 @@ const io = new Server(server, {
 app.set('io', io);
 
 // Middleware
-app.use(cors());
+app.use(cors({ origin: corsOriginValidator, credentials: true }));
 app.use(compression());
-app.use(express.json({ limit: '50mb' }));
-app.use(express.urlencoded({ limit: '50mb', extended: true }));
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ limit: '10mb', extended: true }));
 
 // Mount Routes
 app.use('/api/auth', require('./routes/auth.routes'));
@@ -62,7 +112,7 @@ app.use('/api/notifications', require('./routes/notification.routes'));
 app.use('/api/promotions', require('./routes/promotion.routes'));
 
 // Status Change Logs Endpoint (Customer, Supplier, Product)
-app.get('/api/status-logs/:entityType/:id', verifyToken, async (req, res) => {
+app.get('/api/status-logs/:entityType/:id', verifyToken, requireAdminOrPermission('customers', 'suppliers', 'products', 'reports'), async (req, res) => {
   try {
     const { entityType, id } = req.params;
     const logs = await db.allAsync(
@@ -94,7 +144,7 @@ app.get('/api/system-status', (req, res) => {
 });
 
 // Overview Stats Endpoint (Admin)
-app.get('/api/stats', verifyToken, async (req, res) => {
+app.get('/api/stats', verifyToken, requireAdmin, async (req, res) => {
   try {
     const totalProducts = await db.getAsync('SELECT COUNT(*) as count FROM products');
     const lowStock = await db.getAsync('SELECT COUNT(*) as count FROM products WHERE stock_quantity <= 10');

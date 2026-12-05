@@ -1,7 +1,10 @@
 const express = require('express');
 const router = express.Router();
 const { db } = require('../config/db');
-const { verifyToken, requireAdmin } = require('../middleware/auth');
+const { verifyToken, requireAdmin, requireAdminOrPermission } = require('../middleware/auth');
+const { isValidAttachmentUri } = require('../utils/securityHelpers');
+
+const requireExpensesAccess = requireAdminOrPermission('expenses', 'partners-accounts');
 
 // Subcategory labels mapping
 const SUBCATEGORY_LABELS = {
@@ -62,7 +65,7 @@ async function generateExpenseNumber() {
 // ----------------------------------------------------------------------------
 // 1. GET /api/expenses - List, Search & Filter Expenses + Summary KPIs
 // ----------------------------------------------------------------------------
-router.get('/', verifyToken, async (req, res) => {
+router.get('/', verifyToken, requireExpensesAccess, async (req, res) => {
   try {
     const { 
       main_category, 
@@ -160,7 +163,7 @@ router.get('/', verifyToken, async (req, res) => {
 // ----------------------------------------------------------------------------
 // 2. GET /api/expenses/tree - Interactive 3-Category Hierarchical Tree
 // ----------------------------------------------------------------------------
-router.get('/tree', verifyToken, async (req, res) => {
+router.get('/tree', verifyToken, requireExpensesAccess, async (req, res) => {
   try {
     const { from_date, to_date } = req.query;
 
@@ -271,7 +274,7 @@ router.get('/tree', verifyToken, async (req, res) => {
 // ----------------------------------------------------------------------------
 // 3. POST /api/expenses - Direct Add Expense (Admin / Authorized Staff)
 // ----------------------------------------------------------------------------
-router.post('/', verifyToken, async (req, res) => {
+router.post('/', verifyToken, requireExpensesAccess, async (req, res) => {
   try {
     const {
       main_category,
@@ -294,6 +297,9 @@ router.post('/', verifyToken, async (req, res) => {
 
     if (!sub_category || !title || !amount || Number(amount) <= 0) {
       return res.status(400).json({ success: false, message: 'يرجى استيفاء الحقول الإلزامية وتحديد مبلغ صحيح' });
+    }
+    if (!isValidAttachmentUri(attachment_url)) {
+      return res.status(400).json({ success: false, message: 'صيغة المرفق غير صالحة أو حجمه يتجاوز الحد المسموح (8MB)' });
     }
 
     const dateStr = expense_date || new Date().toISOString().slice(0, 10);
@@ -422,6 +428,9 @@ router.post('/my-requests', verifyToken, async (req, res) => {
         success: false, 
         message: 'يرجى تحديد نوع المصروف وقيمته وكتابة بيان وتفاصيل المصروف' 
       });
+    }
+    if (!isValidAttachmentUri(attachment_url)) {
+      return res.status(400).json({ success: false, message: 'صيغة المرفق غير صالحة أو حجمه يتجاوز الحد المسموح (8MB)' });
     }
 
     const insertResult = await db.runAsync(`
@@ -598,83 +607,99 @@ router.put('/rep-requests/:id/respond', verifyToken, requireAdmin, async (req, r
 
     const reviewedAt = new Date().toISOString();
 
-    // 1. Update rep_expense_requests row
-    await db.runAsync(`
-      UPDATE rep_expense_requests 
-      SET status = ?, approved_amount = ?, payment_method = ?, admin_notes = ?, reviewed_by = ?, reviewed_at = ?
-      WHERE id = ?
-    `, [finalStatus, finalApprovedAmount, selectedPaymentMethod, admin_notes, req.user.id, reviewedAt, requestId]);
+    const createdExpense = await db.runInTransaction(async (tx) => {
+      // 1. Atomically claim pending rep_expense_requests row
+      const claim = await tx.runAsync(`
+        UPDATE rep_expense_requests 
+        SET status = ?, approved_amount = ?, payment_method = ?, admin_notes = ?, reviewed_by = ?, reviewed_at = ?
+        WHERE id = ? AND status = 'pending'
+      `, [finalStatus, finalApprovedAmount, selectedPaymentMethod, admin_notes, req.user.id, reviewedAt, requestId]);
 
-    let createdExpense = null;
-
-    // 2. If approved or adjusted -> Auto-create confirmed expense in Branch 3 (rep_transport)
-    if (finalStatus === 'approved' || finalStatus === 'adjusted') {
-      const expenseNumber = await generateExpenseNumber();
-      const typeLabel = SUBCATEGORY_LABELS[request.expense_type] || 'وسائل نقل';
-      const dateStr = reviewedAt.slice(0, 10);
-      const title = `مصروف وسائل نقل (${typeLabel}) - المندوب: ${request.rep_name}`;
-      
-      let fullNotes = `طلب مصروف رقم #${request.id}: ${request.notes}`;
-      if (finalStatus === 'adjusted') {
-        fullNotes += ` (طلب المندوب ${request.requested_amount} ج.م واعتمد المدير ${finalApprovedAmount} ج.م)`;
-      }
-      if (admin_notes) {
-        fullNotes += ` | ملاحظة المدير: ${admin_notes}`;
+      if (!claim || claim.changes !== 1) {
+        const err = new Error('تم اتخاذ قرار مسبق بشأن هذا الطلب بالفعل');
+        err.status = 409;
+        throw err;
       }
 
-      const expRes = await db.runAsync(`
-        INSERT INTO expenses (
-          expense_number, main_category, sub_category, title, amount,
-          expense_date, beneficiary_name, payment_method, notes,
-          attachment_url, rep_id, trip_id, request_id, created_by
-        ) VALUES (?, 'rep_transport', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `, [
-        expenseNumber, request.expense_type, title, finalApprovedAmount,
-        dateStr, request.rep_name, selectedPaymentMethod, fullNotes,
-        request.attachment_url, request.rep_id, request.trip_id, request.id, req.user.id
-      ]);
+      let createdExp = null;
 
-      createdExpense = await db.getAsync(`SELECT * FROM expenses WHERE id = ?`, [expRes.lastID]);
+      // 2. If approved or adjusted -> Auto-create confirmed expense in Branch 3 (rep_transport)
+      if (finalStatus === 'approved' || finalStatus === 'adjusted') {
+        const expenseNumber = await generateExpenseNumber();
+        const typeLabel = SUBCATEGORY_LABELS[request.expense_type] || 'وسائل نقل';
+        const dateStr = reviewedAt.slice(0, 10);
+        const title = `مصروف وسائل نقل (${typeLabel}) - المندوب: ${request.rep_name}`;
+        
+        let fullNotes = `طلب مصروف رقم #${request.id}: ${request.notes}`;
+        if (finalStatus === 'adjusted') {
+          fullNotes += ` (طلب المندوب ${request.requested_amount} ج.م واعتمد المدير ${finalApprovedAmount} ج.م)`;
+        }
+        if (admin_notes) {
+          fullNotes += ` | ملاحظة المدير: ${admin_notes}`;
+        }
 
-      // Deduct from main_safe if safe
-      if (selectedPaymentMethod === 'safe') {
-        await db.runAsync('UPDATE main_safe SET balance = balance - ?, last_updated = CURRENT_TIMESTAMP WHERE id = 1', [finalApprovedAmount]);
+        if (selectedPaymentMethod === 'safe') {
+          const safeUpd = await tx.runAsync(
+            'UPDATE main_safe SET balance = COALESCE(balance, 0) - ?, last_updated = CURRENT_TIMESTAMP WHERE id = 1 AND COALESCE(balance, 0) >= ?',
+            [finalApprovedAmount, finalApprovedAmount]
+          );
+          if (!safeUpd || safeUpd.changes !== 1) {
+            const err = new Error('رصيد الخزنة الرئيسية غير كافٍ لصرف المصروف');
+            err.status = 400;
+            throw err;
+          }
+        }
+
+        const expRes = await tx.runAsync(`
+          INSERT INTO expenses (
+            expense_number, main_category, sub_category, title, amount,
+            expense_date, beneficiary_name, payment_method, notes,
+            attachment_url, rep_id, trip_id, request_id, created_by
+          ) VALUES (?, 'rep_transport', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `, [
+          expenseNumber, request.expense_type, title, finalApprovedAmount,
+          dateStr, request.rep_name, selectedPaymentMethod, fullNotes,
+          request.attachment_url, request.rep_id, request.trip_id, request.id, req.user.id
+        ]);
+
+        createdExp = await tx.getAsync(`SELECT * FROM expenses WHERE id = ?`, [expRes.lastID]);
+
+        await tx.runAsync(`
+          INSERT INTO cash_drawer_transactions
+          (transaction_number, transaction_type, category, amount, payment_method, user_id, user_name, reference_type, reference_id, notes)
+          VALUES (?, 'outflow', 'expense', ?, ?, ?, ?, 'expense', ?, ?)
+        `, [
+          'JRN-EXP-' + expenseNumber,
+          finalApprovedAmount,
+          selectedPaymentMethod,
+          request.rep_id,
+          request.rep_name,
+          String(expRes.lastID),
+          `صرف مصروف معتمد للمندوب (${request.rep_name}): ${request.notes || typeLabel} [طريقة الدفع: ${selectedPaymentMethod}]`
+        ]);
       }
 
-      // Record outflow in Cash Drawer / Daily Journal
-      await db.runAsync(`
-        INSERT INTO cash_drawer_transactions
-        (transaction_number, transaction_type, category, amount, payment_method, user_id, user_name, reference_type, reference_id, notes)
-        VALUES (?, 'outflow', 'expense', ?, ?, ?, ?, 'expense', ?, ?)
-      `, [
-        'JRN-EXP-' + expenseNumber,
-        finalApprovedAmount,
-        selectedPaymentMethod,
-        request.rep_id,
-        request.rep_name,
-        String(expRes.lastID),
-        `صرف مصروف معتمد للمندوب (${request.rep_name}): ${request.notes || typeLabel} [طريقة الدفع: ${selectedPaymentMethod}]`
-      ]);
-
-      // Update manager_action_requests if linked
-      await db.runAsync(`
+      // 3. Always sync manager_action_requests (both approval AND rejection)
+      await tx.runAsync(`
         UPDATE manager_action_requests
         SET status = ?, admin_id = ?, admin_name = ?, admin_notes = ?, modifications = ?, resolved_at = CURRENT_TIMESTAMP
-        WHERE action_type = 'rep_expense' AND resource_id = ?
+        WHERE action_type = 'rep_expense' AND resource_id = ? AND status = 'pending'
       `, [
-        finalStatus === 'adjusted' ? 'modified' : 'approved',
+        finalStatus === 'rejected' ? 'rejected' : (finalStatus === 'adjusted' ? 'modified' : 'approved'),
         req.user.id,
         req.user.name || 'المدير العام',
         admin_notes || '',
         JSON.stringify({ approved_amount: finalApprovedAmount, payment_method: selectedPaymentMethod }),
         String(requestId)
       ]);
-    }
 
-    // 3. Socket notify Rep
+      return createdExp;
+    });
+
+    // 4. Scoped Socket notify Rep & admin/finance staff
     const io = req.app.get('io');
     if (io) {
-      io.emit('rep_expense_request_responded', {
+      io.to('role:admin').to('perm:expenses').to(`user:${request.rep_id}`).emit('rep_expense_request_responded', {
         id: request.id,
         rep_id: request.rep_id,
         status: finalStatus,
@@ -684,8 +709,8 @@ router.put('/rep-requests/:id/respond', verifyToken, requireAdmin, async (req, r
         reviewed_at: reviewedAt
       });
       if (createdExpense) {
-        io.emit('expense_created', createdExpense);
-        io.emit('cash-drawer-updated');
+        io.to('role:admin').to('perm:expenses').emit('expense_created', createdExpense);
+        io.to('role:admin').to('perm:partners-accounts').to('perm:expenses').emit('cash-drawer-updated');
       }
     }
 
@@ -698,7 +723,7 @@ router.put('/rep-requests/:id/respond', verifyToken, requireAdmin, async (req, r
     });
   } catch (err) {
     console.error('Error responding to rep expense request:', err);
-    res.status(500).json({ success: false, message: 'فشل في تسجيل قرار المدير: ' + err.message });
+    res.status(err.status || 500).json({ success: false, message: err.status ? err.message : 'فشل في تسجيل قرار المدير' });
   }
 });
 

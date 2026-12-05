@@ -8,6 +8,7 @@ import { api, socket } from '../../services/api';
 import Modal from '../../components/Modal';
 import QRScannerModal from '../../components/QRScannerModal';
 import { useDebounce } from '../../hooks/useDebounce';
+import { escapeHtml } from '../../utils/htmlSanitizer';
 
 export default function ReturnsPage() {
   const [returns, setReturns] = useState([]);
@@ -292,10 +293,10 @@ export default function ReturnsPage() {
       <tr>
         <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; text-align: center;">${idx + 1}</td>
         <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold;">
-          ${it.product_name}
-          ${it.serial_numbers && it.serial_numbers.length ? `<br><small style="color: #4338ca; font-family: monospace;">سيريال: ${it.serial_numbers.join(', ')}</small>` : ''}
+          ${escapeHtml(it.product_name)}
+          ${it.serial_numbers && it.serial_numbers.length ? `<br><small style="color: #4338ca; font-family: monospace;">سيريال: ${it.serial_numbers.map(escapeHtml).join(', ')}</small>` : ''}
         </td>
-        <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; text-align: center;">${it.quantity}</td>
+        <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; text-align: center;">${Number(it.quantity || 0)}</td>
         <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; text-align: center;">${Number(it.unit_price).toFixed(2)} ج.م</td>
         <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; text-align: left; font-weight: bold;">${Number(it.total_refund).toFixed(2)} ج.م</td>
       </tr>
@@ -312,7 +313,7 @@ export default function ReturnsPage() {
       <html dir="rtl" lang="ar">
       <head>
         <meta charset="utf-8">
-        <title>إشعار مرتجع مبيعات - ${ret.return_number}</title>
+        <title>إشعار مرتجع مبيعات - ${escapeHtml(ret.return_number)}</title>
         <style>
           body { font-family: 'Segoe UI', Tahoma, Arial, sans-serif; direction: rtl; padding: 25px; color: #1e293b; background: #fff; }
           .receipt-box { max-width: 650px; margin: auto; border: 1px solid #cbd5e1; padding: 20px; border-radius: 12px; }
@@ -334,12 +335,12 @@ export default function ReturnsPage() {
           </div>
           <table class="meta-table">
             <tr>
-              <td><b>رقم الإشعار:</b> <span style="font-family: monospace;">${ret.return_number}</span></td>
-              <td style="text-align: left;"><b>التاريخ:</b> ${new Date(ret.created_at).toLocaleDateString('ar-EG')}</td>
+              <td><b>رقم الإشعار:</b> <span style="font-family: monospace;">${escapeHtml(ret.return_number)}</span></td>
+              <td style="text-align: left;"><b>التاريخ:</b> ${escapeHtml(new Date(ret.created_at).toLocaleDateString('ar-EG'))}</td>
             </tr>
             <tr>
-              <td><b>العميل:</b> ${ret.customer_name || 'عميل نقدي'}</td>
-              <td style="text-align: left;"><b>طريقة الرد:</b> ${methodLabels[ret.refund_method] || ret.refund_method}</td>
+              <td><b>العميل:</b> ${escapeHtml(ret.customer_name || 'عميل نقدي')}</td>
+              <td style="text-align: left;"><b>طريقة الرد:</b> ${escapeHtml(methodLabels[ret.refund_method] || ret.refund_method)}</td>
             </tr>
           </table>
 
@@ -363,7 +364,7 @@ export default function ReturnsPage() {
               <span>إجمالي المبلغ المسترد:</span>
               <span style="font-family: monospace;">${Number(ret.total_refund_amount).toFixed(2)} ج.م</span>
             </div>
-            ${ret.notes ? `<div style="font-size: 11px; color: #64748b; margin-top: 4px;"><b>سبب/ملاحظات المرتجع:</b> ${ret.notes}</div>` : ''}
+            ${ret.notes ? `<div style="font-size: 11px; color: #64748b; margin-top: 4px;"><b>سبب/ملاحظات المرتجع:</b> ${escapeHtml(ret.notes)}</div>` : ''}
           </div>
 
           <div class="footer">

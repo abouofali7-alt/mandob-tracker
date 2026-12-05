@@ -1,10 +1,12 @@
 const express = require('express');
 const router = express.Router();
 const { db } = require('../config/db');
-const { verifyToken } = require('../middleware/auth');
+const { verifyToken, requireAdminOrPermission } = require('../middleware/auth');
+
+const requireReturnsAccess = requireAdminOrPermission('returns', 'sales');
 
 // POST /api/returns (Create a new return)
-router.post('/', verifyToken, async (req, res) => {
+router.post('/', verifyToken, requireReturnsAccess, async (req, res) => {
   const { customer_id, invoice_id, refund_method = 'cash', notes = '', items } = req.body;
 
   if (!items || !items.length) {
@@ -31,6 +33,43 @@ router.post('/', verifyToken, async (req, res) => {
       targetCustomerId = walkIn.id;
     }
 
+    const parsedInvoiceId = invoice_id ? Number(invoice_id) : null;
+    if (invoice_id && (!Number.isInteger(parsedInvoiceId) || parsedInvoiceId <= 0)) {
+      return res.status(400).json({ success: false, message: 'رقم الفاتورة غير صالح' });
+    }
+
+    let invoiceRecord = null;
+    const invoiceItemsByProduct = new Map();
+    const priorReturnedByProduct = new Map();
+    if (parsedInvoiceId) {
+      invoiceRecord = await db.getAsync('SELECT id, customer_id FROM invoices WHERE id = ?', [parsedInvoiceId]);
+      if (!invoiceRecord) {
+        return res.status(404).json({ success: false, message: 'الفاتورة المرتبطة بالمرتجع غير موجودة' });
+      }
+      if (targetCustomerId && invoiceRecord.customer_id && Number(invoiceRecord.customer_id) !== Number(targetCustomerId)) {
+        return res.status(400).json({ success: false, message: 'الفاتورة المحددة لا تخص هذا العميل' });
+      }
+      const origItems = await db.allAsync('SELECT product_id, quantity, unit_price FROM invoice_items WHERE invoice_id = ?', [parsedInvoiceId]);
+      for (const oi of origItems) {
+        const prev = invoiceItemsByProduct.get(oi.product_id) || { quantity: 0, unit_price: Number(oi.unit_price) || 0 };
+        invoiceItemsByProduct.set(oi.product_id, {
+          quantity: prev.quantity + Number(oi.quantity || 0),
+          unit_price: Number(oi.unit_price) || prev.unit_price
+        });
+      }
+      const prevReturns = await db.allAsync(
+        `SELECT ri.product_id, SUM(ri.quantity) AS returned_qty
+         FROM return_items ri
+         JOIN returns r ON ri.return_id = r.id
+         WHERE r.invoice_id = ?
+         GROUP BY ri.product_id`,
+        [parsedInvoiceId]
+      );
+      for (const pr of prevReturns) {
+        priorReturnedByProduct.set(pr.product_id, Number(pr.returned_qty || 0));
+      }
+    }
+
     // Validate items and compute refund amount
     let totalRefundAmount = 0;
     const validatedItems = [];
@@ -38,13 +77,44 @@ router.post('/', verifyToken, async (req, res) => {
     for (const item of items) {
       const pId = Number(item.product_id);
       const qty = Number(item.quantity);
-      const price = Number(item.unit_price) || 0;
+      const requestedPrice = Number(item.unit_price);
 
-      if (qty <= 0) continue;
+      if (!Number.isInteger(pId) || pId <= 0) {
+        return res.status(400).json({ success: false, message: 'معرّف الصنف غير صالح' });
+      }
+      if (!Number.isInteger(qty) || qty <= 0) {
+        return res.status(400).json({ success: false, message: 'كمية المرتجع يجب أن تكون عدداً صحيحاً أكبر من صفر' });
+      }
 
       const product = await db.getAsync('SELECT id, name, unit_price, stock_quantity, item_type, has_serial FROM products WHERE id = ?', [pId]);
       if (!product) {
         return res.status(400).json({ success: false, message: `المنتج رقم ${pId} غير موجود` });
+      }
+
+      let price = Number.isFinite(requestedPrice) ? requestedPrice : Number(product.unit_price || 0);
+      if (parsedInvoiceId) {
+        const invItem = invoiceItemsByProduct.get(pId);
+        if (!invItem) {
+          return res.status(400).json({ success: false, message: `الصنف (${product.name}) غير مدرج في الفاتورة المحددة` });
+        }
+        const alreadyReturned = priorReturnedByProduct.get(pId) || 0;
+        const maxReturnable = invItem.quantity - alreadyReturned;
+        if (qty > maxReturnable) {
+          return res.status(400).json({
+            success: false,
+            message: `الكمية المرتجعة للصنف (${product.name}) تتجاوز المتبقي القابل للإرجاع (${Math.max(0, maxReturnable)})`
+          });
+        }
+        priorReturnedByProduct.set(pId, alreadyReturned + qty);
+        // Authoritative invoice unit price
+        price = invItem.unit_price;
+      } else {
+        if (!Number.isFinite(price) || price < 0) {
+          return res.status(400).json({ success: false, message: `سعر المرتجع للصنف (${product.name}) غير صالح` });
+        }
+        if (req.user?.role !== 'admin' && price > Number(product.unit_price || 0)) {
+          price = Number(product.unit_price || 0);
+        }
       }
 
       const itemRefund = qty * price;
@@ -92,6 +162,13 @@ router.post('/', verifyToken, async (req, res) => {
               message: `السيريال (${sn}) للصنف (${product.name}) لم يتم بيعه أو تم إرجاعه بالفعل (حالته الحالية: ${serialRecord.status === 'in_stock' ? 'موجود بالمخزن' : serialRecord.status})، يحظر إرجاعه!`
             });
           }
+
+          if (parsedInvoiceId && serialRecord.sold_invoice_id && Number(serialRecord.sold_invoice_id) !== parsedInvoiceId) {
+            return res.status(400).json({
+              success: false,
+              message: `السيريال (${sn}) لم يتم بيعه ضمن الفاتورة المحددة!`
+            });
+          }
         }
       }
 
@@ -115,64 +192,73 @@ router.post('/', verifyToken, async (req, res) => {
     const rand = Math.floor(1000 + Math.random() * 9000);
     const returnNumber = `RET-${dateStr}-${rand}`;
 
-    // 1. Insert Return Record
-    const returnRes = await db.runAsync(
-      `INSERT INTO returns 
-       (return_number, customer_id, invoice_id, total_refund_amount, refund_method, notes)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [
-        returnNumber,
-        targetCustomerId,
-        invoice_id ? Number(invoice_id) : null,
-        totalRefundAmount,
-        refund_method,
-        notes || ''
-      ]
-    );
-
-    const returnId = returnRes.lastID;
-
-    // 2. Insert items, update stock & serials
-    for (const vItem of validatedItems) {
-      const serialsJson = JSON.stringify(vItem.serial_numbers || []);
-      await db.runAsync(
-        `INSERT INTO return_items 
-         (return_id, product_id, quantity, unit_price, total_refund, serial_numbers)
+    const returnId = await db.runInTransaction(async (tx) => {
+      // 1. Insert Return Record
+      const returnRes = await tx.runAsync(
+        `INSERT INTO returns 
+         (return_number, customer_id, invoice_id, total_refund_amount, refund_method, notes)
          VALUES (?, ?, ?, ?, ?, ?)`,
-        [returnId, vItem.product_id, vItem.quantity, vItem.unit_price, vItem.total_refund, serialsJson]
+        [
+          returnNumber,
+          targetCustomerId,
+          parsedInvoiceId || null,
+          totalRefundAmount,
+          refund_method,
+          notes || ''
+        ]
       );
 
-      // Increase stock in warehouse
-      if (vItem.item_type !== 'service') {
-        await db.runAsync(
-          'UPDATE products SET stock_quantity = stock_quantity + ? WHERE id = ?',
-          [vItem.quantity, vItem.product_id]
+      const newReturnId = returnRes.lastID;
+
+      // 2. Insert items, update stock & serials atomically
+      for (const vItem of validatedItems) {
+        const serialsJson = JSON.stringify(vItem.serial_numbers || []);
+        await tx.runAsync(
+          `INSERT INTO return_items 
+           (return_id, product_id, quantity, unit_price, total_refund, serial_numbers)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          [newReturnId, vItem.product_id, vItem.quantity, vItem.unit_price, vItem.total_refund, serialsJson]
+        );
+
+        // Increase stock in warehouse
+        if (vItem.item_type !== 'service') {
+          await tx.runAsync(
+            'UPDATE products SET stock_quantity = stock_quantity + ? WHERE id = ?',
+            [vItem.quantity, vItem.product_id]
+          );
+        }
+
+        // Restore serials back to 'in_stock' in main warehouse (guarded against concurrent return)
+        if (vItem.serial_numbers && vItem.serial_numbers.length > 0) {
+          for (const sn of vItem.serial_numbers) {
+            const serialTrimmed = sn.trim();
+            if (!serialTrimmed) continue;
+
+            const serialUpd = await tx.runAsync(
+              `UPDATE product_serials 
+               SET status = 'in_stock', warehouse = 'main', sold_invoice_id = NULL, notes = ?
+               WHERE product_id = ? AND serial_number = ? AND status = 'sold'`,
+              [`مرتجع بفاتورة ${returnNumber}`, vItem.product_id, serialTrimmed]
+            );
+            if (!serialUpd || serialUpd.changes !== 1) {
+              const err = new Error(`السيريال (${serialTrimmed}) لم يعد متاحاً للإرجاع (تم إرجاعه بالفعل)`);
+              err.status = 409;
+              throw err;
+            }
+          }
+        }
+      }
+
+      // 3. Handle refund balance adjustment
+      if (refund_method === 'credit_deduction' && targetCustomerId) {
+        await tx.runAsync(
+          'UPDATE customers SET balance = MAX(0, COALESCE(balance, 0) - ?) WHERE id = ?',
+          [totalRefundAmount, targetCustomerId]
         );
       }
 
-      // Restore serials back to 'in_stock' in main warehouse
-      if (vItem.serial_numbers && vItem.serial_numbers.length > 0) {
-        for (const sn of vItem.serial_numbers) {
-          const serialTrimmed = sn.trim();
-          if (!serialTrimmed) continue;
-
-          await db.runAsync(
-            `UPDATE product_serials 
-             SET status = 'in_stock', warehouse = 'main', sold_invoice_id = NULL, notes = ?
-             WHERE product_id = ? AND serial_number = ?`,
-            [`مرتجع بفاتورة ${returnNumber}`, vItem.product_id, serialTrimmed]
-          );
-        }
-      }
-    }
-
-    // 3. Handle refund balance adjustment
-    if (refund_method === 'credit_deduction' && targetCustomerId) {
-      await db.runAsync(
-        'UPDATE customers SET balance = balance - ? WHERE id = ?',
-        [totalRefundAmount, targetCustomerId]
-      );
-    }
+      return newReturnId;
+    });
 
     // 4. Fetch full return details
     const completeReturn = {
@@ -190,7 +276,11 @@ router.post('/', verifyToken, async (req, res) => {
 
     const io = req.app.get('io');
     if (io) {
-      io.emit('new-return', completeReturn);
+      io.to('role:admin')
+        .to('perm:returns')
+        .to('perm:reports')
+        .to(`user:${req.user.id}`)
+        .emit('new-return', completeReturn);
     }
 
     res.status(201).json({
@@ -201,12 +291,15 @@ router.post('/', verifyToken, async (req, res) => {
 
   } catch (err) {
     console.error('Error creating return:', err);
-    res.status(500).json({ success: false, message: 'خطأ أثناء إنشاء فاتورة المرتجع: ' + err.message });
+    if (err.status) {
+      return res.status(err.status).json({ success: false, message: err.message });
+    }
+    res.status(500).json({ success: false, message: 'خطأ أثناء إنشاء فاتورة المرتجع' });
   }
 });
 
 // GET /api/returns (List all returns)
-router.get('/', verifyToken, async (req, res) => {
+router.get('/', verifyToken, requireReturnsAccess, async (req, res) => {
   try {
     const returns = await db.allAsync(`
       SELECT r.*, 
@@ -228,7 +321,7 @@ router.get('/', verifyToken, async (req, res) => {
 });
 
 // GET /api/returns/:id (Get full return details)
-router.get('/:id', verifyToken, async (req, res) => {
+router.get('/:id', verifyToken, requireReturnsAccess, async (req, res) => {
   const returnId = req.params.id;
   try {
     const returnRecord = await db.getAsync(`
@@ -276,7 +369,7 @@ router.get('/:id', verifyToken, async (req, res) => {
 });
 
 // GET /api/returns/lookup-serial/:serial (Lookup sold invoice by serial)
-router.get('/lookup-serial/:serial', verifyToken, async (req, res) => {
+router.get('/lookup-serial/:serial', verifyToken, requireReturnsAccess, async (req, res) => {
   const serial = req.params.serial ? req.params.serial.trim() : '';
   if (!serial) {
     return res.status(400).json({ success: false, message: 'يرجى إدخال رقم السيريال' });

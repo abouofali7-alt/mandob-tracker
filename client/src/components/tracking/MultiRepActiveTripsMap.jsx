@@ -3,6 +3,7 @@ import mapboxgl from 'mapbox-gl';
 import 'mapbox-gl/dist/mapbox-gl.css';
 import { useMapboxToken, getMapboxTokenSync } from '../../services/mapboxConfig';
 import { socket, api } from '../../services/api';
+import { escapeHtml } from '../../utils/htmlSanitizer';
 import { 
   Truck, Navigation, Layers, MapPin, Building2, 
   Maximize2, Minimize2, Eye, Compass, RefreshCw, 
@@ -310,7 +311,7 @@ export default function MultiRepActiveTripsMap({
     el.innerHTML = `
       <div style="background: #0f172a; border: 2.5px solid #60a5fa; border-radius: 12px; padding: 4px 10px; color: #ffffff; font-weight: 900; font-size: 11px; box-shadow: 0 4px 14px rgba(0,0,0,0.5); display: flex; align-items: center; gap: 5px; white-space: nowrap;">
         <span style="font-size: 14px;">🏢</span>
-        <span>${hqCoords.name}</span>
+        <span>${escapeHtml(hqCoords.name)}</span>
         <span style="background: rgba(59, 130, 246, 0.4); color: #93c5fd; font-size: 9px; padding: 1px 5px; border-radius: 4px;">المقر</span>
       </div>
       <div style="width: 0; height: 0; border-left: 6px solid transparent; border-right: 6px solid transparent; border-top: 8px solid #60a5fa; margin-top: -1px;"></div>
@@ -319,8 +320,8 @@ export default function MultiRepActiveTripsMap({
 
     const popupHtml = `
       <div style="text-align: right; direction: rtl; font-family: sans-serif; padding: 4px;">
-        <div style="font-weight: 900; font-size: 13px; color: #0f172a; margin-bottom: 2px;">🏢 ${hqCoords.name}</div>
-        <div style="font-size: 11px; color: #64748b; line-height: 1.4;">${hqCoords.address}</div>
+        <div style="font-weight: 900; font-size: 13px; color: #0f172a; margin-bottom: 2px;">🏢 ${escapeHtml(hqCoords.name)}</div>
+        <div style="font-size: 11px; color: #64748b; line-height: 1.4;">${escapeHtml(hqCoords.address)}</div>
         <div style="margin-top: 6px; font-size: 10px; color: #2563eb; font-weight: bold;">نقطة انطلاق وعودة المناديب 🏁</div>
       </div>
     `;
@@ -372,13 +373,13 @@ export default function MultiRepActiveTripsMap({
         el.style.cursor = 'pointer';
 
         el.innerHTML = `
-          <div style="background: ${rep.colorTheme.bg}; border: 2px solid #ffffff; border-radius: 12px; padding: 3px 8px; color: #ffffff; font-weight: 800; font-size: 10px; box-shadow: 0 4px 12px rgba(0,0,0,0.45); display: flex; align-items: center; gap: 4px; white-space: nowrap;">
+          <div style="background: ${escapeHtml(rep.colorTheme.bg)}; border: 2px solid #ffffff; border-radius: 12px; padding: 3px 8px; color: #ffffff; font-weight: 800; font-size: 10px; box-shadow: 0 4px 12px rgba(0,0,0,0.45); display: flex; align-items: center; gap: 4px; white-space: nowrap;">
             <span>🚗</span>
-            <span>${rep.rep_name}</span>
+            <span>${escapeHtml(rep.rep_name)}</span>
             <span class="rep-speed-val" style="background: rgba(15, 23, 42, 0.7); color: #38bdf8; font-size: 9px; font-weight: 700; padding: 1px 4px; border-radius: 4px; font-family: monospace;">${Math.round(rep.speed || 0)} كم/س</span>
           </div>
-          <div style="width: 0; height: 0; border-left: 5px solid transparent; border-right: 5px solid transparent; border-top: 7px solid ${rep.colorTheme.bg}; margin-top: -1px;"></div>
-          <div style="width: 5px; height: 5px; background: ${rep.colorTheme.bg}; border-radius: 9999px; box-shadow: 0 0 6px ${rep.colorTheme.border}; margin-top: -2px;"></div>
+          <div style="width: 0; height: 0; border-left: 5px solid transparent; border-right: 5px solid transparent; border-top: 7px solid ${escapeHtml(rep.colorTheme.bg)}; margin-top: -1px;"></div>
+          <div style="width: 5px; height: 5px; background: ${escapeHtml(rep.colorTheme.bg)}; border-radius: 9999px; box-shadow: 0 0 6px ${escapeHtml(rep.colorTheme.border)}; margin-top: -2px;"></div>
         `;
 
         const totalRemainingStops = (rep.assigned_customers || []).filter(c => c.delivery_status !== 'delivered').length;
@@ -387,13 +388,13 @@ export default function MultiRepActiveTripsMap({
         const popupHtml = `
           <div style="text-align: right; direction: rtl; font-family: sans-serif; min-width: 190px; padding: 6px;">
             <div style="display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid #e2e8f0; padding-bottom: 6px; margin-bottom: 6px;">
-              <div style="font-weight: 900; font-size: 13px; color: #0f172a;">🚗 ${rep.rep_name}</div>
-              <span style="font-size: 10px; font-weight: bold; background: ${rep.colorTheme.badgeBg}; color: ${rep.colorTheme.badgeText}; padding: 1px 6px; border-radius: 4px;">
-                رحلة #${rep.trip_id}
+              <div style="font-weight: 900; font-size: 13px; color: #0f172a;">🚗 ${escapeHtml(rep.rep_name)}</div>
+              <span style="font-size: 10px; font-weight: bold; background: ${escapeHtml(rep.colorTheme.badgeBg)}; color: ${escapeHtml(rep.colorTheme.badgeText)}; padding: 1px 6px; border-radius: 4px;">
+                رحلة #${Number(rep.trip_id)}
               </span>
             </div>
             <div style="font-size: 11px; color: #475569; margin-bottom: 4px;">
-              📞 الهاتف: <b>${rep.rep_phone || 'بدون هاتف'}</b>
+              📞 الهاتف: <b>${escapeHtml(rep.rep_phone || 'بدون هاتف')}</b>
             </div>
             <div style="font-size: 11px; color: #475569; margin-bottom: 4px;">
               📍 المحطات المتبقية: <b style="color: #2563eb;">${totalRemainingStops}</b>
@@ -462,10 +463,10 @@ export default function MultiRepActiveTripsMap({
 
         const popupHtml = `
           <div style="text-align: right; direction: rtl; font-family: sans-serif; padding: 4px; font-size: 11px;">
-            <div style="font-weight: 900; color: #0f172a; margin-bottom: 2px;">📍 ${stop.customer_name}</div>
-            <div style="color: #64748b; font-size: 10px; margin-bottom: 3px;">${stop.address || stop.customer_location_address || 'عنوان العميل'}</div>
-            <div style="font-size: 10px; font-weight: bold; color: ${rep.colorTheme.bg}; margin-bottom: 2px;">
-              المندوب المكلف: ${rep.rep_name}
+            <div style="font-weight: 900; color: #0f172a; margin-bottom: 2px;">📍 ${escapeHtml(stop.customer_name)}</div>
+            <div style="color: #64748b; font-size: 10px; margin-bottom: 3px;">${escapeHtml(stop.address || stop.customer_location_address || 'عنوان العميل')}</div>
+            <div style="font-size: 10px; font-weight: bold; color: ${escapeHtml(rep.colorTheme.bg)}; margin-bottom: 2px;">
+              المندوب المكلف: ${escapeHtml(rep.rep_name)}
             </div>
             <div style="font-size: 10px; color: ${isDelivered ? '#10b981' : '#f59e0b'}; font-weight: bold;">
               ${isDelivered ? '✅ تم التسليم وإصدار الفاتورة' : '⏳ بانتظار وصول المندوب'}

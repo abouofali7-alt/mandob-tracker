@@ -1,7 +1,8 @@
 const express = require('express');
 const router = express.Router();
 const { db } = require('../config/db');
-const { verifyToken, requireAdmin, requireAdminOrActionToken } = require('../middleware/auth');
+const { verifyToken, requireAdmin, requireAdminOrPermission, requireScopedActionToken } = require('../middleware/auth');
+const requirePurchaseAction = requireScopedActionToken({ actionTypes: ['edit', 'delete'], resourceNames: ['فاتورة شراء', 'purchase'] });
 const {
   resolveSideVehicleId,
   adjustVehicleProductStock,
@@ -57,7 +58,8 @@ function resolvePurchaseItemAllocations(item) {
 /**
  * Applies warehouse stock additions, per-vehicle stock & transfer logs, and per-warehouse serials for one purchase item.
  */
-async function applyPurchaseItemStockAndSerials({ item, purchaseId, purchaseNumber, userId, cost, soldSerialsSet }) {
+async function applyPurchaseItemStockAndSerials({ item, purchaseId, purchaseNumber, userId, cost, soldSerialsSet, executor = null }) {
+  const exec = executor || db;
   const { qty, mainQty, sideQty, mainSerials, sideAllocations } = resolvePurchaseItemAllocations(item);
   const totalCost = item._computedTotalCost !== undefined ? item._computedTotalCost : (qty * cost);
 
@@ -65,8 +67,8 @@ async function applyPurchaseItemStockAndSerials({ item, purchaseId, purchaseNumb
   const resolvedAllocMap = new Map();
   const serialAllocBuckets = [];
   for (const alloc of sideAllocations) {
-    const resolvedVId = await resolveSideVehicleId(alloc.vehicle_id);
-    const vehRow = await db.getAsync('SELECT name FROM side_warehouses WHERE id = ?', [resolvedVId]);
+    const resolvedVId = await resolveSideVehicleId(alloc.vehicle_id, exec);
+    const vehRow = await exec.getAsync('SELECT name FROM side_warehouses WHERE id = ?', [resolvedVId]);
     const vehName = vehRow?.name || alloc.vehicle_name || `عربية #${resolvedVId}`;
 
     const existing = resolvedAllocMap.get(resolvedVId);
@@ -83,7 +85,7 @@ async function applyPurchaseItemStockAndSerials({ item, purchaseId, purchaseNumb
   }
   const storedAllocations = Array.from(resolvedAllocMap.values());
 
-  await db.runAsync(`
+  await exec.runAsync(`
     INSERT INTO purchase_items (purchase_id, product_id, quantity, unit_cost, total_cost, main_quantity, side_quantity, side_allocations_json, discount_type, discount_percent, discount_amount)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `, [
@@ -101,7 +103,7 @@ async function applyPurchaseItemStockAndSerials({ item, purchaseId, purchaseNumb
   ]);
 
   // Update main warehouse stock and purchase_price
-  await db.runAsync(`
+  await exec.runAsync(`
     UPDATE products 
     SET stock_quantity = stock_quantity + ?,
         purchase_price = ?
@@ -111,33 +113,29 @@ async function applyPurchaseItemStockAndSerials({ item, purchaseId, purchaseNumb
   // Apply per-vehicle side stock (adjustVehicleProductStock updates side_warehouse_stock & syncs products.side_stock_quantity)
   for (const alloc of storedAllocations) {
     if (alloc.quantity > 0) {
-      await adjustVehicleProductStock(alloc.vehicle_id, item.product_id, alloc.quantity);
-      try {
-        await db.runAsync(`
-          INSERT INTO inventory_transfers 
-          (transfer_number, product_id, from_warehouse, to_warehouse, side_warehouse_id, to_side_warehouse_id, quantity, transfer_type, notes, user_id)
-          VALUES (?, ?, 'supplier', 'side', ?, ?, ?, 'purchase_split', ?, ?)
-        `, [
-          `${purchaseNumber}-${item.product_id}-V${alloc.vehicle_id}`,
-          item.product_id,
-          alloc.vehicle_id,
-          alloc.vehicle_id,
-          alloc.quantity,
-          `توريد مشتريات إلى 🚐 ${alloc.vehicle_name} فاتورة ${purchaseNumber}`,
-          userId || 1
-        ]);
-      } catch (trfErr) {}
+      await adjustVehicleProductStock(alloc.vehicle_id, item.product_id, alloc.quantity, exec);
+      await exec.runAsync(`
+        INSERT INTO inventory_transfers 
+        (transfer_number, product_id, from_warehouse, to_warehouse, side_warehouse_id, to_side_warehouse_id, quantity, transfer_type, notes, user_id)
+        VALUES (?, ?, 'supplier', 'side', ?, ?, ?, 'purchase_split', ?, ?)
+      `, [
+        `${purchaseNumber}-${item.product_id}-V${alloc.vehicle_id}`,
+        item.product_id,
+        alloc.vehicle_id,
+        alloc.vehicle_id,
+        alloc.quantity,
+        `توريد مشتريات إلى 🚐 ${alloc.vehicle_name} فاتورة ${purchaseNumber}`,
+        userId || 1
+      ]);
     }
   }
 
   if (mainQty > 0) {
-    try {
-      await db.runAsync(`
-        INSERT INTO inventory_transfers 
-        (transfer_number, product_id, from_warehouse, to_warehouse, quantity, transfer_type, notes, user_id)
-        VALUES (?, ?, 'supplier', 'main', ?, 'purchase_split', ?, ?)
-      `, [`${purchaseNumber}-${item.product_id}-M`, item.product_id, mainQty, `توريد مشتريات للمقر الرئيسي فاتورة ${purchaseNumber}`, userId || 1]);
-    } catch (trfErr) {}
+    await exec.runAsync(`
+      INSERT INTO inventory_transfers 
+      (transfer_number, product_id, from_warehouse, to_warehouse, quantity, transfer_type, notes, user_id)
+      VALUES (?, ?, 'supplier', 'main', ?, 'purchase_split', ?, ?)
+    `, [`${purchaseNumber}-${item.product_id}-M`, item.product_id, mainQty, `توريد مشتريات للمقر الرئيسي فاتورة ${purchaseNumber}`, userId || 1]);
   }
 
   // Register serial numbers mapped directly to Main or exact Vehicle
@@ -145,7 +143,7 @@ async function applyPurchaseItemStockAndSerials({ item, purchaseId, purchaseNumb
   if (hasExplicitBuckets) {
     for (const s of mainSerials) {
       if (!soldSerialsSet?.has(s)) {
-        await db.runAsync(`
+        await exec.runAsync(`
           INSERT INTO product_serials (product_id, serial_number, purchase_id, status, warehouse, side_warehouse_id)
           VALUES (?, ?, ?, 'in_stock', 'main', NULL)
         `, [item.product_id, s, purchaseId]);
@@ -154,7 +152,7 @@ async function applyPurchaseItemStockAndSerials({ item, purchaseId, purchaseNumb
     for (const bucket of serialAllocBuckets) {
       for (const s of bucket.serials) {
         if (!soldSerialsSet?.has(s)) {
-          await db.runAsync(`
+          await exec.runAsync(`
             INSERT INTO product_serials (product_id, serial_number, purchase_id, status, warehouse, side_warehouse_id)
             VALUES (?, ?, ?, 'in_stock', 'side', ?)
           `, [item.product_id, s, purchaseId, bucket.resolvedVId]);
@@ -167,7 +165,7 @@ async function applyPurchaseItemStockAndSerials({ item, purchaseId, purchaseNumb
     for (let m = 0; m < mainQty && idx < flatSerials.length; m++, idx++) {
       const s = flatSerials[idx];
       if (!soldSerialsSet?.has(s)) {
-        await db.runAsync(`
+        await exec.runAsync(`
           INSERT INTO product_serials (product_id, serial_number, purchase_id, status, warehouse, side_warehouse_id)
           VALUES (?, ?, ?, 'in_stock', 'main', NULL)
         `, [item.product_id, s, purchaseId]);
@@ -177,7 +175,7 @@ async function applyPurchaseItemStockAndSerials({ item, purchaseId, purchaseNumb
       for (let q = 0; q < bucket.quantity && idx < flatSerials.length; q++, idx++) {
         const s = flatSerials[idx];
         if (!soldSerialsSet?.has(s)) {
-          await db.runAsync(`
+          await exec.runAsync(`
             INSERT INTO product_serials (product_id, serial_number, purchase_id, status, warehouse, side_warehouse_id)
             VALUES (?, ?, ?, 'in_stock', 'side', ?)
           `, [item.product_id, s, purchaseId, bucket.resolvedVId]);
@@ -187,7 +185,7 @@ async function applyPurchaseItemStockAndSerials({ item, purchaseId, purchaseNumb
     while (idx < flatSerials.length) {
       const s = flatSerials[idx++];
       if (!soldSerialsSet?.has(s)) {
-        await db.runAsync(`
+        await exec.runAsync(`
           INSERT INTO product_serials (product_id, serial_number, purchase_id, status, warehouse, side_warehouse_id)
           VALUES (?, ?, ?, 'in_stock', 'main', NULL)
         `, [item.product_id, s, purchaseId]);
@@ -199,13 +197,14 @@ async function applyPurchaseItemStockAndSerials({ item, purchaseId, purchaseNumb
 /**
  * Safely reverts stock additions (main + per-vehicle) previously applied by a purchase invoice.
  */
-async function revertPurchaseItemsStock(purchaseId) {
-  const oldItems = await db.allAsync('SELECT * FROM purchase_items WHERE purchase_id = ?', [purchaseId]);
+async function revertPurchaseItemsStock(purchaseId, executor = null) {
+  const exec = executor || db;
+  const oldItems = await exec.allAsync('SELECT * FROM purchase_items WHERE purchase_id = ?', [purchaseId]);
   for (const oldIt of oldItems) {
     const oldMain = oldIt.main_quantity !== undefined && oldIt.main_quantity !== null ? Number(oldIt.main_quantity) : Number(oldIt.quantity);
     const oldSide = oldIt.side_quantity !== undefined && oldIt.side_quantity !== null ? Number(oldIt.side_quantity) : 0;
 
-    await db.runAsync(
+    await exec.runAsync(
       `UPDATE products SET stock_quantity = MAX(0, stock_quantity - ?) WHERE id = ?`,
       [oldMain, oldIt.product_id]
     );
@@ -222,28 +221,28 @@ async function revertPurchaseItemsStock(purchaseId) {
       for (const alloc of parsedAllocs) {
         const q = Number(alloc.quantity) || 0;
         if (q > 0 && alloc.vehicle_id) {
-          await db.runAsync(
+          await exec.runAsync(
             `UPDATE side_warehouse_stock SET quantity = MAX(0, quantity - ?), updated_at = CURRENT_TIMESTAMP
              WHERE warehouse_id = ? AND product_id = ?`,
             [q, Number(alloc.vehicle_id), oldIt.product_id]
           );
         }
       }
-      await syncProductSideStockTotal(db, oldIt.product_id);
+      await syncProductSideStockTotal(exec, oldIt.product_id);
     } else if (oldSide > 0) {
-      const defVId = await resolveSideVehicleId(null);
-      await db.runAsync(
+      const defVId = await resolveSideVehicleId(null, exec);
+      await exec.runAsync(
         `UPDATE side_warehouse_stock SET quantity = MAX(0, quantity - ?), updated_at = CURRENT_TIMESTAMP
          WHERE warehouse_id = ? AND product_id = ?`,
         [oldSide, defVId, oldIt.product_id]
       );
-      await syncProductSideStockTotal(db, oldIt.product_id);
+      await syncProductSideStockTotal(exec, oldIt.product_id);
     }
   }
 }
 
 // GET /api/purchases - List all purchase bills
-router.get('/', verifyToken, async (req, res) => {
+router.get('/', verifyToken, requireAdminOrPermission('purchases', 'suppliers', 'reports'), async (req, res) => {
   try {
     const { supplier_id, payment_status, from_date, to_date } = req.query;
     let query = `
@@ -283,7 +282,7 @@ router.get('/', verifyToken, async (req, res) => {
 });
 
 // GET /api/purchases/:id - Get purchase details with items & serials
-router.get('/:id', verifyToken, async (req, res) => {
+router.get('/:id', verifyToken, requireAdminOrPermission('purchases', 'suppliers', 'reports'), async (req, res) => {
   try {
     const { id } = req.params;
     const purchase = await db.getAsync(`
@@ -476,6 +475,11 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
       return res.status(400).json({ success: false, message: 'يجب إضافة صنف واحد على الأقل في الفاتورة' });
     }
 
+    const supplierExists = await db.getAsync('SELECT id FROM suppliers WHERE id = ?', [supplier_id]);
+    if (!supplierExists) {
+      return res.status(404).json({ success: false, message: 'المورد غير موجود' });
+    }
+
     // 1. Strict Serial Duplication Validation
     const serialCheck = await validatePurchaseSerials(items);
     if (!serialCheck.valid) {
@@ -487,20 +491,37 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
     const randNum = Math.floor(1000 + Math.random() * 9000);
     const purchaseNumber = `PUR-${dateStr}-${randNum}`;
 
-    // 2. Calculate totals with per-item discounts
+    // 2. Validate quantities, costs, allocations & calculate totals
     let totalAmount = 0;
     for (const item of items) {
-      const qty = Number(item.quantity) || 1;
-      const cost = Number(item.unit_cost) || 0;
+      const qty = Number(item.quantity);
+      const cost = Number(item.unit_cost);
+      if (!Number.isInteger(qty) || qty <= 0) {
+        return res.status(400).json({ success: false, message: 'كمية كل صنف يجب أن تكون عدداً صحيحاً موجباً' });
+      }
+      if (!Number.isFinite(cost) || cost < 0) {
+        return res.status(400).json({ success: false, message: 'تكلفة الوحدة لا يمكن أن تكون سالبة' });
+      }
+      const { mainQty, sideQty } = resolvePurchaseItemAllocations(item);
+      if (mainQty + sideQty !== qty) {
+        return res.status(400).json({ success: false, message: `مجموع توزيع المخازن (${mainQty + sideQty}) يجب أن يساوي كمية الصنف (${qty})` });
+      }
+
       const rawCost = qty * cost;
       const dType = item.discount_type === 'percent' ? 'percent' : 'fixed';
       let dAmount = 0;
       let dPercent = 0;
       if (dType === 'percent') {
         dPercent = Number(item.discount_percent || item.discount || 0);
+        if (!Number.isFinite(dPercent) || dPercent < 0 || dPercent > 100) {
+          return res.status(400).json({ success: false, message: 'نسبة الخصم غير صالحة' });
+        }
         dAmount = Math.round(((rawCost * dPercent) / 100) * 100) / 100;
       } else {
         dAmount = Number(item.discount_amount !== undefined ? item.discount_amount : (item.discount || 0));
+        if (!Number.isFinite(dAmount) || dAmount < 0) {
+          return res.status(400).json({ success: false, message: 'مبلغ الخصم غير صالح' });
+        }
         dPercent = rawCost > 0 ? Math.round(((dAmount / rawCost) * 100) * 100) / 100 : 0;
       }
       dAmount = Math.min(rawCost, Math.max(0, dAmount));
@@ -512,7 +533,11 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
       item._computedDiscountType = dType;
     }
 
-    const paid = Number(paid_amount) || 0;
+    const rawPaid = Number(paid_amount || 0);
+    if (!Number.isFinite(rawPaid) || rawPaid < 0) {
+      return res.status(400).json({ success: false, message: 'المبلغ المدفوع غير صالح' });
+    }
+    const paid = Math.min(totalAmount, rawPaid);
     const remaining = Math.max(0, totalAmount - paid);
     const paymentStatus = remaining === 0 ? 'paid' : (paid > 0 ? 'partial' : 'unpaid');
 
@@ -536,43 +561,42 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
       }
     }
 
-    // Insert purchase
-    const purResult = await db.runAsync(`
-      INSERT INTO purchases (
-        purchase_number, supplier_id, total_amount, paid_amount, 
-        remaining_amount, payment_method, payment_status, notes,
-        supplier_location_id, supplier_location_name, supplier_location_address
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `, [purchaseNumber, supplier_id, totalAmount, paid, remaining, payment_method, paymentStatus, notes || '', resSuppLocId, resSuppLocName, resSuppLocAddress]);
+    const purchaseId = await db.runInTransaction(async (tx) => {
+      const purResult = await tx.runAsync(`
+        INSERT INTO purchases (
+          purchase_number, supplier_id, total_amount, paid_amount, 
+          remaining_amount, payment_method, payment_status, notes,
+          supplier_location_id, supplier_location_name, supplier_location_address
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `, [purchaseNumber, supplier_id, totalAmount, paid, remaining, payment_method, paymentStatus, notes || '', resSuppLocId, resSuppLocName, resSuppLocAddress]);
 
-    const purchaseId = purResult.lastID;
+      const newPurchaseId = purResult.lastID;
 
-    // Insert items & update product stock & cost across Main + multiple Side Vehicles
-    for (const item of items) {
-      await applyPurchaseItemStockAndSerials({
-        item,
-        purchaseId,
-        purchaseNumber,
-        userId: req.user?.id || 1,
-        cost: Number(item.unit_cost) || 0,
-        soldSerialsSet: null
-      });
-    }
+      for (const item of items) {
+        await applyPurchaseItemStockAndSerials({
+          item,
+          purchaseId: newPurchaseId,
+          purchaseNumber,
+          userId: req.user.id,
+          cost: Number(item.unit_cost) || 0,
+          soldSerialsSet: null,
+          executor: tx
+        });
+      }
 
-    // Update supplier balance if remaining debt
-    if (remaining > 0) {
-      await db.runAsync(`
-        UPDATE suppliers SET balance = balance + ? WHERE id = ?
-      `, [remaining, supplier_id]);
-    }
+      if (remaining > 0) {
+        await tx.runAsync(`UPDATE suppliers SET balance = balance + ? WHERE id = ?`, [remaining, supplier_id]);
+      }
 
-    // If paid amount > 0, record in supplier_payments
-    if (paid > 0) {
-      await db.runAsync(`
-        INSERT INTO supplier_payments (supplier_id, purchase_id, amount, payment_method, notes)
-        VALUES (?, ?, ?, ?, 'دفعة سداد عند الشراء')
-      `, [supplier_id, purchaseId, paid, payment_method]);
-    }
+      if (paid > 0) {
+        await tx.runAsync(`
+          INSERT INTO supplier_payments (supplier_id, purchase_id, amount, payment_method, notes)
+          VALUES (?, ?, ?, ?, 'دفعة سداد عند الشراء')
+        `, [supplier_id, newPurchaseId, paid, payment_method]);
+      }
+
+      return newPurchaseId;
+    });
 
     res.json({
       success: true,
@@ -584,12 +608,12 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
     });
   } catch (error) {
     console.error('Error creating purchase:', error);
-    res.status(500).json({ success: false, message: 'فشل في حفظ فاتورة الشراء: ' + error.message });
+    res.status(error.status || 500).json({ success: false, message: error.status ? error.message : 'فشل في حفظ فاتورة الشراء' });
   }
 });
 
-// PUT /api/purchases/:id - Edit existing purchase bill (Admin only)
-router.put('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
+// PUT /api/purchases/:id - Edit existing purchase bill (Admin only or action token)
+router.put('/:id', verifyToken, requireAdminOrPermission('purchases'), requirePurchaseAction, async (req, res) => {
   try {
     const { id } = req.params;
     const { 
@@ -618,62 +642,36 @@ router.put('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
       return res.status(400).json({ success: false, message: serialCheck.message });
     }
 
-    // 2. Check if any previously recorded serial for this purchase was ALREADY SOLD
-    const oldSerials = await db.allAsync('SELECT * FROM product_serials WHERE purchase_id = ?', [id]);
-    const soldSerials = oldSerials.filter(s => s.status === 'sold');
-    const soldSerialsSet = new Set(soldSerials.map(s => s.serial_number));
-    if (soldSerials.length > 0) {
-      const newSerialsSet = new Set();
-      items.forEach(it => {
-        const { mainSerials, sideAllocations } = resolvePurchaseItemAllocations(it);
-        mainSerials.forEach(s => newSerialsSet.add(s));
-        sideAllocations.forEach(a => a.serials.forEach(s => newSerialsSet.add(s)));
-        parseSerialsField(it.serial_numbers !== undefined ? it.serial_numbers : it.serials_text).forEach(s => newSerialsSet.add(s));
-      });
-
-      for (const soldS of soldSerials) {
-        if (!newSerialsSet.has(soldS.serial_number)) {
-          return res.status(400).json({
-            success: false,
-            message: `لا يمكن حذف السيريال (${soldS.serial_number}) لأنه تم بيعه بالفعل في فاتورة سابقة!`
-          });
-        }
-      }
-    }
-
-    // 3. Revert old stock impact of this purchase (main + per-vehicle)
-    await revertPurchaseItemsStock(id);
-
-    // 4. Remove old in-stock serials of this purchase
-    await db.runAsync(`
-      DELETE FROM product_serials 
-      WHERE purchase_id = ? AND status = 'in_stock'
-    `, [id]);
-
-    // 5. Revert old supplier balance debt
-    if (existingPurchase.remaining_amount > 0) {
-      await db.runAsync(`
-        UPDATE suppliers SET balance = MAX(0, balance - ?) WHERE id = ?
-      `, [existingPurchase.remaining_amount, existingPurchase.supplier_id]);
-    }
-
-    // 6. Delete old purchase items
-    await db.runAsync('DELETE FROM purchase_items WHERE purchase_id = ?', [id]);
-
-    // 7. Calculate new totals with per-item discounts
+    // 1b. Validate numeric quantities, costs, allocations and discounts before mutating anything
     let totalAmount = 0;
     for (const item of items) {
-      const qty = Number(item.quantity) || 1;
-      const cost = Number(item.unit_cost) || 0;
+      const qty = Number(item.quantity);
+      const cost = Number(item.unit_cost);
+      if (!Number.isInteger(qty) || qty <= 0) {
+        return res.status(400).json({ success: false, message: 'كمية كل صنف يجب أن تكون عدداً صحيحاً موجباً' });
+      }
+      if (!Number.isFinite(cost) || cost < 0) {
+        return res.status(400).json({ success: false, message: 'تكلفة الوحدة لا يمكن أن تكون سالبة' });
+      }
+      const { mainQty, sideQty } = resolvePurchaseItemAllocations(item);
+      if (mainQty + sideQty !== qty) {
+        return res.status(400).json({ success: false, message: `مجموع توزيع المخازن (${mainQty + sideQty}) يجب أن يساوي كمية الصنف (${qty})` });
+      }
       const rawCost = qty * cost;
       const dType = item.discount_type === 'percent' ? 'percent' : 'fixed';
       let dAmount = 0;
       let dPercent = 0;
       if (dType === 'percent') {
         dPercent = Number(item.discount_percent || item.discount || 0);
+        if (!Number.isFinite(dPercent) || dPercent < 0 || dPercent > 100) {
+          return res.status(400).json({ success: false, message: 'نسبة الخصم غير صالحة' });
+        }
         dAmount = Math.round(((rawCost * dPercent) / 100) * 100) / 100;
       } else {
         dAmount = Number(item.discount_amount !== undefined ? item.discount_amount : (item.discount || 0));
+        if (!Number.isFinite(dAmount) || dAmount < 0) {
+          return res.status(400).json({ success: false, message: 'مبلغ الخصم غير صالح' });
+        }
         dPercent = rawCost > 0 ? Math.round(((dAmount / rawCost) * 100) * 100) / 100 : 0;
       }
       dAmount = Math.min(rawCost, Math.max(0, dAmount));
@@ -685,45 +683,84 @@ router.put('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
       item._computedDiscountType = dType;
     }
 
-    const paid = Number(paid_amount) || 0;
+    const rawPaid = Number(paid_amount || 0);
+    if (!Number.isFinite(rawPaid) || rawPaid < 0) {
+      return res.status(400).json({ success: false, message: 'المبلغ المدفوع غير صالح' });
+    }
+    const paid = Math.min(totalAmount, rawPaid);
     const remaining = Math.max(0, totalAmount - paid);
     const paymentStatus = remaining === 0 ? 'paid' : (paid > 0 ? 'partial' : 'unpaid');
 
-    // 8. Update purchase record
-    await db.runAsync(`
-      UPDATE purchases 
-      SET supplier_id = ?, total_amount = ?, paid_amount = ?, remaining_amount = ?,
-          payment_method = ?, payment_status = ?, notes = ?
-      WHERE id = ?
-    `, [supplier_id, totalAmount, paid, remaining, payment_method, paymentStatus, notes || '', id]);
-
-    // 9. Insert new items and apply new stock across Main + multiple Side Vehicles
-    for (const item of items) {
-      await applyPurchaseItemStockAndSerials({
-        item,
-        purchaseId: id,
-        purchaseNumber: existingPurchase.purchase_number || `PUR-${id}`,
-        userId: req.user?.id || 1,
-        cost: Number(item.unit_cost) || 0,
-        soldSerialsSet
+    // 2. Check if any previously recorded serial for this purchase is no longer freely in_stock
+    const oldSerials = await db.allAsync('SELECT * FROM product_serials WHERE purchase_id = ?', [id]);
+    const nonInStockSerials = oldSerials.filter(s => s.status !== 'in_stock');
+    const lockedSerialsSet = new Set(nonInStockSerials.map(s => s.serial_number));
+    if (nonInStockSerials.length > 0) {
+      const newSerialsSet = new Set();
+      items.forEach(it => {
+        const { mainSerials, sideAllocations } = resolvePurchaseItemAllocations(it);
+        mainSerials.forEach(s => newSerialsSet.add(s));
+        sideAllocations.forEach(a => a.serials.forEach(s => newSerialsSet.add(s)));
+        parseSerialsField(it.serial_numbers !== undefined ? it.serial_numbers : it.serials_text).forEach(s => newSerialsSet.add(s));
       });
+
+      for (const lockedS of nonInStockSerials) {
+        if (!newSerialsSet.has(lockedS.serial_number)) {
+          return res.status(400).json({
+            success: false,
+            message: `لا يمكن حذف السيريال (${lockedS.serial_number}) لأنه لم يعد متاحاً بالمخزن (${lockedS.status})!`
+          });
+        }
+      }
     }
 
-    // 10. Update supplier balance with new remaining debt
-    if (remaining > 0) {
-      await db.runAsync(`
-        UPDATE suppliers SET balance = balance + ? WHERE id = ?
-      `, [remaining, supplier_id]);
-    }
+    await db.runInTransaction(async (tx) => {
+      await revertPurchaseItemsStock(id, tx);
 
-    // 11. Sync supplier payment
-    await db.runAsync('DELETE FROM supplier_payments WHERE purchase_id = ?', [id]);
-    if (paid > 0) {
-      await db.runAsync(`
-        INSERT INTO supplier_payments (supplier_id, purchase_id, amount, payment_method, notes)
-        VALUES (?, ?, ?, ?, 'دفعة سداد عند تعديل الفاتورة')
-      `, [supplier_id, id, paid, payment_method]);
-    }
+      await tx.runAsync(`
+        DELETE FROM product_serials 
+        WHERE purchase_id = ? AND status = 'in_stock'
+      `, [id]);
+
+      if (existingPurchase.remaining_amount > 0) {
+        await tx.runAsync(`
+          UPDATE suppliers SET balance = MAX(0, balance - ?) WHERE id = ?
+        `, [existingPurchase.remaining_amount, existingPurchase.supplier_id]);
+      }
+
+      await tx.runAsync('DELETE FROM purchase_items WHERE purchase_id = ?', [id]);
+
+      await tx.runAsync(`
+        UPDATE purchases 
+        SET supplier_id = ?, total_amount = ?, paid_amount = ?, remaining_amount = ?,
+            payment_method = ?, payment_status = ?, notes = ?
+        WHERE id = ?
+      `, [supplier_id, totalAmount, paid, remaining, payment_method, paymentStatus, notes || '', id]);
+
+      for (const item of items) {
+        await applyPurchaseItemStockAndSerials({
+          item,
+          purchaseId: id,
+          purchaseNumber: existingPurchase.purchase_number || `PUR-${id}`,
+          userId: req.user.id,
+          cost: Number(item.unit_cost) || 0,
+          soldSerialsSet: lockedSerialsSet,
+          executor: tx
+        });
+      }
+
+      if (remaining > 0) {
+        await tx.runAsync(`UPDATE suppliers SET balance = balance + ? WHERE id = ?`, [remaining, supplier_id]);
+      }
+
+      await tx.runAsync('DELETE FROM supplier_payments WHERE purchase_id = ?', [id]);
+      if (paid > 0) {
+        await tx.runAsync(`
+          INSERT INTO supplier_payments (supplier_id, purchase_id, amount, payment_method, notes)
+          VALUES (?, ?, ?, ?, 'دفعة سداد عند تعديل الفاتورة')
+        `, [supplier_id, id, paid, payment_method]);
+      }
+    });
 
     res.json({
       success: true,
@@ -734,12 +771,12 @@ router.put('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
     });
   } catch (error) {
     console.error('Error updating purchase:', error);
-    res.status(500).json({ success: false, message: 'فشل في تعديل فاتورة الشراء: ' + error.message });
+    res.status(error.status || 500).json({ success: false, message: error.status ? error.message : 'فشل في تعديل فاتورة الشراء' });
   }
 });
 
 // DELETE /api/purchases/:id - Delete purchase bill and revert inventory & supplier balance (Guarded)
-router.delete('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
+router.delete('/:id', verifyToken, requireAdminOrPermission('purchases'), requirePurchaseAction, async (req, res) => {
   try {
     const { id } = req.params;
     const existing = await db.getAsync('SELECT * FROM purchases WHERE id = ?', [id]);
@@ -747,43 +784,39 @@ router.delete('/:id', verifyToken, requireAdminOrActionToken, async (req, res) =
       return res.status(404).json({ success: false, message: 'فاتورة الشراء غير موجودة' });
     }
 
-    // 1. Check if any serial associated with this purchase was already sold
-    const soldSerials = await db.allAsync(`
+    // 1. Check if any serial associated with this purchase is no longer in_stock (sold, with_rep, returned, etc.)
+    const lockedSerials = await db.allAsync(`
       SELECT * FROM product_serials 
-      WHERE purchase_id = ? AND status = 'sold'
+      WHERE purchase_id = ? AND status != 'in_stock'
     `, [id]);
 
-    if (soldSerials.length > 0) {
+    if (lockedSerials.length > 0) {
       return res.status(400).json({
         success: false,
-        message: `لا يمكن حذف فاتورة الشراء (${existing.purchase_number}) لأن هناك سيريالات تابعة لها (${soldSerials.map(s => s.serial_number).join(', ')}) تم بيعها بالفعل في فواتير سابقة!`
+        message: `لا يمكن حذف فاتورة الشراء (${existing.purchase_number}) لأن هناك سيريالات تابعة لها (${lockedSerials.map(s => s.serial_number).join(', ')}) خرجت من المخزن (${lockedSerials[0].status})!`
       });
     }
 
-    // 2. Revert inventory quantities added by this purchase (main + per-vehicle)
-    await revertPurchaseItemsStock(id);
+    await db.runInTransaction(async (tx) => {
+      await revertPurchaseItemsStock(id, tx);
 
-    // 3. Remove in-stock serials of this purchase
-    await db.runAsync(`
-      DELETE FROM product_serials 
-      WHERE purchase_id = ? AND status = 'in_stock'
-    `, [id]);
+      await tx.runAsync(`
+        DELETE FROM product_serials 
+        WHERE purchase_id = ? AND status = 'in_stock'
+      `, [id]);
 
-    // 4. Revert supplier balance debt
-    if (existing.remaining_amount > 0) {
-      await db.runAsync(`
-        UPDATE suppliers 
-        SET balance = MAX(0, balance - ?) 
-        WHERE id = ?
-      `, [existing.remaining_amount, existing.supplier_id]);
-    }
+      if (existing.remaining_amount > 0) {
+        await tx.runAsync(`
+          UPDATE suppliers 
+          SET balance = MAX(0, balance - ?) 
+          WHERE id = ?
+        `, [existing.remaining_amount, existing.supplier_id]);
+      }
 
-    // 5. Delete supplier payment records
-    await db.runAsync('DELETE FROM supplier_payments WHERE purchase_id = ?', [id]);
-
-    // 6. Delete purchase items and purchase record
-    await db.runAsync('DELETE FROM purchase_items WHERE purchase_id = ?', [id]);
-    await db.runAsync('DELETE FROM purchases WHERE id = ?', [id]);
+      await tx.runAsync('DELETE FROM supplier_payments WHERE purchase_id = ?', [id]);
+      await tx.runAsync('DELETE FROM purchase_items WHERE purchase_id = ?', [id]);
+      await tx.runAsync('DELETE FROM purchases WHERE id = ?', [id]);
+    });
 
     res.json({
       success: true,
@@ -791,18 +824,20 @@ router.delete('/:id', verifyToken, requireAdminOrActionToken, async (req, res) =
     });
   } catch (error) {
     console.error('Error deleting purchase:', error);
-    res.status(500).json({ success: false, message: 'فشل في حذف فاتورة الشراء: ' + error.message });
+    res.status(error.status || 500).json({ success: false, message: error.status ? error.message : 'فشل في حذف فاتورة الشراء' });
   }
 });
 
 // GET /api/purchases/serials/lookup/:serial - Check serial status & info
-router.get('/serials/lookup/:serial', verifyToken, async (req, res) => {
+router.get('/serials/lookup/:serial', verifyToken, requireAdminOrPermission('purchases', 'sales', 'work-plan', 'side-warehouse', 'purchase-returns', 'returns', 'products'), async (req, res) => {
   try {
     const { serial } = req.params;
+    const canViewCost = req.user.role === 'admin' || (Array.isArray(req.user.permissions) && (req.user.permissions.includes('purchases') || req.user.permissions.includes('purchase-returns') || req.user.permissions.includes('products')));
     const serialInfo = await db.getAsync(`
-      SELECT ps.*, pr.name as product_name, pr.code as product_code, pr.unit_price, pr.purchase_price,
-        p.purchase_number, p.created_at as purchase_date,
-        s.name as supplier_name
+      SELECT ps.*, pr.name as product_name, pr.code as product_code, pr.unit_price,
+        ${canViewCost ? 'pr.purchase_price,' : ''}
+        p.purchase_number, p.created_at as purchase_date
+        ${canViewCost ? ', s.name as supplier_name' : ''}
       FROM product_serials ps
       JOIN products pr ON ps.product_id = pr.id
       LEFT JOIN purchases p ON ps.purchase_id = p.id
@@ -822,7 +857,7 @@ router.get('/serials/lookup/:serial', verifyToken, async (req, res) => {
 });
 
 // GET /api/purchases/serials/in-stock/:productId - List available in-stock serials
-router.get('/serials/in-stock/:productId', verifyToken, async (req, res) => {
+router.get('/serials/in-stock/:productId', verifyToken, requireAdminOrPermission('purchases', 'sales', 'work-plan', 'side-warehouse', 'purchase-returns', 'returns', 'products', 'inventory-audit'), async (req, res) => {
   try {
     const { productId } = req.params;
     const { warehouse, side_warehouse_id } = req.query; // optional 'main' | 'side', optional vehicle id
@@ -858,7 +893,7 @@ router.get('/serials/in-stock/:productId', verifyToken, async (req, res) => {
 });
 
 // POST /api/purchases/serials/check-availability - Bulk check serial uniqueness & db status
-router.post('/serials/check-availability', verifyToken, async (req, res) => {
+router.post('/serials/check-availability', verifyToken, requireAdminOrPermission('purchases'), async (req, res) => {
   try {
     const { serials, exclude_purchase_id } = req.body;
     if (!Array.isArray(serials)) {

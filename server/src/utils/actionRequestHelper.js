@@ -247,8 +247,8 @@ async function processManagerDecision({ request, action, admin_id, admin_name, a
     const dr = await db.getAsync('SELECT * FROM discount_requests WHERE id = ?', [numResourceId]);
     if (dr) {
       let finalStatus = action === 'reject' ? 'rejected' : (action === 'modify' ? 'modified' : 'approved');
-      let approvedDiscount = dr.requested_discount;
-      let approvedValue = dr.requested_value;
+      let approvedDiscount = Number(dr.requested_discount || 0);
+      let approvedValue = Number(dr.requested_value || 0);
 
       if (action === 'modify' && modifications) {
         try {
@@ -268,26 +268,34 @@ async function processManagerDecision({ request, action, admin_id, admin_name, a
         approvedDiscount = 0;
       }
 
-      await db.runAsync(`
-        UPDATE discount_requests 
-        SET status = ?, approved_discount = ?, approved_value = ?, admin_id = ?, admin_notes = ?, updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `, [finalStatus, approvedDiscount, approvedValue, admin_id, admin_notes || '', numResourceId]);
-
-      // If service fee change, also update trips table
-      if (dr.request_type === 'service_fee' && dr.trip_id && (finalStatus === 'approved' || finalStatus === 'modified')) {
-        await db.runAsync('UPDATE trips SET service_fee = ? WHERE id = ?', [approvedValue, dr.trip_id]);
+      if (!Number.isFinite(approvedDiscount) || approvedDiscount < 0 || !Number.isFinite(approvedValue) || approvedValue < 0) {
+        approvedDiscount = 0;
+        approvedValue = Math.max(0, Number(dr.requested_value || 0));
       }
 
-      if (io) {
-        io.emit(`discount-request-resolved-${numResourceId}`, {
+      const claimed = await db.runInTransaction(async (tx) => {
+        const upd = await tx.runAsync(`
+          UPDATE discount_requests 
+          SET status = ?, approved_discount = ?, approved_value = ?, admin_id = ?, admin_notes = ?, updated_at = CURRENT_TIMESTAMP
+          WHERE id = ? AND status = 'pending'
+        `, [finalStatus, approvedDiscount, approvedValue, admin_id, admin_notes || '', numResourceId]);
+        if (!upd || upd.changes !== 1) return false;
+
+        if (dr.request_type === 'service_fee' && dr.trip_id && (finalStatus === 'approved' || finalStatus === 'modified')) {
+          await tx.runAsync('UPDATE trips SET service_fee = ? WHERE id = ?', [approvedValue, dr.trip_id]);
+        }
+        return true;
+      });
+
+      if (claimed && io) {
+        io.to('role:admin').to('perm:sales').to('perm:work-plan').to(`user:${dr.rep_id}`).emit(`discount-request-resolved-${numResourceId}`, {
           id: numResourceId,
           status: finalStatus,
           approved_discount: approvedDiscount,
           approved_value: approvedValue,
           admin_notes: admin_notes || ''
         });
-        io.emit('discount-requests-updated', { id: numResourceId, status: finalStatus });
+        io.to('role:admin').to('perm:sales').to('perm:work-plan').emit('discount-requests-updated', { id: numResourceId, status: finalStatus });
       }
     }
   }
@@ -297,7 +305,7 @@ async function processManagerDecision({ request, action, admin_id, admin_name, a
     const er = await db.getAsync('SELECT * FROM rep_expense_requests WHERE id = ?', [numResourceId]);
     if (er) {
       let finalStatus = action === 'reject' ? 'rejected' : (action === 'modify' ? 'modified' : 'approved');
-      let approvedAmount = er.requested_amount;
+      let approvedAmount = Number(er.requested_amount || 0);
       let paymentMethod = er.payment_method || 'cash';
 
       if (modifications) {
@@ -311,73 +319,91 @@ async function processManagerDecision({ request, action, admin_id, admin_name, a
         }
       }
 
-      await db.runAsync(`
-        UPDATE rep_expense_requests 
-        SET status = ?, approved_amount = ?, payment_method = ?, admin_notes = ?, reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `, [finalStatus, action === 'reject' ? 0 : approvedAmount, paymentMethod, admin_notes || '', admin_id, numResourceId]);
-
-      // If approved or modified, insert into expenses table & drawer transactions!
-      if (finalStatus === 'approved' || finalStatus === 'modified') {
-        const yearMonth = new Date().toISOString().slice(0, 7).replace('-', '');
-        const lastRec = await db.getAsync(`SELECT expense_number FROM expenses WHERE expense_number LIKE ? ORDER BY id DESC LIMIT 1`, [`EXP-${yearMonth}-%`]);
-        let nextSeq = 1;
-        if (lastRec && lastRec.expense_number) {
-          const parts = lastRec.expense_number.split('-');
-          const seq = parseInt(parts[2], 10);
-          if (!isNaN(seq)) nextSeq = seq + 1;
-        }
-        const expNum = `EXP-${yearMonth}-${String(nextSeq).padStart(3, '0')}`;
-
-        const rep = await db.getAsync('SELECT name FROM users WHERE id = ?', [er.rep_id]);
-        const repName = rep?.name || 'مندوب';
-
-        const insExp = await db.runAsync(`
-          INSERT INTO expenses (
-            expense_number, main_category, sub_category, title,
-            amount, expense_date, beneficiary_name, payment_method, notes, rep_id, trip_id,
-            request_id, created_by, created_at
-          ) VALUES (?, 'rep_transport', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-        `, [
-          expNum,
-          er.expense_type || 'fuel',
-          `مصروف انتقال (${er.expense_type}) - المندوب: ${repName}`,
-          approvedAmount,
-          new Date().toISOString().slice(0, 10),
-          repName,
-          paymentMethod,
-          er.notes ? `${er.notes} (معتمد: ${admin_notes || 'موافقة الإدارة'})` : (admin_notes || 'معتمد من الإدارة'),
-          er.rep_id,
-          er.trip_id,
-          er.id,
-          admin_id
-        ]);
-
-        // Deduct from main_safe if safe
-        if (paymentMethod === 'safe') {
-          await db.runAsync('UPDATE main_safe SET balance = balance - ?, last_updated = CURRENT_TIMESTAMP WHERE id = 1', [approvedAmount]);
-        }
-
-        // Insert into Daily Cash Journal
-        await db.runAsync(`
-          INSERT INTO cash_drawer_transactions
-          (transaction_number, transaction_type, category, amount, payment_method, user_id, user_name, reference_type, reference_id, notes)
-          VALUES (?, 'outflow', 'expense', ?, ?, ?, ?, 'expense', ?, ?)
-        `, [
-          'JRN-EXP-' + expNum,
-          approvedAmount,
-          paymentMethod,
-          er.rep_id,
-          repName,
-          String(insExp.lastID),
-          `صرف مصروف معتمد للمندوب (${repName}): ${er.notes || er.expense_type} [طريقة الدفع: ${paymentMethod}]`
-        ]);
+      if (finalStatus !== 'rejected' && (!Number.isFinite(approvedAmount) || approvedAmount <= 0)) {
+        const err = new Error('مبلغ المصروف المعتمد غير صالح');
+        err.status = 400;
+        throw err;
       }
 
-      if (io) {
-        io.emit('rep_expense_resolved', { id: numResourceId, status: finalStatus, approved_amount: approvedAmount, payment_method: paymentMethod });
-        io.emit('expenses_updated');
-        io.emit('cash-drawer-updated');
+      const claimed = await db.runInTransaction(async (tx) => {
+        const upd = await tx.runAsync(`
+          UPDATE rep_expense_requests 
+          SET status = ?, approved_amount = ?, payment_method = ?, admin_notes = ?, reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP
+          WHERE id = ? AND status = 'pending'
+        `, [finalStatus, action === 'reject' ? 0 : approvedAmount, paymentMethod, admin_notes || '', admin_id, numResourceId]);
+        if (!upd || upd.changes !== 1) return false;
+
+        if (finalStatus === 'approved' || finalStatus === 'modified') {
+          const yearMonth = new Date().toISOString().slice(0, 7).replace('-', '');
+          const lastRec = await tx.getAsync(`SELECT expense_number FROM expenses WHERE expense_number LIKE ? ORDER BY id DESC LIMIT 1`, [`EXP-${yearMonth}-%`]);
+          let nextSeq = 1;
+          if (lastRec && lastRec.expense_number) {
+            const parts = lastRec.expense_number.split('-');
+            const seq = parseInt(parts[2], 10);
+            if (!isNaN(seq)) nextSeq = seq + 1;
+          }
+          const expNum = `EXP-${yearMonth}-${String(nextSeq).padStart(3, '0')}`;
+
+          const rep = await tx.getAsync('SELECT name FROM users WHERE id = ?', [er.rep_id]);
+          const repName = rep?.name || 'مندوب';
+
+          if (paymentMethod === 'safe') {
+            const safeUpd = await tx.runAsync(
+              'UPDATE main_safe SET balance = COALESCE(balance, 0) - ?, last_updated = CURRENT_TIMESTAMP WHERE id = 1 AND COALESCE(balance, 0) >= ?',
+              [approvedAmount, approvedAmount]
+            );
+            if (!safeUpd || safeUpd.changes !== 1) {
+              const err = new Error('رصيد الخزنة الرئيسية غير كافٍ لصرف المصروف');
+              err.status = 400;
+              throw err;
+            }
+          }
+
+          const insExp = await tx.runAsync(`
+            INSERT INTO expenses (
+              expense_number, main_category, sub_category, title,
+              amount, expense_date, beneficiary_name, payment_method, notes, rep_id, trip_id,
+              request_id, created_by, created_at
+            ) VALUES (?, 'rep_transport', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+          `, [
+            expNum,
+            er.expense_type || 'fuel',
+            `مصروف انتقال (${er.expense_type}) - المندوب: ${repName}`,
+            approvedAmount,
+            new Date().toISOString().slice(0, 10),
+            repName,
+            paymentMethod,
+            er.notes ? `${er.notes} (معتمد: ${admin_notes || 'موافقة الإدارة'})` : (admin_notes || 'معتمد من الإدارة'),
+            er.rep_id,
+            er.trip_id,
+            er.id,
+            admin_id
+          ]);
+
+          await tx.runAsync(`
+            INSERT INTO cash_drawer_transactions
+            (transaction_number, transaction_type, category, amount, payment_method, user_id, user_name, reference_type, reference_id, notes)
+            VALUES (?, 'outflow', 'expense', ?, ?, ?, ?, 'expense', ?, ?)
+          `, [
+            'JRN-EXP-' + expNum,
+            approvedAmount,
+            paymentMethod,
+            er.rep_id,
+            repName,
+            String(insExp.lastID),
+            `صرف مصروف معتمد للمندوب (${repName}): ${er.notes || er.expense_type} [طريقة الدفع: ${paymentMethod}]`
+          ]);
+        }
+
+        return true;
+      });
+
+      if (claimed && io) {
+        io.to('role:admin').to('perm:expenses').to(`user:${er.rep_id}`).emit('rep_expense_resolved', {
+          id: numResourceId, status: finalStatus, approved_amount: approvedAmount, payment_method: paymentMethod
+        });
+        io.to('role:admin').to('perm:expenses').emit('expenses_updated');
+        io.to('role:admin').to('perm:partners-accounts').to('perm:expenses').emit('cash-drawer-updated');
       }
     }
   }
@@ -387,15 +413,15 @@ async function processManagerDecision({ request, action, admin_id, admin_name, a
     const el = await db.getAsync('SELECT * FROM employee_leaves WHERE id = ?', [numResourceId]);
     if (el) {
       const finalStatus = action === 'reject' ? 'rejected' : 'approved';
-      await db.runAsync(`
+      const upd = await db.runAsync(`
         UPDATE employee_leaves 
         SET status = ?, admin_notes = ?, reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP
-        WHERE id = ?
+        WHERE id = ? AND status = 'pending'
       `, [finalStatus, admin_notes || '', admin_id, numResourceId]);
 
-      if (io) {
-        io.emit('leave_request_resolved', { id: numResourceId, status: finalStatus, admin_notes });
-        io.emit('employee_leaves_updated');
+      if (upd && upd.changes === 1 && io) {
+        io.to('role:admin').to('perm:employees').to(`user:${el.user_id}`).emit('leave_request_resolved', { id: numResourceId, status: finalStatus, admin_notes });
+        io.to('role:admin').to('perm:employees').emit('employee_leaves_updated');
       }
     }
   }
@@ -405,7 +431,7 @@ async function processManagerDecision({ request, action, admin_id, admin_name, a
     const otr = await db.getAsync('SELECT * FROM overtime_requests WHERE id = ?', [numResourceId]);
     if (otr) {
       const finalStatus = action === 'reject' ? 'rejected' : 'approved';
-      let hours = 2; // default 2 hours if unspecified
+      let hours = 2;
       if (modifications) {
         try {
           const mObj = typeof modifications === 'string' ? JSON.parse(modifications) : modifications;
@@ -415,6 +441,7 @@ async function processManagerDecision({ request, action, admin_id, admin_name, a
           if (!isNaN(parseFloat(modifications))) hours = parseFloat(modifications);
         }
       }
+      if (!Number.isFinite(hours) || hours <= 0) hours = 2;
 
       let expiresAt = null;
       if (finalStatus === 'approved') {
@@ -423,15 +450,15 @@ async function processManagerDecision({ request, action, admin_id, admin_name, a
         expiresAt = expDate.toISOString().replace('T', ' ').slice(0, 19);
       }
 
-      await db.runAsync(`
+      const upd = await db.runAsync(`
         UPDATE overtime_requests 
         SET status = ?, approved_hours = ?, expires_at = ?, admin_notes = ?, reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP
-        WHERE id = ?
+        WHERE id = ? AND status = 'pending'
       `, [finalStatus, finalStatus === 'approved' ? hours : 0, expiresAt, admin_notes || '', admin_id, numResourceId]);
 
-      if (io) {
-        io.emit('overtime_request_resolved', { id: numResourceId, status: finalStatus, approved_hours: hours });
-        io.emit('attendance_updated');
+      if (upd && upd.changes === 1 && io) {
+        io.to('role:admin').to('perm:employees').to(`user:${otr.user_id}`).emit('overtime_request_resolved', { id: numResourceId, status: finalStatus, approved_hours: hours });
+        io.to('role:admin').to('perm:employees').emit('attendance_updated');
       }
     }
   }
@@ -467,13 +494,13 @@ async function processManagerDecision({ request, action, admin_id, admin_name, a
       await db.runAsync(`
         UPDATE safe_transfers 
         SET status = 'rejected', rejection_reason = ?, approved_by_id = ?, approved_by_name = ?, resolved_at = CURRENT_TIMESTAMP
-        WHERE id = ?
+        WHERE id = ? AND status = 'pending'
       `, [admin_notes || 'تم رفض طلب التحويل من قبل الإدارة', admin_id, admin_name, numResourceId]);
     }
 
     if (io) {
-      io.emit('cash-drawer-updated', { transfer_id: numResourceId });
-      io.emit('safe-transfers-updated', { transfer_id: numResourceId });
+      io.to('role:admin').to('perm:partners-accounts').to('perm:expenses').emit('cash-drawer-updated', { transfer_id: numResourceId });
+      io.to('role:admin').to('perm:partners-accounts').to('perm:expenses').emit('safe-transfers-updated', { transfer_id: numResourceId });
     }
   }
 
@@ -482,7 +509,7 @@ async function processManagerDecision({ request, action, admin_id, admin_name, a
     const ear = await db.getAsync('SELECT * FROM employee_advance_requests WHERE id = ?', [numResourceId]);
     if (ear) {
       let finalStatus = action === 'reject' ? 'rejected' : (action === 'modify' ? 'modified' : 'approved');
-      let approvedAmount = ear.requested_amount;
+      let approvedAmount = Number(ear.requested_amount || 0);
       let paymentMethod = ear.preferred_payment_method || 'cash';
 
       if (modifications) {
@@ -496,63 +523,78 @@ async function processManagerDecision({ request, action, admin_id, admin_name, a
         }
       }
 
-      // Update employee_advance_requests
-      await db.runAsync(`
-        UPDATE employee_advance_requests
-        SET status = ?, approved_amount = ?, payment_method = ?, admin_id = ?, admin_name = ?, admin_notes = ?, resolved_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `, [finalStatus, action === 'reject' ? 0 : approvedAmount, paymentMethod, admin_id, admin_name, admin_notes || '', numResourceId]);
-
-      // If approved or modified, insert into employee_advances and cash_drawer_transactions
-      if (finalStatus === 'approved' || finalStatus === 'modified') {
-        const emp = await db.getAsync('SELECT id, name FROM employees WHERE id = ?', [ear.employee_id]);
-        const empName = emp?.name || ear.user_name || 'موظف';
-
-        const advRes = await db.runAsync(`
-          INSERT INTO employee_advances (employee_id, advance_date, amount, reason, status, notes, payment_method)
-          VALUES (?, ?, ?, ?, 'deducted', ?, ?)
-        `, [
-          ear.employee_id,
-          new Date().toISOString().slice(0, 10),
-          approvedAmount,
-          ear.reason || 'سلفة معتمدة بطلب',
-          admin_notes || (finalStatus === 'modified' ? `تم اعتماد ${approvedAmount} ج.م من أصل ${ear.requested_amount} ج.م` : 'معتمدة من الإدارة'),
-          paymentMethod
-        ]);
-
-        // Deduct from main_safe if safe
-        if (paymentMethod === 'safe') {
-          await db.runAsync('UPDATE main_safe SET balance = balance - ?, last_updated = CURRENT_TIMESTAMP WHERE id = 1', [approvedAmount]);
-        }
-
-        // Insert into Daily Journal
-        const txNum = 'JRN-ADV-' + advRes.lastID;
-        await db.runAsync(`
-          INSERT INTO cash_drawer_transactions
-          (transaction_number, transaction_type, category, amount, payment_method, user_id, user_name, reference_type, reference_id, notes)
-          VALUES (?, 'outflow', 'employee_advance', ?, ?, ?, ?, 'employee_advance', ?, ?)
-        `, [
-          txNum,
-          approvedAmount,
-          paymentMethod,
-          ear.user_id || null,
-          empName,
-          String(advRes.lastID),
-          `صرف سلفة معتمدة للموظف: ${empName} (${ear.reason || 'سلفة'}) [طريقة الصرف: ${paymentMethod}]`
-        ]);
+      if (finalStatus !== 'rejected' && (!Number.isFinite(approvedAmount) || approvedAmount <= 0)) {
+        const err = new Error('مبلغ السلفة المعتمد غير صالح');
+        err.status = 400;
+        throw err;
       }
 
-      if (io) {
-        io.emit(`advance-request-resolved-${numResourceId}`, {
+      const claimed = await db.runInTransaction(async (tx) => {
+        const upd = await tx.runAsync(`
+          UPDATE employee_advance_requests
+          SET status = ?, approved_amount = ?, payment_method = ?, admin_id = ?, admin_name = ?, admin_notes = ?, resolved_at = CURRENT_TIMESTAMP
+          WHERE id = ? AND status = 'pending'
+        `, [finalStatus, action === 'reject' ? 0 : approvedAmount, paymentMethod, admin_id, admin_name, admin_notes || '', numResourceId]);
+        if (!upd || upd.changes !== 1) return false;
+
+        if (finalStatus === 'approved' || finalStatus === 'modified') {
+          const emp = await tx.getAsync('SELECT id, name FROM employees WHERE id = ?', [ear.employee_id]);
+          const empName = emp?.name || ear.user_name || 'موظف';
+
+          if (paymentMethod === 'safe') {
+            const safeUpd = await tx.runAsync(
+              'UPDATE main_safe SET balance = COALESCE(balance, 0) - ?, last_updated = CURRENT_TIMESTAMP WHERE id = 1 AND COALESCE(balance, 0) >= ?',
+              [approvedAmount, approvedAmount]
+            );
+            if (!safeUpd || safeUpd.changes !== 1) {
+              const err = new Error('رصيد الخزنة الرئيسية غير كافٍ لصرف السلفة');
+              err.status = 400;
+              throw err;
+            }
+          }
+
+          const advRes = await tx.runAsync(`
+            INSERT INTO employee_advances (employee_id, advance_date, amount, reason, status, notes, payment_method)
+            VALUES (?, ?, ?, ?, 'deducted', ?, ?)
+          `, [
+            ear.employee_id,
+            new Date().toISOString().slice(0, 10),
+            approvedAmount,
+            ear.reason || 'سلفة معتمدة بطلب',
+            admin_notes || (finalStatus === 'modified' ? `تم اعتماد ${approvedAmount} ج.م من أصل ${ear.requested_amount} ج.م` : 'معتمدة من الإدارة'),
+            paymentMethod
+          ]);
+
+          const txNum = 'JRN-ADV-' + advRes.lastID;
+          await tx.runAsync(`
+            INSERT INTO cash_drawer_transactions
+            (transaction_number, transaction_type, category, amount, payment_method, user_id, user_name, reference_type, reference_id, notes)
+            VALUES (?, 'outflow', 'employee_advance', ?, ?, ?, ?, 'employee_advance', ?, ?)
+          `, [
+            txNum,
+            approvedAmount,
+            paymentMethod,
+            ear.user_id || null,
+            empName,
+            String(advRes.lastID),
+            `صرف سلفة معتمدة للموظف: ${empName} (${ear.reason || 'سلفة'}) [طريقة الصرف: ${paymentMethod}]`
+          ]);
+        }
+
+        return true;
+      });
+
+      if (claimed && io) {
+        io.to('role:admin').to('perm:employees').to(`user:${ear.user_id}`).emit(`advance-request-resolved-${numResourceId}`, {
           id: numResourceId,
           status: finalStatus,
           approved_amount: approvedAmount,
           payment_method: paymentMethod,
           admin_notes: admin_notes || ''
         });
-        io.emit('advance-requests-updated', { id: numResourceId, status: finalStatus });
-        io.emit('employee-advances-updated');
-        io.emit('cash-drawer-updated');
+        io.to('role:admin').to('perm:employees').emit('advance-requests-updated', { id: numResourceId, status: finalStatus });
+        io.to('role:admin').to('perm:employees').emit('employee-advances-updated');
+        io.to('role:admin').to('perm:partners-accounts').to('perm:expenses').emit('cash-drawer-updated');
       }
     }
   }
@@ -568,7 +610,7 @@ async function processManagerDecision({ request, action, admin_id, admin_name, a
       );
     }
     if (io) {
-      io.emit('work-order-request-responded', {
+      io.to('role:admin').to('perm:work-plan').to('perm:sales').to(`user:${request.user_id}`).emit('work-order-request-responded', {
         request_id: request.id,
         invoice_id: invId,
         status: nextInvStatus,

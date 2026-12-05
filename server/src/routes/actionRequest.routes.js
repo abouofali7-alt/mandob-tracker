@@ -7,14 +7,21 @@ const { verifyToken, requireAdmin } = require('../middleware/auth');
 const { executeApprovedSafeTransfer } = require('../utils/cashDrawerHelper');
 const { syncAllUserRequestsToManagerRequests, processManagerDecision } = require('../utils/actionRequestHelper');
 
-// POST /api/action-requests/request - Non-admin requests manager approval for any user action/request
+// Simple in-memory rate limiter for admin PIN verification
+const pinAttemptTracker = new Map();
+const PIN_WINDOW_MS = 15 * 60 * 1000;
+const PIN_MAX_FAILURES = 8;
+
+// POST /api/action-requests/request - Non-admin requests manager approval for step-up actions
 router.post('/request', verifyToken, async (req, res) => {
   try {
     const { action_type, resource_name, resource_id, resource_title, reason, old_values, new_values } = req.body;
 
-    const validTypes = ['add', 'create', 'edit', 'delete', 'sell_reserved_stock', 'clock_out', 'discount', 'rep_expense', 'leave', 'overtime', 'cash_transfer', 'work_order'];
+    const validTypes = req.user.role === 'admin'
+      ? ['add', 'create', 'edit', 'delete', 'sell_reserved_stock', 'clock_out', 'discount', 'rep_expense', 'leave', 'overtime', 'cash_transfer', 'work_order']
+      : ['add', 'create', 'edit', 'delete', 'sell_reserved_stock', 'clock_out'];
     if (!action_type || !validTypes.includes(action_type)) {
-      return res.status(400).json({ success: false, message: 'نوع الإجراء غير صالح (يجب أن يكون إضافة أو تعديل أو حذف أو خصم أو مصروف أو إجازة أو وقت إضافي أو تحويل أموال)' });
+      return res.status(400).json({ success: false, message: 'نوع الإجراء غير صالح أو يتطلب إرساله من الشاشة المخصصة له' });
     }
     if (!resource_name) {
       return res.status(400).json({ success: false, message: 'يرجى تحديد العنصر المستهدف' });
@@ -77,11 +84,11 @@ router.post('/request', verifyToken, async (req, res) => {
       created_at: new Date().toISOString()
     };
 
-    // Emit live WebSocket event to Admins
+    // Emit live WebSocket event strictly to Admins room (fallback safe if socket not joined)
     const io = req.app.get('io');
     if (io) {
-      io.emit('manager-action-request', payload);
-      io.emit('action-request-new', payload);
+      io.to('role:admin').emit('manager-action-request', payload);
+      io.to('role:admin').emit('action-request-new', payload);
     }
 
     res.status(201).json({
@@ -222,7 +229,7 @@ router.get('/pending', verifyToken, requireAdmin, async (req, res) => {
   }
 });
 
-// GET /api/action-requests/status/:id - Check status of a specific action request
+// GET /api/action-requests/status/:id - Check status of a specific action request (Owner or Admin only)
 router.get('/status/:id', verifyToken, async (req, res) => {
   try {
     const request = await db.getAsync(
@@ -231,6 +238,9 @@ router.get('/status/:id', verifyToken, async (req, res) => {
     );
     if (!request) {
       return res.status(404).json({ success: false, message: 'طلب الإذن غير موجود' });
+    }
+    if (req.user.role !== 'admin' && Number(request.user_id) !== Number(req.user.id)) {
+      return res.status(403).json({ success: false, message: 'غير مصرح لك بالاطلاع على حالة طلب مستخدم آخر' });
     }
     res.json({ success: true, request });
   } catch (error) {
@@ -273,12 +283,16 @@ router.post('/:id/respond', verifyToken, requireAdmin, async (req, res) => {
 
     const modStr = modifications ? (typeof modifications === 'string' ? modifications : JSON.stringify(modifications)) : null;
 
-    await db.runAsync(
+    const updateRes = await db.runAsync(
       `UPDATE manager_action_requests 
        SET status = ?, token = ?, admin_id = ?, admin_name = ?, admin_notes = ?, modifications = ?, resolved_at = CURRENT_TIMESTAMP
-       WHERE id = ?`,
+       WHERE id = ? AND status = 'pending'`,
       [newStatus, token, req.user.id, adminName, admin_notes || '', modStr, id]
     );
+
+    if ((updateRes?.changes || 0) !== 1) {
+      return res.status(400).json({ success: false, message: 'تم البت في هذا الطلب مسبقاً' });
+    }
 
     const io = req.app.get('io');
 
@@ -294,10 +308,9 @@ router.post('/:id/respond', verifyToken, requireAdmin, async (req, res) => {
     });
 
     if (io) {
-      const eventPayload = {
+      const publicPayload = {
         id: Number(id),
         status: newStatus,
-        token,
         action_type: request.action_type,
         resource_name: request.resource_name,
         resource_id: request.resource_id,
@@ -305,9 +318,13 @@ router.post('/:id/respond', verifyToken, requireAdmin, async (req, res) => {
         admin_notes: admin_notes || '',
         modifications: modStr
       };
-      io.emit(`action-request-resolved-${id}`, eventPayload);
-      io.emit('manager-action-request-resolved', eventPayload);
-      io.emit('action-request-updated', eventPayload);
+      // Send secret approval token strictly to requester's private Socket.IO room
+      if (request.user_id) {
+        io.to(`user:${request.user_id}`).emit(`action-request-resolved-${id}`, { ...publicPayload, token });
+        io.to(`user:${request.user_id}`).emit('manager-action-request-resolved', { ...publicPayload, token });
+      }
+      io.to('role:admin').emit('manager-action-request-resolved', publicPayload);
+      io.to('role:admin').emit('action-request-updated', publicPayload);
     }
 
     let statusMsg = 'تمت الموافقة ومنح الإذن بنجاح';
@@ -329,8 +346,8 @@ router.post('/:id/respond', verifyToken, requireAdmin, async (req, res) => {
   }
 });
 
-// POST /api/action-requests/audit-log - Record direct Add/Edit/Delete actions into audit log
-router.post('/audit-log', verifyToken, async (req, res) => {
+// POST /api/action-requests/audit-log - Record direct Add/Edit/Delete actions into audit log (Admin only)
+router.post('/audit-log', verifyToken, requireAdmin, async (req, res) => {
   try {
     const { action_type, resource_name, resource_id, resource_title, reason, old_values, new_values, admin_notes } = req.body;
     const user = await db.getAsync('SELECT name, role FROM users WHERE id = ?', [req.user.id]);
@@ -370,10 +387,23 @@ router.post('/audit-log', verifyToken, async (req, res) => {
 // POST /api/action-requests/verify-pin - Immediate on-screen PIN/Password override by Manager in person
 router.post('/verify-pin', verifyToken, async (req, res) => {
   try {
+    const rateKey = `${req.user.id}:${req.ip || 'unknown'}`;
+    const now = Date.now();
+    const tracker = pinAttemptTracker.get(rateKey);
+    if (tracker && now - tracker.firstAt < PIN_WINDOW_MS && tracker.count >= PIN_MAX_FAILURES) {
+      return res.status(429).json({
+        success: false,
+        message: 'تم تجاوز الحد الأقصى لمحاولات إدخال كلمة مرور المدير الخاطئة، يرجى الانتظار 15 دقيقة'
+      });
+    }
+
     const { admin_password, action_type, resource_name, resource_id, resource_title } = req.body;
     if (!admin_password) {
       return res.status(400).json({ success: false, message: 'يرجى إدخال كلمة مرور المدير' });
     }
+
+    const allowedPinTypes = ['add', 'create', 'edit', 'delete', 'sell_reserved_stock', 'clock_out'];
+    const safeActionType = allowedPinTypes.includes(action_type) ? action_type : 'edit';
 
     // Find admin users
     const admins = await db.allAsync("SELECT * FROM users WHERE role = 'admin' AND status = 'active'");
@@ -388,8 +418,15 @@ router.post('/verify-pin', verifyToken, async (req, res) => {
     }
 
     if (!matchedAdmin) {
+      if (!tracker || now - tracker.firstAt >= PIN_WINDOW_MS) {
+        pinAttemptTracker.set(rateKey, { count: 1, firstAt: now });
+      } else {
+        tracker.count += 1;
+      }
       return res.status(401).json({ success: false, message: 'كلمة مرور المدير غير صحيحة، تم رفض التفويض' });
     }
+
+    pinAttemptTracker.delete(rateKey);
 
     const token = crypto.randomBytes(16).toString('hex');
     const user = await db.getAsync('SELECT name, role FROM users WHERE id = ?', [req.user.id]);
@@ -402,7 +439,7 @@ router.post('/verify-pin', verifyToken, async (req, res) => {
         req.user.id,
         user?.name || req.user.username,
         user?.role || req.user.role,
-        action_type || 'edit',
+        safeActionType,
         resource_name || 'general',
         String(resource_id || ''),
         resource_title || '',

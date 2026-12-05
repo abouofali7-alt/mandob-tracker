@@ -1,7 +1,10 @@
 const express = require('express');
 const router = express.Router();
 const { db } = require('../config/db');
-const { verifyToken, requireAdmin, requireAdminOrActionToken } = require('../middleware/auth');
+const { verifyToken, requireAdmin, requireAdminOrPermission, requireScopedActionToken } = require('../middleware/auth');
+
+const requireCustomersManage = requireAdminOrPermission('customers');
+const requireCustomerAction = requireScopedActionToken({ actionTypes: ['edit', 'delete'], resourceNames: ['عميل', 'customer'] });
 
 // Helper to get all location baskets
 async function getLocationBasketsList() {
@@ -278,7 +281,8 @@ router.post('/', verifyToken, async (req, res) => {
   const cleanName = name.trim();
   const cleanBusinessName = business_name ? business_name.trim() : '';
   const cleanBasket = location_basket ? location_basket.trim() : '';
-  const startingBalance = Number(initial_balance !== undefined ? initial_balance : (balance || 0)) || 0;
+  const canSetInitialBalance = req.user.role === 'admin' || (Array.isArray(req.user.permissions) && req.user.permissions.includes('customers'));
+  const startingBalance = canSetInitialBalance ? (Number(initial_balance !== undefined ? initial_balance : (balance || 0)) || 0) : 0;
 
   let serializedAdditional = '[]';
   if (Array.isArray(additional_phones)) {
@@ -350,7 +354,7 @@ router.post('/', verifyToken, async (req, res) => {
 });
 
 // PUT /api/customers/:id
-router.put('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
+router.put('/:id', verifyToken, requireCustomersManage, requireCustomerAction, async (req, res) => {
   const { 
     name, 
     business_name, 
@@ -510,7 +514,7 @@ router.put('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
 });
 
 // PATCH /api/customers/:id/status - Update customer active/inactive status with note/reason
-router.patch('/:id/status', verifyToken, requireAdminOrActionToken, async (req, res) => {
+router.patch('/:id/status', verifyToken, requireCustomersManage, requireCustomerAction, async (req, res) => {
   const customerId = req.params.id;
   const { status, status_note, note } = req.body;
   const reason = (note !== undefined ? note : (status_note || '')).trim();
@@ -569,8 +573,8 @@ router.patch('/:id/status', verifyToken, requireAdminOrActionToken, async (req, 
   }
 });
 
-// DELETE /api/customers/:id (Admin only)
-router.delete('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
+// DELETE /api/customers/:id (Admin only or action token)
+router.delete('/:id', verifyToken, requireCustomersManage, requireCustomerAction, async (req, res) => {
   const customerId = req.params.id;
   try {
     const invoiceCount = await db.getAsync('SELECT COUNT(*) as count FROM invoices WHERE customer_id = ?', [customerId]);
@@ -587,7 +591,7 @@ router.delete('/:id', verifyToken, requireAdminOrActionToken, async (req, res) =
 
 
 // GET /api/customers/:id/ledger - Full customer account statement & credit balance
-router.get('/:id/ledger', verifyToken, async (req, res) => {
+router.get('/:id/ledger', verifyToken, requireAdminOrPermission('customers', 'all-invoices', 'reports', 'sales'), async (req, res) => {
   try {
     const { id } = req.params;
     const { startDate, endDate } = req.query;
@@ -796,44 +800,62 @@ router.get('/:id/ledger', verifyToken, async (req, res) => {
 });
 
 // POST /api/customers/:id/payments - Record customer payment collection
-router.post('/:id/payments', verifyToken, async (req, res) => {
+router.post('/:id/payments', verifyToken, requireAdminOrPermission('customers', 'sales', 'all-invoices'), async (req, res) => {
   try {
     const { id } = req.params;
     const { amount, payment_method = 'cash', invoice_id, notes } = req.body;
 
     const payAmount = Number(amount);
-    if (!payAmount || payAmount <= 0) {
+    if (!Number.isFinite(payAmount) || payAmount <= 0) {
       return res.status(400).json({ success: false, message: 'يرجى إدخال مبلغ صحيح' });
     }
 
-    const customer = await db.getAsync('SELECT * FROM customers WHERE id = ?', [id]);
-    if (!customer) {
-      return res.status(404).json({ success: false, message: 'العميل غير موجود' });
-    }
+    const newBalance = await db.runInTransaction(async (tx) => {
+      const customer = await tx.getAsync('SELECT * FROM customers WHERE id = ?', [id]);
+      if (!customer) {
+        const err = new Error('العميل غير موجود');
+        err.status = 404;
+        throw err;
+      }
 
-    // Insert payment
-    await db.runAsync(`
-      INSERT INTO customer_payments (customer_id, invoice_id, amount, payment_method, notes, collected_by_user_id)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `, [id, invoice_id || null, payAmount, payment_method, notes || '', req.user.id]);
+      let inv = null;
+      if (invoice_id) {
+        inv = await tx.getAsync('SELECT * FROM invoices WHERE id = ? AND customer_id = ?', [invoice_id, id]);
+        if (!inv) {
+          const err = new Error('الفاتورة غير موجودة أو لا تخص هذا العميل');
+          err.status = 400;
+          throw err;
+        }
+        const currRemaining = Number(inv.remaining_amount || 0);
+        if (currRemaining <= 0) {
+          const err = new Error('هذه الفاتورة مسددة بالكامل بالفعل');
+          err.status = 400;
+          throw err;
+        }
+      }
 
-    // Deduct from customer credit debt balance
-    const newBalance = Math.max(0, (customer.balance || 0) - payAmount);
-    await db.runAsync('UPDATE customers SET balance = ? WHERE id = ?', [newBalance, id]);
+      await tx.runAsync(`
+        INSERT INTO customer_payments (customer_id, invoice_id, amount, payment_method, notes, collected_by_user_id)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `, [id, invoice_id || null, payAmount, payment_method, notes || '', req.user.id]);
 
-    // If payment was for a specific invoice, update invoice remaining
-    if (invoice_id) {
-      const inv = await db.getAsync('SELECT * FROM invoices WHERE id = ?', [invoice_id]);
+      // Atomically deduct from customer balance inside transaction
+      await tx.runAsync('UPDATE customers SET balance = MAX(0, COALESCE(balance, 0) - ?) WHERE id = ?', [payAmount, id]);
+      const updatedCustomer = await tx.getAsync('SELECT balance FROM customers WHERE id = ?', [id]);
+
       if (inv) {
-        const invRemaining = Math.max(0, (inv.remaining_amount || 0) - payAmount);
-        const invPaid = (inv.paid_amount || 0) + payAmount;
+        const applied = Math.min(payAmount, Math.max(0, Number(inv.remaining_amount || 0)));
+        const invRemaining = Math.max(0, Number(inv.remaining_amount || 0) - applied);
+        const invPaid = Number(inv.paid_amount || 0) + applied;
         const invStatus = invRemaining === 0 ? 'paid' : 'partial';
-        await db.runAsync(
+        await tx.runAsync(
           'UPDATE invoices SET paid_amount = ?, remaining_amount = ?, payment_status = ? WHERE id = ?',
           [invPaid, invRemaining, invStatus, invoice_id]
         );
       }
-    }
+
+      return Number(updatedCustomer?.balance || 0);
+    });
 
     res.json({
       success: true,
@@ -841,6 +863,9 @@ router.post('/:id/payments', verifyToken, async (req, res) => {
       new_balance: newBalance
     });
   } catch (error) {
+    if (error.status) {
+      return res.status(error.status).json({ success: false, message: error.message });
+    }
     console.error('Error recording customer payment:', error);
     res.status(500).json({ success: false, message: 'فشل في تسجيل سند التحصيل' });
   }
@@ -885,7 +910,7 @@ router.get('/:id/locations', verifyToken, async (req, res) => {
 });
 
 // POST /api/customers/:id/locations - Add a new branch/location
-router.post('/:id/locations', verifyToken, async (req, res) => {
+router.post('/:id/locations', verifyToken, requireCustomersManage, async (req, res) => {
   try {
     const customerId = Number(req.params.id);
     const { name, address, phone, latitude, longitude, is_default, notes } = req.body;
@@ -931,7 +956,7 @@ router.post('/:id/locations', verifyToken, async (req, res) => {
 });
 
 // PUT /api/customers/:id/locations/:locId - Update a branch/location
-router.put('/:id/locations/:locId', verifyToken, async (req, res) => {
+router.put('/:id/locations/:locId', verifyToken, requireCustomersManage, async (req, res) => {
   try {
     const customerId = Number(req.params.id);
     const locId = Number(req.params.locId);
@@ -971,7 +996,7 @@ router.put('/:id/locations/:locId', verifyToken, async (req, res) => {
 });
 
 // DELETE /api/customers/:id/locations/:locId - Delete location
-router.delete('/:id/locations/:locId', verifyToken, async (req, res) => {
+router.delete('/:id/locations/:locId', verifyToken, requireCustomersManage, async (req, res) => {
   try {
     const customerId = Number(req.params.id);
     const locId = Number(req.params.locId);

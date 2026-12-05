@@ -21,6 +21,10 @@ async function checkAndTriggerCustomerMilestone(customerId, io) {
       return null;
     }
 
+    if (customer.milestone_notified_at) {
+      return null;
+    }
+
     const countRow = await db.getAsync(
       'SELECT COUNT(*) as count, COALESCE(SUM(total_amount), 0) as total_amount FROM invoices WHERE customer_id = ?',
       [customerId]
@@ -33,10 +37,13 @@ async function checkAndTriggerCustomerMilestone(customerId, io) {
     const amountReached = targetAmount > 0 && totalAmount >= targetAmount;
 
     if (countReached || amountReached) {
-      await db.runAsync(
-        'UPDATE customers SET milestone_notified_at = CURRENT_TIMESTAMP WHERE id = ?',
+      const upd = await db.runAsync(
+        'UPDATE customers SET milestone_notified_at = CURRENT_TIMESTAMP WHERE id = ? AND milestone_notified_at IS NULL',
         [customerId]
       );
+      if ((upd?.changes || 0) !== 1) {
+        return null;
+      }
 
       const milestonePayload = {
         customer_id: customer.id,
@@ -52,7 +59,7 @@ async function checkAndTriggerCustomerMilestone(customerId, io) {
       };
 
       if (io) {
-        io.emit('customer-invoice-milestone', milestonePayload);
+        io.to('role:admin').emit('customer-invoice-milestone', milestonePayload);
       }
 
       return milestonePayload;

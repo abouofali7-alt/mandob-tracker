@@ -1,7 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const { db } = require('../config/db');
-const { verifyToken, requireAdmin } = require('../middleware/auth');
+const { verifyToken, requireAdmin, requireAdminOrPermission } = require('../middleware/auth');
 const {
   resolveSideVehicleId,
   getVehicleProductQty,
@@ -293,28 +293,57 @@ async function executeStockMove({
   fromVehicleId = null,
   toVehicleId = null,
   qty,
-  serialNumbers = null
+  serialNumbers = null,
+  executor = null
 }) {
+  const exec = executor || db;
   if (fromWarehouse === 'main' && toWarehouse === 'side') {
-    const targetVId = await resolveSideVehicleId(toVehicleId);
-    await db.runAsync('UPDATE products SET stock_quantity = stock_quantity - ? WHERE id = ?', [qty, product.id]);
-    await adjustVehicleProductStock(targetVId, product.id, qty);
+    const targetVId = await resolveSideVehicleId(toVehicleId, exec);
+    const upd = await exec.runAsync(
+      'UPDATE products SET stock_quantity = stock_quantity - ? WHERE id = ? AND stock_quantity >= ?',
+      [qty, product.id, qty]
+    );
+    if (!upd || upd.changes !== 1) {
+      const err = new Error(`الرصيد المتاح في المقر الرئيسي للصنف (${product.name}) غير كافٍ للكمية المطلوبة (${qty})`);
+      err.status = 400;
+      throw err;
+    }
+    await adjustVehicleProductStock(targetVId, product.id, qty, exec);
 
     if (product.has_serial) {
       if (serialNumbers && Array.isArray(serialNumbers) && serialNumbers.length > 0) {
+        if (serialNumbers.length !== qty) {
+          const err = new Error(`عدد السيريالات المحددة (${serialNumbers.length}) يجب أن يطابق الكمية المنقولة (${qty})`);
+          err.status = 400;
+          throw err;
+        }
+        const seen = new Set();
         for (const s of serialNumbers) {
-          await db.runAsync(
-            `UPDATE product_serials SET warehouse = 'side', side_warehouse_id = ? WHERE product_id = ? AND serial_number = ? AND status = 'in_stock'`,
-            [targetVId, product.id, String(s).trim()]
+          const cleanSn = String(s).trim();
+          if (!cleanSn || seen.has(cleanSn)) {
+            const err = new Error(`السيريال (${cleanSn}) غير صالح أو مكرر`);
+            err.status = 400;
+            throw err;
+          }
+          seen.add(cleanSn);
+          const sUpd = await exec.runAsync(
+            `UPDATE product_serials SET warehouse = 'side', side_warehouse_id = ?
+             WHERE product_id = ? AND serial_number = ? AND status = 'in_stock' AND (warehouse = 'main' OR warehouse IS NULL)`,
+            [targetVId, product.id, cleanSn]
           );
+          if (!sUpd || sUpd.changes !== 1) {
+            const err = new Error(`السيريال (${cleanSn}) غير متاح في المقر الرئيسي`);
+            err.status = 409;
+            throw err;
+          }
         }
       } else {
-        const availableSerials = await db.allAsync(
+        const availableSerials = await exec.allAsync(
           `SELECT id FROM product_serials WHERE product_id = ? AND status = 'in_stock' AND (warehouse = 'main' OR warehouse IS NULL) LIMIT ?`,
           [product.id, qty]
         );
         for (const s of availableSerials) {
-          await db.runAsync(`UPDATE product_serials SET warehouse = 'side', side_warehouse_id = ? WHERE id = ?`, [targetVId, s.id]);
+          await exec.runAsync(`UPDATE product_serials SET warehouse = 'side', side_warehouse_id = ? WHERE id = ?`, [targetVId, s.id]);
         }
       }
     }
@@ -322,25 +351,44 @@ async function executeStockMove({
   }
 
   if (fromWarehouse === 'side' && toWarehouse === 'main') {
-    const srcVId = await resolveSideVehicleId(fromVehicleId);
-    await adjustVehicleProductStock(srcVId, product.id, -qty);
-    await db.runAsync('UPDATE products SET stock_quantity = stock_quantity + ? WHERE id = ?', [qty, product.id]);
+    const srcVId = await resolveSideVehicleId(fromVehicleId, exec);
+    await adjustVehicleProductStock(srcVId, product.id, -qty, exec);
+    await exec.runAsync('UPDATE products SET stock_quantity = stock_quantity + ? WHERE id = ?', [qty, product.id]);
 
     if (product.has_serial) {
       if (serialNumbers && Array.isArray(serialNumbers) && serialNumbers.length > 0) {
+        if (serialNumbers.length !== qty) {
+          const err = new Error(`عدد السيريالات المحددة (${serialNumbers.length}) يجب أن يطابق الكمية المنقولة (${qty})`);
+          err.status = 400;
+          throw err;
+        }
+        const seen = new Set();
         for (const s of serialNumbers) {
-          await db.runAsync(
-            `UPDATE product_serials SET warehouse = 'main', side_warehouse_id = NULL WHERE product_id = ? AND serial_number = ? AND status = 'in_stock'`,
-            [product.id, String(s).trim()]
+          const cleanSn = String(s).trim();
+          if (!cleanSn || seen.has(cleanSn)) {
+            const err = new Error(`السيريال (${cleanSn}) غير صالح أو مكرر`);
+            err.status = 400;
+            throw err;
+          }
+          seen.add(cleanSn);
+          const sUpd = await exec.runAsync(
+            `UPDATE product_serials SET warehouse = 'main', side_warehouse_id = NULL
+             WHERE product_id = ? AND serial_number = ? AND status = 'in_stock' AND warehouse = 'side' AND (side_warehouse_id = ? OR side_warehouse_id IS NULL)`,
+            [product.id, cleanSn, srcVId]
           );
+          if (!sUpd || sUpd.changes !== 1) {
+            const err = new Error(`السيريال (${cleanSn}) غير متاح في المخزن الجانبي المحدد`);
+            err.status = 409;
+            throw err;
+          }
         }
       } else {
-        const availableSerials = await db.allAsync(
+        const availableSerials = await exec.allAsync(
           `SELECT id FROM product_serials WHERE product_id = ? AND status = 'in_stock' AND warehouse = 'side' AND (side_warehouse_id = ? OR side_warehouse_id IS NULL) LIMIT ?`,
           [product.id, srcVId, qty]
         );
         for (const s of availableSerials) {
-          await db.runAsync(`UPDATE product_serials SET warehouse = 'main', side_warehouse_id = NULL WHERE id = ?`, [s.id]);
+          await exec.runAsync(`UPDATE product_serials SET warehouse = 'main', side_warehouse_id = NULL WHERE id = ?`, [s.id]);
         }
       }
     }
@@ -348,36 +396,59 @@ async function executeStockMove({
   }
 
   if (fromWarehouse === 'side' && toWarehouse === 'side') {
-    const srcVId = await resolveSideVehicleId(fromVehicleId);
-    const dstVId = await resolveSideVehicleId(toVehicleId);
+    const srcVId = await resolveSideVehicleId(fromVehicleId, exec);
+    const dstVId = await resolveSideVehicleId(toVehicleId, exec);
     if (srcVId === dstVId) {
-      throw new Error('يجب أن تكون العربية المحول منها مختلفة عن العربية المستلمة');
+      const err = new Error('يجب أن تكون العربية المحول منها مختلفة عن العربية المستلمة');
+      err.status = 400;
+      throw err;
     }
-    await adjustVehicleProductStock(srcVId, product.id, -qty);
-    await adjustVehicleProductStock(dstVId, product.id, qty);
+    await adjustVehicleProductStock(srcVId, product.id, -qty, exec);
+    await adjustVehicleProductStock(dstVId, product.id, qty, exec);
 
     if (product.has_serial) {
       if (serialNumbers && Array.isArray(serialNumbers) && serialNumbers.length > 0) {
+        if (serialNumbers.length !== qty) {
+          const err = new Error(`عدد السيريالات المحددة (${serialNumbers.length}) يجب أن يطابق الكمية المنقولة (${qty})`);
+          err.status = 400;
+          throw err;
+        }
+        const seen = new Set();
         for (const s of serialNumbers) {
-          await db.runAsync(
-            `UPDATE product_serials SET warehouse = 'side', side_warehouse_id = ? WHERE product_id = ? AND serial_number = ? AND status = 'in_stock'`,
-            [dstVId, product.id, String(s).trim()]
+          const cleanSn = String(s).trim();
+          if (!cleanSn || seen.has(cleanSn)) {
+            const err = new Error(`السيريال (${cleanSn}) غير صالح أو مكرر`);
+            err.status = 400;
+            throw err;
+          }
+          seen.add(cleanSn);
+          const sUpd = await exec.runAsync(
+            `UPDATE product_serials SET warehouse = 'side', side_warehouse_id = ?
+             WHERE product_id = ? AND serial_number = ? AND status = 'in_stock' AND warehouse = 'side' AND (side_warehouse_id = ? OR side_warehouse_id IS NULL)`,
+            [dstVId, product.id, cleanSn, srcVId]
           );
+          if (!sUpd || sUpd.changes !== 1) {
+            const err = new Error(`السيريال (${cleanSn}) غير متاح في العربية المحول منها`);
+            err.status = 409;
+            throw err;
+          }
         }
       } else {
-        const availableSerials = await db.allAsync(
+        const availableSerials = await exec.allAsync(
           `SELECT id FROM product_serials WHERE product_id = ? AND status = 'in_stock' AND warehouse = 'side' AND (side_warehouse_id = ? OR side_warehouse_id IS NULL) LIMIT ?`,
           [product.id, srcVId, qty]
         );
         for (const s of availableSerials) {
-          await db.runAsync(`UPDATE product_serials SET warehouse = 'side', side_warehouse_id = ? WHERE id = ?`, [dstVId, s.id]);
+          await exec.runAsync(`UPDATE product_serials SET warehouse = 'side', side_warehouse_id = ? WHERE id = ?`, [dstVId, s.id]);
         }
       }
     }
     return { fromVehicleId: srcVId, toVehicleId: dstVId };
   }
 
-  throw new Error('مسار التحويل غير صالح');
+  const err = new Error('مسار التحويل غير صالح');
+  err.status = 400;
+  throw err;
 }
 
 // POST /api/warehouse/transfer - Transfer stock between Main Warehouse & Side Vehicles (Admin only)
@@ -393,20 +464,10 @@ router.post('/transfer', verifyToken, requireAdmin, async (req, res) => {
     serial_numbers
   } = req.body;
 
-  if (!product_id || !from_warehouse || !to_warehouse || !quantity || Number(quantity) <= 0) {
-    return res.status(400).json({ success: false, message: 'يرجى استكمال جميع بيانات التحويل المطلوبة وتحديد كمية أكبر من صفر' });
-  }
-
-  const fromVId = from_warehouse === 'side' ? await resolveSideVehicleId(side_warehouse_id) : null;
-  const toVId = to_warehouse === 'side'
-    ? await resolveSideVehicleId(from_warehouse === 'side' ? to_side_warehouse_id : (to_side_warehouse_id || side_warehouse_id))
-    : null;
-
-  if (from_warehouse === to_warehouse && fromVId === toVId) {
-    return res.status(400).json({ success: false, message: 'يجب أن يكون المخزن المحول منه مختلفاً عن المخزن المحول إليه' });
-  }
-
   const qty = Number(quantity);
+  if (!product_id || !['main', 'side'].includes(from_warehouse) || !['main', 'side'].includes(to_warehouse) || !Number.isInteger(qty) || qty <= 0) {
+    return res.status(400).json({ success: false, message: 'يرجى استكمال جميع بيانات التحويل المطلوبة وتحديد كمية صحيحة أكبر من صفر' });
+  }
 
   try {
     const product = await db.getAsync('SELECT * FROM products WHERE id = ?', [product_id]);
@@ -414,41 +475,42 @@ router.post('/transfer', verifyToken, requireAdmin, async (req, res) => {
       return res.status(404).json({ success: false, message: 'المنتج غير موجود' });
     }
 
-    const currentSourceQty = from_warehouse === 'main'
-      ? Number(product.stock_quantity)
-      : await getVehicleProductQty(fromVId, product_id);
+    const fromVId = from_warehouse === 'side' ? await resolveSideVehicleId(side_warehouse_id) : null;
+    const toVId = to_warehouse === 'side'
+      ? await resolveSideVehicleId(from_warehouse === 'side' ? to_side_warehouse_id : (to_side_warehouse_id || side_warehouse_id))
+      : null;
+
+    if (from_warehouse === to_warehouse && fromVId === toVId) {
+      return res.status(400).json({ success: false, message: 'يجب أن يكون المخزن المحول منه مختلفاً عن المخزن المحول إليه' });
+    }
 
     const fromVehicleObj = fromVId ? await db.getAsync('SELECT name FROM side_warehouses WHERE id = ?', [fromVId]) : null;
     const toVehicleObj = toVId ? await db.getAsync('SELECT name FROM side_warehouses WHERE id = ?', [toVId]) : null;
     const sourceName = from_warehouse === 'main' ? 'المقر الرئيسي' : (fromVehicleObj?.name || 'العربية');
     const targetName = to_warehouse === 'main' ? 'المقر الرئيسي' : (toVehicleObj?.name || 'العربية');
 
-    if (currentSourceQty < qty) {
-      return res.status(400).json({ 
-        success: false, 
-        message: `الرصيد المتاح في ${sourceName} (${currentSourceQty} قطعة) غير كافٍ لتحويل (${qty} قطعة)` 
-      });
-    }
-
     const dateStr = new Date().toISOString().slice(2, 10).replace(/-/g, '');
     const randNum = Math.floor(1000 + Math.random() * 9000);
     const transferNumber = `TRF-${dateStr}-${randNum}`;
 
-    await executeStockMove({
-      product,
-      fromWarehouse: from_warehouse,
-      toWarehouse: to_warehouse,
-      fromVehicleId: fromVId,
-      toVehicleId: toVId,
-      qty,
-      serialNumbers: serial_numbers
-    });
+    await db.runInTransaction(async (tx) => {
+      await executeStockMove({
+        product,
+        fromWarehouse: from_warehouse,
+        toWarehouse: to_warehouse,
+        fromVehicleId: fromVId,
+        toVehicleId: toVId,
+        qty,
+        serialNumbers: serial_numbers,
+        executor: tx
+      });
 
-    await db.runAsync(`
-      INSERT INTO inventory_transfers 
-      (transfer_number, product_id, from_warehouse, to_warehouse, side_warehouse_id, to_side_warehouse_id, quantity, transfer_type, notes, user_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 'transfer', ?, ?)
-    `, [transferNumber, product_id, from_warehouse, to_warehouse, fromVId || toVId || null, toVId || null, qty, notes || `${sourceName} ← ${targetName}`, req.user?.id || 1]);
+      await tx.runAsync(`
+        INSERT INTO inventory_transfers 
+        (transfer_number, product_id, from_warehouse, to_warehouse, side_warehouse_id, to_side_warehouse_id, quantity, transfer_type, notes, user_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'transfer', ?, ?)
+      `, [transferNumber, product_id, from_warehouse, to_warehouse, fromVId || toVId || null, toVId || null, qty, notes || `${sourceName} ← ${targetName}`, req.user.id]);
+    });
 
     const updatedProduct = await db.getAsync('SELECT * FROM products WHERE id = ?', [product_id]);
 
@@ -460,7 +522,7 @@ router.post('/transfer', verifyToken, requireAdmin, async (req, res) => {
     });
   } catch (err) {
     console.error('Error executing transfer:', err);
-    res.status(500).json({ success: false, message: err.message || 'خطأ في تنفيذ عملية التحويل' });
+    res.status(err.status || 400).json({ success: false, message: err.message || 'خطأ في تنفيذ عملية التحويل' });
   }
 });
 
@@ -468,11 +530,11 @@ router.post('/transfer', verifyToken, requireAdmin, async (req, res) => {
 router.post('/adjust', verifyToken, requireAdmin, async (req, res) => {
   const { product_id, warehouse = 'main', side_warehouse_id = null, adjustment, reason } = req.body;
 
-  if (!product_id || adjustment === undefined || Number(adjustment) === 0) {
-    return res.status(400).json({ success: false, message: 'يرجى تحديد المنتج ومقدار التعديل' });
+  const adj = Number(adjustment);
+  if (!product_id || adjustment === undefined || !Number.isFinite(adj) || !Number.isInteger(adj) || adj === 0) {
+    return res.status(400).json({ success: false, message: 'يرجى تحديد المنتج ومقدار تعديل صحيح غير صفري' });
   }
 
-  const adj = Number(adjustment);
   const targetWarehouse = warehouse === 'side' ? 'side' : 'main';
 
   try {
@@ -481,38 +543,47 @@ router.post('/adjust', verifyToken, requireAdmin, async (req, res) => {
       return res.status(404).json({ success: false, message: 'المنتج غير موجود' });
     }
 
-    let resolvedVId = null;
-    let newQty = 0;
-    if (targetWarehouse === 'main') {
-      const currentQty = Number(product.stock_quantity);
-      newQty = currentQty + adj;
-      if (newQty < 0) {
-        return res.status(400).json({ success: false, message: `الكمية الناتجة (${newQty}) لا يمكن أن تكون بالسالب. الرصيد المتاح: ${currentQty}` });
+    const newQty = await db.runInTransaction(async (tx) => {
+      let resolvedVId = null;
+      let nextStock = 0;
+      if (targetWarehouse === 'main') {
+        const upd = await tx.runAsync(
+          'UPDATE products SET stock_quantity = stock_quantity + ? WHERE id = ? AND stock_quantity + ? >= 0',
+          [adj, product_id, adj]
+        );
+        if (!upd || upd.changes !== 1) {
+          const err = new Error('الكمية الناتجة لا يمكن أن تكون بالسالب');
+          err.status = 400;
+          throw err;
+        }
+        const refreshed = await tx.getAsync('SELECT stock_quantity FROM products WHERE id = ?', [product_id]);
+        nextStock = Number(refreshed?.stock_quantity || 0);
+      } else {
+        resolvedVId = await resolveSideVehicleId(side_warehouse_id, tx);
+        nextStock = await adjustVehicleProductStock(resolvedVId, product_id, adj, tx);
       }
-      await db.runAsync('UPDATE products SET stock_quantity = ? WHERE id = ?', [newQty, product_id]);
-    } else {
-      resolvedVId = await resolveSideVehicleId(side_warehouse_id);
-      newQty = await adjustVehicleProductStock(resolvedVId, product_id, adj);
-    }
 
-    const dateStr = new Date().toISOString().slice(2, 10).replace(/-/g, '');
-    const randNum = Math.floor(1000 + Math.random() * 9000);
-    const adjNumber = `ADJ-${dateStr}-${randNum}`;
+      const dateStr = new Date().toISOString().slice(2, 10).replace(/-/g, '');
+      const randNum = Math.floor(1000 + Math.random() * 9000);
+      const adjNumber = `ADJ-${dateStr}-${randNum}`;
 
-    await db.runAsync(`
-      INSERT INTO inventory_transfers 
-      (transfer_number, product_id, from_warehouse, to_warehouse, side_warehouse_id, quantity, transfer_type, notes, user_id)
-      VALUES (?, ?, ?, ?, ?, ?, 'adjustment', ?, ?)
-    `, [
-      adjNumber, 
-      product_id, 
-      adj < 0 ? targetWarehouse : 'adjustment', 
-      adj > 0 ? targetWarehouse : 'adjustment', 
-      resolvedVId,
-      Math.abs(adj), 
-      reason || 'تسوية يدوية للرصيد', 
-      req.user?.id || 1
-    ]);
+      await tx.runAsync(`
+        INSERT INTO inventory_transfers 
+        (transfer_number, product_id, from_warehouse, to_warehouse, side_warehouse_id, quantity, transfer_type, notes, user_id)
+        VALUES (?, ?, ?, ?, ?, ?, 'adjustment', ?, ?)
+      `, [
+        adjNumber, 
+        product_id, 
+        adj < 0 ? targetWarehouse : 'adjustment', 
+        adj > 0 ? targetWarehouse : 'adjustment', 
+        resolvedVId,
+        Math.abs(adj), 
+        reason || 'تسوية يدوية للرصيد', 
+        req.user.id
+      ]);
+
+      return nextStock;
+    });
 
     const updatedProduct = await db.getAsync('SELECT * FROM products WHERE id = ?', [product_id]);
     res.json({
@@ -522,12 +593,12 @@ router.post('/adjust', verifyToken, requireAdmin, async (req, res) => {
     });
   } catch (err) {
     console.error('Error adjusting stock:', err);
-    res.status(500).json({ success: false, message: err.message || 'خطأ في تسوية الرصيد' });
+    res.status(err.status || 400).json({ success: false, message: err.message || 'خطأ في تسوية الرصيد' });
   }
 });
 
 // GET /api/warehouse/transfers - Get transfer movement logs
-router.get('/transfers', verifyToken, async (req, res) => {
+router.get('/transfers', verifyToken, requireAdminOrPermission('side-warehouse', 'inventory-audit', 'reports'), async (req, res) => {
   try {
     const transfers = await db.allAsync(`
       SELECT t.*, p.name as product_name, p.code as product_code, p.unit, u.name as user_name,
@@ -562,16 +633,24 @@ router.post('/audits', verifyToken, requireAdmin, async (req, res) => {
     const auditNumber = `AUD-${dateStr}-${randNum}`;
 
     let totalDiscrepancy = 0;
-    let auditItemsData = [];
+    const auditItemsData = [];
 
-    // Process each item and compute difference
+    // Process each item and validate actual_stock
     for (const it of items) {
       const prod = await db.getAsync('SELECT * FROM products WHERE id = ?', [it.product_id]);
-      if (!prod) continue;
+      if (!prod) {
+        return res.status(400).json({ success: false, message: `المنتج رقم ${it.product_id} غير موجود` });
+      }
 
       const targetWh = it.warehouse === 'side' ? 'side' : 'main';
-      const systemStock = targetWh === 'main' ? Number(prod.stock_quantity) : Number(prod.side_stock_quantity);
       const actualStock = Number(it.actual_stock);
+      if (!Number.isFinite(actualStock) || !Number.isInteger(actualStock) || actualStock < 0) {
+        return res.status(400).json({ success: false, message: `الكمية الفعلية للصنف (${prod.name}) يجب أن تكون عدداً صحيحاً غير سالب` });
+      }
+      const sideVId = targetWh === 'side' ? await resolveSideVehicleId(it.side_warehouse_id || null) : null;
+      const systemStock = targetWh === 'main'
+        ? Number(prod.stock_quantity || 0)
+        : await getVehicleProductQty(sideVId, it.product_id);
       const difference = actualStock - systemStock;
 
       totalDiscrepancy += Math.abs(difference);
@@ -579,52 +658,53 @@ router.post('/audits', verifyToken, requireAdmin, async (req, res) => {
       auditItemsData.push({
         product_id: it.product_id,
         warehouse: targetWh,
+        side_vehicle_id: sideVId,
         system_stock: systemStock,
         actual_stock: actualStock,
-        difference: difference,
+        difference,
         notes: it.notes || ''
       });
     }
 
-    // Insert Audit Header
-    const auditResult = await db.runAsync(`
-      INSERT INTO inventory_audits (audit_number, warehouse, total_items, total_discrepancy, status, notes, audited_by_user_id)
-      VALUES (?, ?, ?, ?, 'completed', ?, ?)
-    `, [auditNumber, warehouse, auditItemsData.length, totalDiscrepancy, notes || 'محضر جرد وتسوية مخازن', req.user?.id || 1]);
+    const auditId = await db.runInTransaction(async (tx) => {
+      const auditResult = await tx.runAsync(`
+        INSERT INTO inventory_audits (audit_number, warehouse, total_items, total_discrepancy, status, notes, audited_by_user_id)
+        VALUES (?, ?, ?, ?, 'completed', ?, ?)
+      `, [auditNumber, warehouse, auditItemsData.length, totalDiscrepancy, notes || 'محضر جرد وتسوية مخازن', req.user.id]);
 
-    const auditId = auditResult.lastID;
+      const newAuditId = auditResult.lastID;
 
-    // Insert items & commit stock adjustments
-    for (const it of auditItemsData) {
-      await db.runAsync(`
-        INSERT INTO inventory_audit_items (audit_id, product_id, warehouse, system_stock, actual_stock, difference, notes)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-      `, [auditId, it.product_id, it.warehouse, it.system_stock, it.actual_stock, it.difference, it.notes]);
+      for (const it of auditItemsData) {
+        await tx.runAsync(`
+          INSERT INTO inventory_audit_items (audit_id, product_id, warehouse, system_stock, actual_stock, difference, notes)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+        `, [newAuditId, it.product_id, it.warehouse, it.system_stock, it.actual_stock, it.difference, it.notes]);
 
-      // Apply settlement if discrepancy exists
-      if (it.difference !== 0) {
-        if (it.warehouse === 'main') {
-          await db.runAsync('UPDATE products SET stock_quantity = ? WHERE id = ?', [it.actual_stock, it.product_id]);
-        } else {
-          const defVId = await resolveSideVehicleId(null);
-          await adjustVehicleProductStock(defVId, it.product_id, it.difference);
+        if (it.difference !== 0) {
+          if (it.warehouse === 'main') {
+            await tx.runAsync('UPDATE products SET stock_quantity = ? WHERE id = ?', [it.actual_stock, it.product_id]);
+          } else {
+            await adjustVehicleProductStock(it.side_vehicle_id, it.product_id, it.difference, tx);
+          }
+
+          await tx.runAsync(`
+            INSERT INTO inventory_transfers (transfer_number, product_id, from_warehouse, to_warehouse, side_warehouse_id, quantity, transfer_type, notes, user_id)
+            VALUES (?, ?, ?, ?, ?, ?, 'settlement', ?, ?)
+          `, [
+            `${auditNumber}-${it.product_id}-${it.side_vehicle_id || 'main'}`,
+            it.product_id,
+            it.difference < 0 ? it.warehouse : 'audit',
+            it.difference > 0 ? it.warehouse : 'audit',
+            it.side_vehicle_id || null,
+            Math.abs(it.difference),
+            `تسوية جرد محضر رقم ${auditNumber}: ${it.difference > 0 ? 'زيادة' : 'عجز'} ${Math.abs(it.difference)} قطعة`,
+            req.user.id
+          ]);
         }
-
-        // Log in inventory transfers as settlement
-        await db.runAsync(`
-          INSERT INTO inventory_transfers (transfer_number, product_id, from_warehouse, to_warehouse, quantity, transfer_type, notes, user_id)
-          VALUES (?, ?, ?, ?, ?, 'settlement', ?, ?)
-        `, [
-          `${auditNumber}-${it.product_id}`,
-          it.product_id,
-          it.difference < 0 ? it.warehouse : 'audit',
-          it.difference > 0 ? it.warehouse : 'audit',
-          Math.abs(it.difference),
-          `تسوية جرد محضر رقم ${auditNumber}: ${it.difference > 0 ? 'زيادة' : 'عجز'} ${Math.abs(it.difference)} قطعة`,
-          req.user?.id || 1
-        ]);
       }
-    }
+
+      return newAuditId;
+    });
 
     res.json({
       success: true,
@@ -636,12 +716,12 @@ router.post('/audits', verifyToken, requireAdmin, async (req, res) => {
     });
   } catch (err) {
     console.error('Error committing inventory audit:', err);
-    res.status(500).json({ success: false, message: 'خطأ في اعتماد وتسوية الجرد' });
+    res.status(err.status || 500).json({ success: false, message: err.message || 'خطأ في اعتماد وتسوية الجرد' });
   }
 });
 
 // GET /api/warehouse/audits - Get list of past inventory audits
-router.get('/audits', verifyToken, async (req, res) => {
+router.get('/audits', verifyToken, requireAdminOrPermission('inventory-audit', 'side-warehouse', 'reports'), async (req, res) => {
   try {
     const audits = await db.allAsync(`
       SELECT a.*, u.name as auditor_name
@@ -659,7 +739,7 @@ router.get('/audits', verifyToken, async (req, res) => {
 });
 
 // GET /api/warehouse/audits/:id - Get details of specific inventory audit
-router.get('/audits/:id', verifyToken, async (req, res) => {
+router.get('/audits/:id', verifyToken, requireAdminOrPermission('inventory-audit', 'side-warehouse', 'reports'), async (req, res) => {
   try {
     const audit = await db.getAsync(`
       SELECT a.*, u.name as auditor_name
@@ -774,7 +854,7 @@ router.post('/request-stock', verifyToken, async (req, res) => {
 
     const io = req.app.get('io');
     if (io) {
-      io.emit('new-stock-request', payload);
+      io.to('role:admin').to('perm:side-warehouse').to('perm:inventory-audit').emit('new-stock-request', payload);
     }
 
     res.status(201).json({
@@ -807,7 +887,13 @@ router.get('/stock-requests', verifyToken, async (req, res) => {
       LEFT JOIN side_warehouses sw2 ON sr.to_side_warehouse_id = sw2.id
       WHERE 1=1
     `;
+    const canViewAllRequests = req.user.role === 'admin' ||
+      (Array.isArray(req.user.permissions) && (req.user.permissions.includes('side-warehouse') || req.user.permissions.includes('inventory-audit') || req.user.permissions.includes('work-plan')));
     const params = [];
+    if (!canViewAllRequests) {
+      query += ' AND sr.requested_by_user_id = ?';
+      params.push(req.user.id);
+    }
     if (status && status !== 'all') {
       query += ' AND sr.status = ?';
       params.push(status);
@@ -823,7 +909,7 @@ router.get('/stock-requests', verifyToken, async (req, res) => {
 });
 
 // POST /api/warehouse/stock-requests/:id/respond - Storekeeper approves or rejects the stock request
-router.post('/stock-requests/:id/respond', verifyToken, async (req, res) => {
+router.post('/stock-requests/:id/respond', verifyToken, requireAdminOrPermission('side-warehouse', 'inventory-audit'), async (req, res) => {
   const { id } = req.params;
   const { action, notes, serial_numbers } = req.body; // 'approve' | 'reject'
 
@@ -837,6 +923,10 @@ router.post('/stock-requests/:id/respond', verifyToken, async (req, res) => {
       return res.status(404).json({ success: false, message: 'طلب الصرف غير موجود' });
     }
 
+    if (req.user.role !== 'admin' && Number(request.requested_by_user_id) === Number(req.user.id)) {
+      return res.status(403).json({ success: false, message: 'لا يمكنك اعتماد طلب مخزون قمت بإنشائه بنفسك' });
+    }
+
     if (request.status !== 'pending') {
       return res.status(400).json({ success: false, message: 'تم اتخاذ قرار مسبق بشأن هذا الطلب' });
     }
@@ -848,67 +938,74 @@ router.post('/stock-requests/:id/respond', verifyToken, async (req, res) => {
 
     if (action === 'approve') {
       const qty = Number(request.quantity);
-      const fromVId = request.from_warehouse === 'side' ? await resolveSideVehicleId(request.side_warehouse_id) : null;
-      const toVId = request.to_warehouse === 'side'
-        ? await resolveSideVehicleId(request.from_warehouse === 'side' ? request.to_side_warehouse_id : (request.to_side_warehouse_id || request.side_warehouse_id))
-        : null;
-
-      const currentSourceQty = request.from_warehouse === 'main'
-        ? Number(product.stock_quantity)
-        : await getVehicleProductQty(fromVId, request.product_id);
-
-      if (currentSourceQty < qty) {
-        return res.status(400).json({
-          success: false,
-          message: `الرصيد المتاح بالمخزن (${currentSourceQty} قطعة) أقل من الكمية المطلوبة (${qty} قطعة)`
-        });
+      if (!Number.isInteger(qty) || qty <= 0) {
+        return res.status(400).json({ success: false, message: 'كمية طلب الصرف غير صالحة' });
       }
+      await db.runInTransaction(async (tx) => {
+        const claim = await tx.runAsync(`
+          UPDATE stock_requests 
+          SET status = 'approved', storekeeper_id = ?, storekeeper_notes = ?, resolved_at = CURRENT_TIMESTAMP
+          WHERE id = ? AND status = 'pending'
+        `, [req.user.id, notes || '', id]);
+        if (!claim || claim.changes !== 1) {
+          const err = new Error('تم اتخاذ قرار مسبق بشأن هذا الطلب');
+          err.status = 409;
+          throw err;
+        }
 
-      await executeStockMove({
-        product,
-        fromWarehouse: request.from_warehouse,
-        toWarehouse: request.to_warehouse,
-        fromVehicleId: fromVId,
-        toVehicleId: toVId,
-        qty,
-        serialNumbers: serial_numbers
+        const fromVId = request.from_warehouse === 'side' ? await resolveSideVehicleId(request.side_warehouse_id, tx) : null;
+        const toVId = request.to_warehouse === 'side'
+          ? await resolveSideVehicleId(request.from_warehouse === 'side' ? request.to_side_warehouse_id : (request.to_side_warehouse_id || request.side_warehouse_id), tx)
+          : null;
+
+        await executeStockMove({
+          product,
+          fromWarehouse: request.from_warehouse,
+          toWarehouse: request.to_warehouse,
+          fromVehicleId: fromVId,
+          toVehicleId: toVId,
+          qty,
+          serialNumbers: serial_numbers,
+          executor: tx
+        });
+
+        const dateStr = new Date().toISOString().slice(2, 10).replace(/-/g, '');
+        const randNum = Math.floor(1000 + Math.random() * 9000);
+        const transferNumber = `TRF-${dateStr}-${randNum}`;
+
+        await tx.runAsync(`
+          INSERT INTO inventory_transfers 
+          (transfer_number, product_id, from_warehouse, to_warehouse, side_warehouse_id, to_side_warehouse_id, quantity, transfer_type, notes, user_id)
+          VALUES (?, ?, ?, ?, ?, ?, ?, 'stock_request_approved', ?, ?)
+        `, [transferNumber, request.product_id, request.from_warehouse, request.to_warehouse, fromVId || toVId || null, toVId || null, qty, `بناءً على طلب صرف رقم ${request.request_number} - ${notes || ''}`, req.user.id]);
       });
-
-      const dateStr = new Date().toISOString().slice(2, 10).replace(/-/g, '');
-      const randNum = Math.floor(1000 + Math.random() * 9000);
-      const transferNumber = `TRF-${dateStr}-${randNum}`;
-
-      await db.runAsync(`
-        INSERT INTO inventory_transfers 
-        (transfer_number, product_id, from_warehouse, to_warehouse, side_warehouse_id, to_side_warehouse_id, quantity, transfer_type, notes, user_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'stock_request_approved', ?, ?)
-      `, [transferNumber, request.product_id, request.from_warehouse, request.to_warehouse, fromVId || toVId || null, toVId || null, qty, `بناءً على طلب صرف رقم ${request.request_number} - ${notes || ''}`, req.user.id]);
-
-      await db.runAsync(`
-        UPDATE stock_requests 
-        SET status = 'approved', storekeeper_id = ?, storekeeper_notes = ?, resolved_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `, [req.user.id, notes || '', id]);
     } else {
-      await db.runAsync(`
+      const rejUpd = await db.runAsync(`
         UPDATE stock_requests 
         SET status = 'rejected', storekeeper_id = ?, storekeeper_notes = ?, resolved_at = CURRENT_TIMESTAMP
-        WHERE id = ?
+        WHERE id = ? AND status = 'pending'
       `, [req.user.id, notes || '', id]);
+      if (!rejUpd || rejUpd.changes !== 1) {
+        return res.status(409).json({ success: false, message: 'تم اتخاذ قرار مسبق بشأن هذا الطلب' });
+      }
     }
 
     const updated = await db.getAsync('SELECT * FROM stock_requests WHERE id = ?', [id]);
 
     const io = req.app.get('io');
     if (io) {
-      io.emit(`stock-request-resolved-${id}`, {
+      let target = io.to('role:admin').to('perm:side-warehouse').to('perm:inventory-audit');
+      if (request.requested_by_user_id) {
+        target = target.to(`user:${request.requested_by_user_id}`);
+      }
+      target.emit(`stock-request-resolved-${id}`, {
         id: Number(id),
         status: action === 'approve' ? 'approved' : 'rejected',
         product_id: request.product_id,
         quantity: request.quantity,
         storekeeper_notes: notes || ''
       });
-      io.emit('stock-request-updated', updated);
+      target.emit('stock-request-updated', updated);
     }
 
     res.json({
@@ -918,7 +1015,7 @@ router.post('/stock-requests/:id/respond', verifyToken, async (req, res) => {
     });
   } catch (err) {
     console.error('Error responding to stock request:', err);
-    res.status(500).json({ success: false, message: 'خطأ في معالجة طلب الصرف' });
+    res.status(err.status || 500).json({ success: false, message: err.message || 'خطأ في معالجة طلب الصرف' });
   }
 });
 

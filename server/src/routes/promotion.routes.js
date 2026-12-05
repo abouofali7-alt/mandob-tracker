@@ -1,10 +1,12 @@
 const express = require('express');
 const router = express.Router();
 const { db } = require('../config/db');
-const { verifyToken, requireAdmin } = require('../middleware/auth');
+const { verifyToken, requireAdmin, requireAdminOrPermission } = require('../middleware/auth');
+
+const requirePromotions = requireAdminOrPermission('promotions');
 
 // GET /api/promotions - List all customer promotions with stats and filtering
-router.get('/', verifyToken, async (req, res) => {
+router.get('/', verifyToken, requirePromotions, async (req, res) => {
   try {
     const { search = '', target_type = 'all_types', is_active = 'all', customer_id } = req.query;
 
@@ -155,7 +157,7 @@ router.get('/available', verifyToken, async (req, res) => {
 });
 
 // GET /api/promotions/:id - Get single promotion detail
-router.get('/:id', verifyToken, async (req, res) => {
+router.get('/:id', verifyToken, requirePromotions, async (req, res) => {
   try {
     const promotion = await db.getAsync(`
       SELECT p.*,
@@ -180,7 +182,7 @@ router.get('/:id', verifyToken, async (req, res) => {
 });
 
 // POST /api/promotions - Create new promotion campaign
-router.post('/', verifyToken, async (req, res) => {
+router.post('/', verifyToken, requirePromotions, async (req, res) => {
   try {
     const {
       title,
@@ -269,7 +271,7 @@ router.post('/', verifyToken, async (req, res) => {
 });
 
 // PUT /api/promotions/:id - Update promotion campaign
-router.put('/:id', verifyToken, async (req, res) => {
+router.put('/:id', verifyToken, requirePromotions, async (req, res) => {
   try {
     const promoId = req.params.id;
     const existing = await db.getAsync('SELECT * FROM customer_promotions WHERE id = ?', [promoId]);
@@ -364,7 +366,7 @@ router.put('/:id', verifyToken, async (req, res) => {
 });
 
 // PATCH /api/promotions/:id/toggle - Toggle promotion active state
-router.patch('/:id/toggle', verifyToken, async (req, res) => {
+router.patch('/:id/toggle', verifyToken, requirePromotions, async (req, res) => {
   try {
     const promoId = req.params.id;
     const existing = await db.getAsync('SELECT id, is_active FROM customer_promotions WHERE id = ?', [promoId]);
@@ -387,7 +389,7 @@ router.patch('/:id/toggle', verifyToken, async (req, res) => {
 });
 
 // DELETE /api/promotions/:id - Delete promotion
-router.delete('/:id', verifyToken, async (req, res) => {
+router.delete('/:id', verifyToken, requirePromotions, async (req, res) => {
   try {
     const promoId = req.params.id;
     const existing = await db.getAsync('SELECT id, title FROM customer_promotions WHERE id = ?', [promoId]);

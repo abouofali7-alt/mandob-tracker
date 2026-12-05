@@ -145,6 +145,10 @@ router.get('/status/:id', verifyToken, async (req, res) => {
       return res.status(404).json({ success: false, message: 'طلب الخصم غير موجود' });
     }
 
+    if (req.user.role !== 'admin' && Number(request.rep_id) !== Number(req.user.id)) {
+      return res.status(403).json({ success: false, message: 'غير مصرح لك بالاطلاع على حالة طلب مستخدم آخر' });
+    }
+
     res.json({ success: true, request });
   } catch (error) {
     console.error('Error checking discount status:', error);

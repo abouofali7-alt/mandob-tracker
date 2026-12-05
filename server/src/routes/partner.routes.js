@@ -1,11 +1,13 @@
 const express = require('express');
 const router = express.Router();
 const { db } = require('../config/db');
-const { verifyToken, requireAdmin } = require('../middleware/auth');
+const { verifyToken, requireAdmin, requireAdminOrPermission } = require('../middleware/auth');
 const { normalizeMethod, syncHistoricalTransactionsToDrawer, getCashDrawerAndSafeBalances, executeApprovedSafeTransfer } = require('../utils/cashDrawerHelper');
 
+const requirePartnersAccess = requireAdminOrPermission('partners-accounts');
+
 // 1. GET /api/partners - List all partners with financial metrics
-router.get('/', verifyToken, async (req, res) => {
+router.get('/', verifyToken, requirePartnersAccess, async (req, res) => {
   try {
     const partners = await db.allAsync(`
       SELECT 
@@ -36,34 +38,45 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
       return res.status(400).json({ success: false, message: 'اسم الشريك مطلوب' });
     }
 
-    const sharePct = parseFloat(share_percentage) || 0;
-    const capital = parseFloat(initial_capital) || 0;
+    const sharePct = parseFloat(share_percentage);
+    const parsedShare = Number.isFinite(sharePct) ? sharePct : 0;
+    const capital = parseFloat(initial_capital);
+    const parsedCapital = Number.isFinite(capital) ? capital : 0;
+
+    if (parsedShare < 0 || parsedShare > 100) {
+      return res.status(400).json({ success: false, message: 'نسبة الشراكة يجب أن تكون بين 0 و 100%' });
+    }
+    if (parsedCapital < 0) {
+      return res.status(400).json({ success: false, message: 'رأس المال المبدئي لا يمكن أن يكون سالباً' });
+    }
 
     // Validate total share percentages don't exceed 100%
     const currentShares = await db.getAsync("SELECT COALESCE(SUM(share_percentage), 0) as total_share FROM partners");
-    if ((currentShares.total_share + sharePct) > 100.01) {
+    if ((currentShares.total_share + parsedShare) > 100.01) {
       return res.status(400).json({ 
         success: false, 
         message: `مجموع نسب الشراكة سيتجاوز 100% (المتاح حالياً: ${(100 - currentShares.total_share).toFixed(2)}%)` 
       });
     }
 
-    const result = await db.runAsync(
-      `INSERT INTO partners (name, phone, share_percentage, initial_capital, current_balance, notes)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [name.trim(), phone || '', sharePct, capital, capital, notes || '']
-    );
-
-    const newPartnerId = result.lastID;
-
-    // Record initial capital deposit transaction if capital > 0
-    if (capital > 0) {
-      await db.runAsync(
-        `INSERT INTO partner_transactions (partner_id, type, amount, payment_method, notes)
-         VALUES (?, 'capital_deposit', ?, 'cash', 'رأس المال المبدئي عند التأسيس')`,
-        [newPartnerId, capital]
+    const newPartnerId = await db.runInTransaction(async (tx) => {
+      const result = await tx.runAsync(
+        `INSERT INTO partners (name, phone, share_percentage, initial_capital, current_balance, notes)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [name.trim(), phone || '', parsedShare, parsedCapital, parsedCapital, notes || '']
       );
-    }
+
+      const insertedId = result.lastID;
+
+      if (parsedCapital > 0) {
+        await tx.runAsync(
+          `INSERT INTO partner_transactions (partner_id, type, amount, payment_method, notes)
+           VALUES (?, 'capital_deposit', ?, 'cash', 'رأس المال المبدئي عند التأسيس')`,
+          [insertedId, parsedCapital]
+        );
+      }
+      return insertedId;
+    });
 
     res.status(201).json({
       success: true,
@@ -77,7 +90,7 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
 });
 
 // 7. GET /api/partners/overview/hub - Executive Financial Hub linking all business accounts
-router.get('/overview/hub', verifyToken, async (req, res) => {
+router.get('/overview/hub', verifyToken, requirePartnersAccess, async (req, res) => {
   try {
     // A. Inflows
     const invoiceInflows = await db.allAsync(`
@@ -279,7 +292,7 @@ router.get('/overview/hub', verifyToken, async (req, res) => {
 // -------------------------------------------------------------
 
 // 8. GET /api/partners/drawer-hub - Summary of Drawer, Safe, and Today's flows
-router.get('/drawer-hub', verifyToken, async (req, res) => {
+router.get('/drawer-hub', verifyToken, requirePartnersAccess, async (req, res) => {
   try {
     const hub = await getCashDrawerAndSafeBalances();
     res.json({
@@ -293,9 +306,11 @@ router.get('/drawer-hub', verifyToken, async (req, res) => {
 });
 
 // 8.1 GET /api/partners/expenses-hub - Full breakdown of Expenses, Employee Advances & Salary Settlements
-router.get('/expenses-hub', verifyToken, async (req, res) => {
+router.get('/expenses-hub', verifyToken, requireAdminOrPermission('expenses', 'partners-accounts'), async (req, res) => {
   try {
     const { start_date, end_date } = req.query;
+    const canViewPayroll = req.user.role === 'admin' ||
+      (Array.isArray(req.user.permissions) && (req.user.permissions.includes('employees') || req.user.permissions.includes('partners-accounts')));
     await syncHistoricalTransactionsToDrawer();
 
     let dateExpenseClause = '';
@@ -401,7 +416,7 @@ router.get('/expenses-hub', verifyToken, async (req, res) => {
     addMethodTotals(advancesByMethod);
     addMethodTotals(salaryByMethod);
 
-    const grandTotal = (expenseTotals?.total || 0) + (advanceTotals?.total || 0) + (salaryTotals?.total || 0);
+    const grandTotal = (expenseTotals?.total || 0) + (canViewPayroll ? ((advanceTotals?.total || 0) + (salaryTotals?.total || 0)) : 0);
 
     res.json({
       success: true,
@@ -413,18 +428,22 @@ router.get('/expenses-hub', verifyToken, async (req, res) => {
         by_method: expensesByMethod,
         list: treeExpenses
       },
-      employee_advances: {
-        total: advanceTotals?.total || 0,
-        count: advanceTotals?.count || 0,
-        by_method: advancesByMethod,
-        list: employeeAdvances
-      },
-      salary_settlements: {
-        total: salaryTotals?.total || 0,
-        count: salaryTotals?.count || 0,
-        by_method: salaryByMethod,
-        list: salarySettlements
-      }
+      employee_advances: canViewPayroll
+        ? {
+            total: advanceTotals?.total || 0,
+            count: advanceTotals?.count || 0,
+            by_method: advancesByMethod,
+            list: employeeAdvances
+          }
+        : { total: 0, count: 0, by_method: [], list: [] },
+      salary_settlements: canViewPayroll
+        ? {
+            total: salaryTotals?.total || 0,
+            count: salaryTotals?.count || 0,
+            by_method: salaryByMethod,
+            list: salarySettlements
+          }
+        : { total: 0, count: 0, by_method: [], list: [] }
     });
   } catch (error) {
     console.error('Error fetching expenses hub:', error);
@@ -433,7 +452,7 @@ router.get('/expenses-hub', verifyToken, async (req, res) => {
 });
 
 // 9. GET /api/partners/drawer/transactions - Daily Cash Journal with multi-filtering
-router.get('/drawer/transactions', verifyToken, async (req, res) => {
+router.get('/drawer/transactions', verifyToken, requirePartnersAccess, async (req, res) => {
   try {
     const { start_date, end_date, type, method, category, search, limit = 200 } = req.query;
     await syncHistoricalTransactionsToDrawer();
@@ -497,7 +516,7 @@ router.get('/drawer/transactions', verifyToken, async (req, res) => {
 });
 
 // 10. POST /api/partners/transfers - Create transfer between Drawer and Safe
-router.post('/transfers', verifyToken, async (req, res) => {
+router.post('/transfers', verifyToken, requirePartnersAccess, async (req, res) => {
   try {
     const { transfer_direction, amount, payment_method = 'cash', notes = '' } = req.body;
 
@@ -506,7 +525,7 @@ router.post('/transfers', verifyToken, async (req, res) => {
     }
 
     const transferAmount = parseFloat(amount);
-    if (isNaN(transferAmount) || transferAmount <= 0) {
+    if (!Number.isFinite(transferAmount) || transferAmount <= 0) {
       return res.status(400).json({ success: false, message: 'يرجى إدخال مبلغ تحويل صحيح أكبر من الصفر' });
     }
 
@@ -532,11 +551,11 @@ router.post('/transfers', verifyToken, async (req, res) => {
     const transferNum = 'TRF-' + Date.now();
 
     if (isAdmin) {
-      // 1. Direct Execution for Admin
+      // 1. Insert pending transfer then execute atomically inside executeApprovedSafeTransfer
       const result = await db.runAsync(`
         INSERT INTO safe_transfers
-        (transfer_number, transfer_direction, amount, payment_method, requested_by_id, requested_by_name, status, approved_by_id, approved_by_name, approved_amount, notes, resolved_at)
-        VALUES (?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        (transfer_number, transfer_direction, amount, payment_method, requested_by_id, requested_by_name, status, notes)
+        VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
       `, [
         transferNum,
         transfer_direction,
@@ -544,9 +563,6 @@ router.post('/transfers', verifyToken, async (req, res) => {
         normalizeMethod(payment_method),
         req.user.id,
         userName,
-        req.user.id,
-        userName,
-        transferAmount,
         notes || 'تحويل مباشر معتمد من المدير العام'
       ]);
 
@@ -561,8 +577,8 @@ router.post('/transfers', verifyToken, async (req, res) => {
 
       const io = req.app.get('io');
       if (io) {
-        io.emit('cash-drawer-updated', { transfer_id: transferId, amount: transferAmount });
-        io.emit('safe-transfers-updated', { transfer_id: transferId });
+        io.to('role:admin').to('perm:partners-accounts').to('perm:expenses').emit('cash-drawer-updated', { transfer_id: transferId, amount: transferAmount });
+        io.to('role:admin').to('perm:partners-accounts').to('perm:expenses').emit('safe-transfers-updated', { transfer_id: transferId });
       }
 
       return res.status(201).json({
@@ -591,7 +607,6 @@ router.post('/transfers', verifyToken, async (req, res) => {
         ? `طلب توريد نقدية من الدرج إلى الخزنة بقيمة ${transferAmount.toLocaleString()} ج.م`
         : `طلب صرف عهدة نقدية من الخزنة إلى الدرج بقيمة ${transferAmount.toLocaleString()} ج.م`;
 
-      // Insert into manager_action_requests
       const reqRes = await db.runAsync(`
         INSERT INTO manager_action_requests
         (user_id, user_name, user_role, action_type, resource_name, resource_id, resource_title, reason, status, old_values, new_values)
@@ -625,8 +640,8 @@ router.post('/transfers', verifyToken, async (req, res) => {
           status: 'pending',
           created_at: new Date().toISOString()
         };
-        io.emit('manager-action-request', payload);
-        io.emit('action-request-new', payload);
+        io.to('role:admin').emit('manager-action-request', payload);
+        io.to('role:admin').emit('action-request-new', payload);
       }
 
       return res.status(201).json({
@@ -639,7 +654,7 @@ router.post('/transfers', verifyToken, async (req, res) => {
     }
   } catch (error) {
     console.error('Error creating safe transfer:', error);
-    res.status(500).json({ success: false, message: 'فشل في إنشاء طلب التحويل: ' + error.message });
+    res.status(error.status || 500).json({ success: false, message: error.status ? error.message : 'فشل في إنشاء طلب التحويل' });
   }
 });
 
@@ -661,48 +676,61 @@ router.post('/transfers/:id/respond', verifyToken, requireAdmin, async (req, res
     const adminName = admin?.name || 'المدير العام';
 
     if (action === 'approve') {
-      await executeApprovedSafeTransfer({
+      const ok = await executeApprovedSafeTransfer({
         transferId: Number(id),
         adminId: req.user.id,
         adminName,
         adminNotes: admin_notes
       });
+      if (!ok) {
+        return res.status(409).json({ success: false, message: 'تم اتخاذ قرار في هذا الطلب مسبقاً' });
+      }
     } else if (action === 'modify') {
       const modAmt = parseFloat(modified_amount);
-      if (isNaN(modAmt) || modAmt <= 0) {
+      if (!Number.isFinite(modAmt) || modAmt <= 0) {
         return res.status(400).json({ success: false, message: 'المبلغ المعدل غير صالح' });
       }
-      await executeApprovedSafeTransfer({
+      const ok = await executeApprovedSafeTransfer({
         transferId: Number(id),
         approvedAmount: modAmt,
         adminId: req.user.id,
         adminName,
         adminNotes: admin_notes || `تم تعديل المبلغ إلى ${modAmt} ج.م`
       });
-    } else if (action === 'reject') {
-      await db.runAsync(`
-        UPDATE safe_transfers 
-        SET status = 'rejected', rejection_reason = ?, approved_by_id = ?, approved_by_name = ?, resolved_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `, [admin_notes || 'تم رفض التحويل من قبل الإدارة', req.user.id, adminName, id]);
-
-      if (transfer.action_request_id) {
-        await db.runAsync(`
-          UPDATE manager_action_requests 
-          SET status = 'rejected', admin_id = ?, admin_name = ?, admin_notes = ?, resolved_at = CURRENT_TIMESTAMP
-          WHERE id = ?
-        `, [req.user.id, adminName, admin_notes || 'تم الرفض من قبل المدير', transfer.action_request_id]);
+      if (!ok) {
+        return res.status(409).json({ success: false, message: 'تم اتخاذ قرار في هذا الطلب مسبقاً' });
       }
+    } else if (action === 'reject') {
+      await db.runInTransaction(async (tx) => {
+        const upd = await tx.runAsync(`
+          UPDATE safe_transfers 
+          SET status = 'rejected', rejection_reason = ?, approved_by_id = ?, approved_by_name = ?, resolved_at = CURRENT_TIMESTAMP
+          WHERE id = ? AND status = 'pending'
+        `, [admin_notes || 'تم رفض التحويل من قبل الإدارة', req.user.id, adminName, id]);
+        if (!upd || upd.changes !== 1) {
+          const err = new Error('تم اتخاذ قرار في هذا الطلب مسبقاً');
+          err.status = 409;
+          throw err;
+        }
+
+        if (transfer.action_request_id) {
+          await tx.runAsync(`
+            UPDATE manager_action_requests 
+            SET status = 'rejected', admin_id = ?, admin_name = ?, admin_notes = ?, resolved_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND status = 'pending'
+          `, [req.user.id, adminName, admin_notes || 'تم الرفض من قبل المدير', transfer.action_request_id]);
+        }
+      });
     } else {
       return res.status(400).json({ success: false, message: 'إجراء غير صالح' });
     }
 
     const io = req.app.get('io');
     if (io) {
-      io.emit('cash-drawer-updated', { transfer_id: id });
-      io.emit('safe-transfers-updated', { transfer_id: id });
+      io.to('role:admin').to('perm:partners-accounts').to('perm:expenses').emit('cash-drawer-updated', { transfer_id: id });
+      io.to('role:admin').to('perm:partners-accounts').to('perm:expenses').emit('safe-transfers-updated', { transfer_id: id });
       if (transfer.action_request_id) {
-        io.emit('manager-action-request-resolved', { id: transfer.action_request_id, status: action === 'reject' ? 'rejected' : 'approved' });
+        io.to('role:admin').to(`user:${transfer.requested_by_id}`).emit('manager-action-request-resolved', { id: transfer.action_request_id, status: action === 'reject' ? 'rejected' : 'approved' });
       }
     }
 
@@ -717,7 +745,7 @@ router.post('/transfers/:id/respond', verifyToken, requireAdmin, async (req, res
 });
 
 // 12. GET /api/partners/transfers - List transfers history
-router.get('/transfers', verifyToken, async (req, res) => {
+router.get('/transfers', verifyToken, requirePartnersAccess, async (req, res) => {
   try {
     const { status, limit = 100 } = req.query;
     let sql = 'SELECT * FROM safe_transfers WHERE 1=1';
@@ -828,7 +856,13 @@ router.put('/:id', verifyToken, requireAdmin, async (req, res) => {
       return res.status(404).json({ success: false, message: 'الشريك غير موجود' });
     }
 
-    const sharePct = parseFloat(share_percentage) || 0;
+    const sharePct = parseFloat(share_percentage);
+    if (!Number.isFinite(sharePct) || sharePct < 0 || sharePct > 100) {
+      return res.status(400).json({ success: false, message: 'نسبة الشراكة يجب أن تكون بين 0 و 100%' });
+    }
+    if (!name || !String(name).trim()) {
+      return res.status(400).json({ success: false, message: 'اسم الشريك مطلوب' });
+    }
     const otherShares = await db.getAsync('SELECT COALESCE(SUM(share_percentage), 0) as total_share FROM partners WHERE id != ?', [id]);
     if ((otherShares.total_share + sharePct) > 100.01) {
       return res.status(400).json({ 
@@ -841,7 +875,7 @@ router.put('/:id', verifyToken, requireAdmin, async (req, res) => {
       `UPDATE partners 
        SET name = ?, phone = ?, share_percentage = ?, notes = ?
        WHERE id = ?`,
-      [name.trim(), phone || '', sharePct, notes || '', id]
+      [String(name).trim(), phone || '', sharePct, notes || '', id]
     );
 
     res.json({ success: true, message: 'تم تحديث بيانات الشريك بنجاح' });
@@ -890,7 +924,7 @@ router.post('/:id/transactions', verifyToken, requireAdmin, async (req, res) => 
     }
 
     const parsedAmount = parseFloat(amount);
-    if (!parsedAmount || parsedAmount <= 0) {
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
       return res.status(400).json({ success: false, message: 'المبلغ يجب أن يكون أكبر من صفر' });
     }
 
@@ -899,42 +933,49 @@ router.post('/:id/transactions', verifyToken, requireAdmin, async (req, res) => 
     }
 
     const payMethod = payment_method || 'cash';
+    const balanceDelta = type === 'withdrawal' ? -parsedAmount : parsedAmount;
 
-    let balanceDelta = 0;
-    if (type === 'capital_deposit') {
-      balanceDelta = parsedAmount;
-    } else if (type === 'withdrawal') {
-      balanceDelta = -parsedAmount;
-    } else if (type === 'profit_distribution') {
-      balanceDelta = parsedAmount;
-    }
+    const updatedBalance = await db.runInTransaction(async (tx) => {
+      if (type === 'withdrawal') {
+        const upd = await tx.runAsync(
+          `UPDATE partners SET current_balance = current_balance - ? WHERE id = ? AND COALESCE(current_balance, 0) >= ?`,
+          [parsedAmount, id, parsedAmount]
+        );
+        if (!upd || upd.changes !== 1) {
+          const err = new Error('رصيد الشريك الحالي غير كافٍ لإتمام السحب');
+          err.status = 400;
+          throw err;
+        }
+      } else {
+        await tx.runAsync(
+          `UPDATE partners SET current_balance = COALESCE(current_balance, 0) + ? WHERE id = ?`,
+          [balanceDelta, id]
+        );
+      }
 
-    await db.runAsync(
-      `INSERT INTO partner_transactions (partner_id, type, amount, payment_method, notes)
-       VALUES (?, ?, ?, ?, ?)`,
-      [id, type, parsedAmount, payMethod, notes || '']
-    );
+      await tx.runAsync(
+        `INSERT INTO partner_transactions (partner_id, type, amount, payment_method, notes)
+         VALUES (?, ?, ?, ?, ?)`,
+        [id, type, parsedAmount, payMethod, notes || '']
+      );
 
-    await db.runAsync(
-      `UPDATE partners SET current_balance = current_balance + ? WHERE id = ?`,
-      [balanceDelta, id]
-    );
-
-    const updated = await db.getAsync('SELECT * FROM partners WHERE id = ?', [id]);
+      const refreshed = await tx.getAsync('SELECT current_balance FROM partners WHERE id = ?', [id]);
+      return Number(refreshed?.current_balance || 0);
+    });
 
     res.status(201).json({
       success: true,
       message: 'تم تسجيل الحركة المالية للشريك بنجاح',
-      current_balance: updated.current_balance
+      current_balance: updatedBalance
     });
   } catch (error) {
     console.error('Error recording partner transaction:', error);
-    res.status(500).json({ success: false, message: 'فشل في تسجيل الحركة' });
+    res.status(error.status || 500).json({ success: false, message: error.status ? error.message : 'فشل في تسجيل الحركة' });
   }
 });
 
 // 6. GET /api/partners/:id/transactions - Partner statement of account
-router.get('/:id/transactions', verifyToken, async (req, res) => {
+router.get('/:id/transactions', verifyToken, requirePartnersAccess, async (req, res) => {
   try {
     const { id } = req.params;
     const partner = await db.getAsync('SELECT * FROM partners WHERE id = ?', [id]);

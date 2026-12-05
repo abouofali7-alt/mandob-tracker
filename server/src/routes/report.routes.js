@@ -1,7 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const { db } = require('../config/db');
-const { verifyToken } = require('../middleware/auth');
+const { verifyToken, requireAdmin, requireAdminOrPermission } = require('../middleware/auth');
 
 // Subcategory labels mapping for expense classifications
 const SUBCATEGORY_LABELS = {
@@ -37,7 +37,8 @@ const SUBCATEGORY_LABELS = {
 };
 
 // GET /api/reports/overview - High level executive business overview
-router.get('/overview', verifyToken, async (req, res) => {
+const requireReports = requireAdminOrPermission('reports');
+router.get('/overview', verifyToken, requireReports, async (req, res) => {
   try {
     const { from_date, to_date } = req.query;
     let dateFilterSales = '';
@@ -311,7 +312,7 @@ router.get('/overview', verifyToken, async (req, res) => {
 });
 
 // GET /api/reports/cash-flow - Statement of Cash Flows
-router.get('/cash-flow', verifyToken, async (req, res) => {
+router.get('/cash-flow', verifyToken, requireReports, async (req, res) => {
   try {
     const { from_date, to_date } = req.query;
     const dateParams = from_date && to_date ? [from_date, to_date] : [];
@@ -448,7 +449,7 @@ router.get('/cash-flow', verifyToken, async (req, res) => {
 });
 
 // GET /api/reports/sales - Detailed sales report with filters
-router.get('/sales', verifyToken, async (req, res) => {
+router.get('/sales', verifyToken, requireReports, async (req, res) => {
   try {
     const { from_date, to_date, rep_id, customer_id, payment_method } = req.query;
     let query = `
@@ -488,7 +489,7 @@ router.get('/sales', verifyToken, async (req, res) => {
 });
 
 // GET /api/reports/debts - Customers & Suppliers Debts Ledger
-router.get('/debts', verifyToken, async (req, res) => {
+router.get('/debts', verifyToken, requireReports, async (req, res) => {
   try {
     const customersWithDebt = await db.allAsync(`
       SELECT id, name, business_name, phone, address, balance
@@ -516,7 +517,7 @@ router.get('/debts', verifyToken, async (req, res) => {
 });
 
 // GET /api/reports/inventory-serials - Tracked Serials & Multi-Warehouse Stock status
-router.get('/inventory-serials', verifyToken, async (req, res) => {
+router.get('/inventory-serials', verifyToken, requireReports, async (req, res) => {
   try {
     const productsStock = await db.allAsync(`
       SELECT id, code, name, category, unit, unit_price, purchase_price, 
@@ -549,7 +550,7 @@ router.get('/inventory-serials', verifyToken, async (req, res) => {
 });
 
 // GET /api/reports/reps-performance - Reps Productivity & Settlement Stats
-router.get('/reps-performance', verifyToken, async (req, res) => {
+router.get('/reps-performance', verifyToken, requireReports, async (req, res) => {
   try {
     const reps = await db.allAsync(`
       SELECT u.id, u.name, u.username, u.phone, u.status,
@@ -571,7 +572,7 @@ router.get('/reps-performance', verifyToken, async (req, res) => {
 });
 
 // GET /api/reports/attendance - Detailed Attendance, Tardiness, Overtime & Biometric report
-router.get('/attendance', verifyToken, async (req, res) => {
+router.get('/attendance', verifyToken, requireReports, async (req, res) => {
   try {
     const { from_date, to_date, employee_id, status } = req.query;
     
@@ -688,7 +689,7 @@ router.get('/attendance', verifyToken, async (req, res) => {
 });
 
 // GET /api/reports/payroll - Staff Payroll Sheet & Financial Compensations Report
-router.get('/payroll', verifyToken, async (req, res) => {
+router.get('/payroll', verifyToken, requireReports, async (req, res) => {
   try {
     const { from_date, to_date, employee_id } = req.query;
 
@@ -862,7 +863,7 @@ router.get('/payroll', verifyToken, async (req, res) => {
 });
 
 // GET /api/reports/dashboard-charts - Comprehensive aggregated data for Dashboard visual charts
-router.get('/dashboard-charts', verifyToken, async (req, res) => {
+router.get('/dashboard-charts', verifyToken, requireReports, async (req, res) => {
   try {
     const days = parseInt(req.query.days, 10) || 30;
     
@@ -1124,7 +1125,7 @@ router.get('/dashboard-charts', verifyToken, async (req, res) => {
 });
 
 // GET /api/reports/drawer-safe - Daily Cash Journal, Main Safe, and Transfers Report
-router.get('/drawer-safe', verifyToken, async (req, res) => {
+router.get('/drawer-safe', verifyToken, requireReports, async (req, res) => {
   try {
     const { from_date, to_date } = req.query;
     const { syncHistoricalTransactionsToDrawer, getCashDrawerAndSafeBalances } = require('../utils/cashDrawerHelper');
@@ -1219,7 +1220,7 @@ router.get('/drawer-safe', verifyToken, async (req, res) => {
 });
 
 // GET /api/reports/user-requests - User Requests & Manager Decisions Audit Report
-router.get('/user-requests', verifyToken, async (req, res) => {
+router.get('/user-requests', verifyToken, requireAdmin, async (req, res) => {
   try {
     const { from_date, to_date, action_type } = req.query;
     const { syncAllUserRequestsToManagerRequests } = require('../utils/actionRequestHelper');

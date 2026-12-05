@@ -12,6 +12,7 @@ import Modal from '../../components/Modal';
 import SearchableSelect from '../../components/SearchableSelect';
 import { useDebounce } from '../../hooks/useDebounce';
 import { compressImageFile } from '../../utils/imageCompress';
+import { escapeHtml } from '../../utils/htmlSanitizer';
 
 export default function EmployeesPage() {
   const [employees, setEmployees] = useState([]);
@@ -777,29 +778,29 @@ export default function EmployeesPage() {
     const commRows = commissions.map((c, i) => `
       <tr>
         <td style="padding: 6px; border: 1px solid #e2e8f0; text-align: center;">${i + 1}</td>
-        <td style="padding: 6px; border: 1px solid #e2e8f0;">${c.transaction_type === 'sale' ? 'مبيعات' : 'أمر شغل'} (${c.reference_number || c.reference_id})</td>
-        <td style="padding: 6px; border: 1px solid #e2e8f0;">${c.customer_name || 'عميل نقدي'}</td>
-        <td style="padding: 6px; border: 1px solid #e2e8f0; text-align: center;">${c.transaction_amount} ج.م</td>
-        <td style="padding: 6px; border: 1px solid #e2e8f0; text-align: center;">${c.commission_rate}%</td>
-        <td style="padding: 6px; border: 1px solid #e2e8f0; text-align: center; font-weight: bold; color: #16a34a;">+${c.commission_amount} ج.م</td>
+        <td style="padding: 6px; border: 1px solid #e2e8f0;">${c.transaction_type === 'sale' ? 'مبيعات' : 'أمر شغل'} (${escapeHtml(c.reference_number || c.reference_id)})</td>
+        <td style="padding: 6px; border: 1px solid #e2e8f0;">${escapeHtml(c.customer_name || 'عميل نقدي')}</td>
+        <td style="padding: 6px; border: 1px solid #e2e8f0; text-align: center;">${Number(c.transaction_amount || 0)} ج.م</td>
+        <td style="padding: 6px; border: 1px solid #e2e8f0; text-align: center;">${Number(c.commission_rate || 0)}%</td>
+        <td style="padding: 6px; border: 1px solid #e2e8f0; text-align: center; font-weight: bold; color: #16a34a;">+${Number(c.commission_amount || 0)} ج.م</td>
       </tr>
     `).join('');
 
     const advRows = advances.map((a, i) => `
       <tr>
         <td style="padding: 6px; border: 1px solid #e2e8f0; text-align: center;">${i + 1}</td>
-        <td style="padding: 6px; border: 1px solid #e2e8f0;">${a.advance_date}</td>
-        <td style="padding: 6px; border: 1px solid #e2e8f0;">${a.reason || 'سلفة نقدية'}</td>
-        <td style="padding: 6px; border: 1px solid #e2e8f0; text-align: center; font-weight: bold; color: #dc2626;">-${a.amount} ج.م</td>
+        <td style="padding: 6px; border: 1px solid #e2e8f0;">${escapeHtml(a.advance_date)}</td>
+        <td style="padding: 6px; border: 1px solid #e2e8f0;">${escapeHtml(a.reason || 'سلفة نقدية')}</td>
+        <td style="padding: 6px; border: 1px solid #e2e8f0; text-align: center; font-weight: bold; color: #dc2626;">-${Number(a.amount || 0)} ج.م</td>
       </tr>
     `).join('');
 
     const dedRows = deductions.map((d, i) => `
       <tr>
         <td style="padding: 6px; border: 1px solid #e2e8f0; text-align: center;">${i + 1}</td>
-        <td style="padding: 6px; border: 1px solid #e2e8f0;">${d.deduction_date}</td>
-        <td style="padding: 6px; border: 1px solid #e2e8f0;">${d.reason} ${d.days_deducted > 0 ? `(${d.days_deducted} يوم)` : ''}</td>
-        <td style="padding: 6px; border: 1px solid #e2e8f0; text-align: center; font-weight: bold; color: #dc2626;">-${d.amount} ج.م</td>
+        <td style="padding: 6px; border: 1px solid #e2e8f0;">${escapeHtml(d.deduction_date)}</td>
+        <td style="padding: 6px; border: 1px solid #e2e8f0;">${escapeHtml(d.reason)} ${Number(d.days_deducted) > 0 ? `(${Number(d.days_deducted)} يوم)` : ''}</td>
+        <td style="padding: 6px; border: 1px solid #e2e8f0; text-align: center; font-weight: bold; color: #dc2626;">-${Number(d.amount || 0)} ج.م</td>
       </tr>
     `).join('');
 
@@ -808,7 +809,7 @@ export default function EmployeesPage() {
       <html dir="rtl" lang="ar">
       <head>
         <meta charset="utf-8" />
-        <title>قسيمة راتب - ${employee.name}</title>
+        <title>قسيمة راتب - ${escapeHtml(employee.name)}</title>
         <style>
           body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; padding: 24px; color: #1e293b; }
           .header { text-align: center; border-bottom: 2px solid #0f172a; padding-bottom: 12px; margin-bottom: 18px; }
@@ -823,20 +824,20 @@ export default function EmployeesPage() {
       <body>
         <div class="header">
           <h2 style="margin: 0;">مؤسسة الإدارة والمبيعات المتكاملة</h2>
-          <h3 style="margin: 5px 0 0 0; color: #475569;">قسيمة راتب شهرية رسمية - (${period.month})</h3>
+          <h3 style="margin: 5px 0 0 0; color: #475569;">قسيمة راتب شهرية رسمية - (${escapeHtml(period?.month || '')})</h3>
         </div>
 
         <div class="box">
           <table style="border: none;">
             <tr>
-              <td><strong>اسم الموظف:</strong> ${employee.name}</td>
-              <td><strong>كود الموظف:</strong> ${employee.code}</td>
-              <td><strong>المسمى الوظيفي:</strong> ${employee.job_title || 'موظف'}</td>
+              <td><strong>اسم الموظف:</strong> ${escapeHtml(employee.name)}</td>
+              <td><strong>كود الموظف:</strong> ${escapeHtml(employee.code)}</td>
+              <td><strong>المسمى الوظيفي:</strong> ${escapeHtml(employee.job_title || 'موظف')}</td>
             </tr>
             <tr>
-              <td><strong>الرقم القومي:</strong> ${employee.national_id}</td>
-              <td><strong>رقم الهاتف:</strong> ${employee.phone || '—'}</td>
-              <td><strong>رصيد الإجازات:</strong> ${leave_balance ? `${leave_balance.remaining_days} متبقي من ${leave_balance.allowed_days} يوم` : '—'}</td>
+              <td><strong>الرقم القومي:</strong> ${escapeHtml(employee.national_id)}</td>
+              <td><strong>رقم الهاتف:</strong> ${escapeHtml(employee.phone || '—')}</td>
+              <td><strong>رصيد الإجازات:</strong> ${leave_balance ? `${Number(leave_balance.remaining_days || 0)} متبقي من ${Number(leave_balance.allowed_days || 0)} يوم` : '—'}</td>
             </tr>
           </table>
         </div>

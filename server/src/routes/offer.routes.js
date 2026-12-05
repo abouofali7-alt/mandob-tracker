@@ -1,8 +1,10 @@
 const express = require('express');
 const router = express.Router();
 const { db } = require('../config/db');
-const { verifyToken, requireAdmin } = require('../middleware/auth');
+const { verifyToken, requireAdmin, requireAdminOrPermission } = require('../middleware/auth');
 const { checkAndTriggerCustomerMilestone } = require('../utils/milestoneHelper');
+
+const requireOffersAccess = requireAdminOrPermission('customer-offers', 'sales');
 
 // Helper: Generate Offer Number OFF-YYYYMM-XXXX
 async function generateOfferNumber() {
@@ -94,7 +96,7 @@ router.get('/reserved-summary', verifyToken, async (req, res) => {
 });
 
 // GET /api/offers - List all customer offers with stats and filters
-router.get('/', verifyToken, async (req, res) => {
+router.get('/', verifyToken, requireOffersAccess, async (req, res) => {
   try {
     const { search = '', status = 'all', customer_id } = req.query;
 
@@ -176,7 +178,7 @@ router.get('/', verifyToken, async (req, res) => {
 });
 
 // GET /api/offers/:id - Get single offer with items
-router.get('/:id', verifyToken, async (req, res) => {
+router.get('/:id', verifyToken, requireOffersAccess, async (req, res) => {
   try {
     const offerId = req.params.id;
     const offer = await db.getAsync(`
@@ -221,7 +223,7 @@ router.get('/:id', verifyToken, async (req, res) => {
 });
 
 // POST /api/offers - Create new customer offer (Stage 1: Initial creation, NO stock deduction)
-router.post('/', verifyToken, async (req, res) => {
+router.post('/', verifyToken, requireOffersAccess, async (req, res) => {
   try {
     const {
       customer_id,
@@ -257,9 +259,19 @@ router.post('/', verifyToken, async (req, res) => {
         return res.status(400).json({ success: false, message: `المنتج رقم ${item.product_id} غير موجود` });
       }
 
-      const qty = Math.max(1, Number(item.quantity) || 1);
-      const originalPrice = Number(item.original_price != null ? item.original_price : prod.unit_price);
+      const rawQty = Number(item.quantity);
+      if (!Number.isInteger(rawQty) || rawQty < 1) {
+        return res.status(400).json({ success: false, message: `الكمية للصنف (${prod.name}) يجب أن تكون عدداً صحيحاً موجباً` });
+      }
+      const qty = rawQty;
+      const requestedOriginal = Number(item.original_price != null ? item.original_price : prod.unit_price);
+      const originalPrice = req.user?.role === 'admin' && Number.isFinite(requestedOriginal) && requestedOriginal >= 0
+        ? requestedOriginal
+        : Number(prod.unit_price || 0);
       const offerPrice = Number(item.offer_price != null ? item.offer_price : originalPrice);
+      if (!Number.isFinite(offerPrice) || offerPrice < 0) {
+        return res.status(400).json({ success: false, message: `سعر العرض للصنف (${prod.name}) غير صالح` });
+      }
       const discountPercent = originalPrice > 0 ? Math.max(0, ((originalPrice - offerPrice) / originalPrice) * 100) : 0;
       const itemTotal = offerPrice * qty;
 
@@ -274,49 +286,52 @@ router.post('/', verifyToken, async (req, res) => {
         offer_price: offerPrice,
         discount_percent: Math.round(discountPercent * 10) / 10,
         total_price: itemTotal,
-        notes: item.notes ? item.notes.trim() : ''
+        notes: item.notes ? String(item.notes).trim() : ''
       });
     }
 
     const offerNumber = await generateOfferNumber();
 
-    const insertResult = await db.runAsync(`
-      INSERT INTO customer_offers (
-        offer_number, customer_id, title, status, issue_date, expiry_date,
-        subtotal, discount_amount, total_amount, deposit_amount, terms_conditions, notes, created_by_user_id
-      ) VALUES (?, ?, ?, 'pending', DATE('now'), ?, ?, ?, ?, 0, ?, ?, ?)
-    `, [
-      offerNumber,
-      customer_id,
-      title ? title.trim() : `عرض أسعار - ${customer.name}`,
-      expiry_date || null,
-      subtotal,
-      totalDiscount,
-      grandTotal,
-      terms_conditions || 'الأسعار سارية حتى تاريخ انتهاء العرض. الدفع عند الاستلام. التسليم خلال 48 ساعة.',
-      notes ? notes.trim() : '',
-      req.user.id
-    ]);
-
-    const offerId = insertResult.lastID;
-
-    // Insert items
-    for (const item of validatedItems) {
-      await db.runAsync(`
-        INSERT INTO customer_offer_items (
-          offer_id, product_id, quantity, original_price, offer_price, discount_percent, total_price, notes
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    const offerId = await db.runInTransaction(async (tx) => {
+      const insertResult = await tx.runAsync(`
+        INSERT INTO customer_offers (
+          offer_number, customer_id, title, status, issue_date, expiry_date,
+          subtotal, discount_amount, total_amount, deposit_amount, terms_conditions, notes, created_by_user_id
+        ) VALUES (?, ?, ?, 'pending', DATE('now'), ?, ?, ?, ?, 0, ?, ?, ?)
       `, [
-        offerId,
-        item.product_id,
-        item.quantity,
-        item.original_price,
-        item.offer_price,
-        item.discount_percent,
-        item.total_price,
-        item.notes
+        offerNumber,
+        customer_id,
+        title ? title.trim() : `عرض أسعار - ${customer.name}`,
+        expiry_date || null,
+        subtotal,
+        totalDiscount,
+        grandTotal,
+        terms_conditions || 'الأسعار سارية حتى تاريخ انتهاء العرض. الدفع عند الاستلام. التسليم خلال 48 ساعة.',
+        notes ? notes.trim() : '',
+        req.user.id
       ]);
-    }
+
+      const newOfferId = insertResult.lastID;
+
+      for (const item of validatedItems) {
+        await tx.runAsync(`
+          INSERT INTO customer_offer_items (
+            offer_id, product_id, quantity, original_price, offer_price, discount_percent, total_price, notes
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `, [
+          newOfferId,
+          item.product_id,
+          item.quantity,
+          item.original_price,
+          item.offer_price,
+          item.discount_percent,
+          item.total_price,
+          item.notes
+        ]);
+      }
+
+      return newOfferId;
+    });
 
     res.status(201).json({
       success: true,
@@ -331,7 +346,7 @@ router.post('/', verifyToken, async (req, res) => {
 });
 
 // POST /api/offers/:id/reserve - Stage 2: Reserve the Offer and record Deposit (العربون)
-router.post('/:id/reserve', verifyToken, async (req, res) => {
+router.post('/:id/reserve', verifyToken, requireOffersAccess, async (req, res) => {
   try {
     const offerId = req.params.id;
     const {
@@ -405,10 +420,10 @@ router.post('/:id/reserve', verifyToken, async (req, res) => {
       offerId
     ]);
 
-    // Emit live WebSocket notification for Admins
+    // Emit live WebSocket notification for Admins & Offer staff
     const io = req.app.get('io');
     if (io) {
-      io.emit('offer-reserved', {
+      io.to('role:admin').to('perm:customer-offers').emit('offer-reserved', {
         offer_id: offer.id,
         offer_number: offer.offer_number,
         customer_name: offer.customer_name,
@@ -434,7 +449,7 @@ router.post('/:id/reserve', verifyToken, async (req, res) => {
 });
 
 // POST /api/offers/:id/convert-to-invoice - Stage 3: Complete payment & issue final invoice with stock deduction!
-router.post('/:id/convert-to-invoice', verifyToken, async (req, res) => {
+router.post('/:id/convert-to-invoice', verifyToken, requireOffersAccess, async (req, res) => {
   try {
     const offerId = req.params.id;
     const {
@@ -449,10 +464,10 @@ router.post('/:id/convert-to-invoice', verifyToken, async (req, res) => {
       return res.status(404).json({ success: false, message: 'عرض السعر غير موجود' });
     }
 
-    if (offer.status === 'converted') {
+    if (!['draft', 'pending', 'reserved', 'accepted'].includes(offer.status)) {
       return res.status(400).json({
         success: false,
-        message: 'تم تحويل هذا العرض مسبقاً إلى فاتورة بالفعل',
+        message: 'تم تحويل هذا العرض مسبقاً أو حالته لا تسمح بالتحويل',
         converted_invoice_id: offer.converted_invoice_id
       });
     }
@@ -466,13 +481,24 @@ router.post('/:id/convert-to-invoice', verifyToken, async (req, res) => {
       return res.status(400).json({ success: false, message: 'لا توجد أصناف في هذا العرض لتحويلها' });
     }
 
-    // Check inventory stock warning
+    // Check inventory stock
     const stockWarnings = [];
     for (const item of items) {
-      const prod = await db.getAsync('SELECT name, stock_quantity FROM products WHERE id = ?', [item.product_id]);
-      if (prod && prod.stock_quantity < item.quantity) {
+      const prod = await db.getAsync('SELECT name, stock_quantity, item_type FROM products WHERE id = ?', [item.product_id]);
+      if (!prod) {
+        return res.status(400).json({ success: false, message: `الصنف رقم ${item.product_id} غير موجود` });
+      }
+      if (prod.item_type !== 'service' && prod.stock_quantity < item.quantity) {
         stockWarnings.push(`الصنف "${prod.name}" رصيده المتاح (${prod.stock_quantity}) أقل من الكمية المطلوبة بالعرض (${item.quantity})`);
       }
+    }
+
+    if (stockWarnings.length > 0) {
+      return res.status(400).json({
+        success: false,
+        message: stockWarnings[0],
+        warnings: stockWarnings
+      });
     }
 
     // Generate Invoice Number INV-OFF-YYYYMMDD-XXXX
@@ -480,15 +506,19 @@ router.post('/:id/convert-to-invoice', verifyToken, async (req, res) => {
     const randSuffix = Math.floor(1000 + Math.random() * 9000);
     const invoiceNumber = `INV-OFF-${dateStr}-${randSuffix}`;
 
-    const totalAmount = Number(offer.total_amount) || 0;
-    const depositAmount = Number(offer.deposit_amount) || 0;
+    const totalAmount = Math.max(0, Number(offer.total_amount) || 0);
+    const depositAmount = Math.max(0, Math.min(totalAmount, Number(offer.deposit_amount) || 0));
     const remainingBalance = Math.max(0, totalAmount - depositAmount);
 
     let additionalPaid = 0;
     if (payment_status === 'paid') {
       additionalPaid = remainingBalance;
     } else if (payment_status === 'partial') {
-      additionalPaid = Math.min(remainingBalance, Number(paid_amount) || 0);
+      const requestedPaid = Number(paid_amount);
+      if (!Number.isFinite(requestedPaid) || requestedPaid < 0) {
+        return res.status(400).json({ success: false, message: 'المبلغ المدفوع غير صالح' });
+      }
+      additionalPaid = Math.max(0, Math.min(remainingBalance, requestedPaid));
     } else {
       additionalPaid = 0;
     }
@@ -505,68 +535,86 @@ router.post('/:id/convert-to-invoice', verifyToken, async (req, res) => {
       finalPaymentStatus = 'credit';
     }
 
-    // Insert sales invoice
-    const invResult = await db.runAsync(`
-      INSERT INTO invoices (
-        invoice_number, trip_id, rep_id, customer_id, total_amount, payment_status,
-        paid_amount, remaining_amount, payment_method, due_date, subtotal, discount_amount,
-        notes, created_at
-      ) VALUES (?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-    `, [
-      invoiceNumber,
-      req.user.id,
-      offer.customer_id,
-      totalAmount,
-      finalPaymentStatus,
-      effectiveTotalPaid,
-      effectiveRemaining,
-      payment_method,
-      due_date || null,
-      offer.subtotal,
-      offer.discount_amount,
-      `فاتورة نهائية لعرض السعر رقم ${offer.offer_number} (إجمالي: ${totalAmount} ج.م | سداد عربون حجز مسبق: ${depositAmount} ج.م | سداد بالفوترة: ${additionalPaid} ج.م)`
-    ]);
+    const invoiceId = await db.runInTransaction(async (tx) => {
+      // Claim offer atomically so concurrent requests cannot convert twice
+      const claimOffer = await tx.runAsync(`
+        UPDATE customer_offers
+        SET status = 'converted',
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = ? AND status IN ('draft', 'pending', 'reserved', 'accepted')
+      `, [offerId]);
 
-    const invoiceId = invResult.lastID;
+      if (!claimOffer || claimOffer.changes !== 1) {
+        const err = new Error('تم تحويل هذا العرض مسبقاً إلى فاتورة بالفعل');
+        err.status = 409;
+        throw err;
+      }
 
-    // Insert invoice items & deduct stock
-    for (const item of items) {
-      await db.runAsync(`
-        INSERT INTO invoice_items (
-          invoice_id, product_id, quantity, unit_price, total_price
-        ) VALUES (?, ?, ?, ?, ?)
+      const invResult = await tx.runAsync(`
+        INSERT INTO invoices (
+          invoice_number, trip_id, rep_id, customer_id, total_amount, payment_status,
+          paid_amount, remaining_amount, payment_method, due_date, subtotal, discount_amount,
+          notes, created_at
+        ) VALUES (?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
       `, [
-        invoiceId,
-        item.product_id,
-        item.quantity,
-        item.offer_price,
-        item.total_price
+        invoiceNumber,
+        req.user.id,
+        offer.customer_id,
+        totalAmount,
+        finalPaymentStatus,
+        effectiveTotalPaid,
+        effectiveRemaining,
+        payment_method,
+        due_date || null,
+        offer.subtotal,
+        offer.discount_amount,
+        `فاتورة نهائية لعرض السعر رقم ${offer.offer_number} (إجمالي: ${totalAmount} ج.م | سداد عربون حجز مسبق: ${depositAmount} ج.م | سداد بالفوترة: ${additionalPaid} ج.م)`
       ]);
 
-      // Deduct inventory physically
-      await db.runAsync(`
-        UPDATE products 
-        SET stock_quantity = stock_quantity - ? 
+      const newInvoiceId = invResult.lastID;
+
+      for (const item of items) {
+        await tx.runAsync(`
+          INSERT INTO invoice_items (
+            invoice_id, product_id, quantity, unit_price, total_price
+          ) VALUES (?, ?, ?, ?, ?)
+        `, [
+          newInvoiceId,
+          item.product_id,
+          item.quantity,
+          item.offer_price,
+          item.total_price
+        ]);
+
+        // Atomic stock deduction guarding against negative inventory
+        const stockUpd = await tx.runAsync(`
+          UPDATE products 
+          SET stock_quantity = stock_quantity - ? 
+          WHERE id = ? AND (item_type = 'service' OR stock_quantity >= ?)
+        `, [item.quantity, item.product_id, item.quantity]);
+        if (!stockUpd || stockUpd.changes !== 1) {
+          const err = new Error(`الكمية المتوفرة بالمخزن غير كافية للصنف رقم ${item.product_id}`);
+          err.status = 400;
+          throw err;
+        }
+      }
+
+      if (effectiveRemaining > 0) {
+        await tx.runAsync(
+          'UPDATE customers SET balance = balance + ? WHERE id = ?',
+          [effectiveRemaining, offer.customer_id]
+        );
+      }
+
+      await tx.runAsync(`
+        UPDATE customer_offers
+        SET converted_invoice_id = ?,
+            updated_at = CURRENT_TIMESTAMP
         WHERE id = ?
-      `, [item.quantity, item.product_id]);
-    }
+      `, [newInvoiceId, offerId]);
 
-    // If remaining balance remains unpaid, add to customer balance
-    if (effectiveRemaining > 0) {
-      await db.runAsync(
-        'UPDATE customers SET balance = balance + ? WHERE id = ?',
-        [effectiveRemaining, offer.customer_id]
-      );
-    }
-
-    // Update Offer status to converted
-    await db.runAsync(`
-      UPDATE customer_offers
-      SET status = 'converted',
-          converted_invoice_id = ?,
-          updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `, [invoiceId, offerId]);
+      return newInvoiceId;
+    });
 
     // Check if customer hit their target invoices milestone
     const io = req.app.get('io');
@@ -585,12 +633,15 @@ router.post('/:id/convert-to-invoice', verifyToken, async (req, res) => {
     });
   } catch (err) {
     console.error('Error converting offer to invoice:', err);
+    if (err.status) {
+      return res.status(err.status).json({ success: false, message: err.message });
+    }
     res.status(500).json({ success: false, message: 'فشل في تحويل العرض إلى فاتورة' });
   }
 });
 
 // PUT /api/offers/:id - Update existing customer offer
-router.put('/:id', verifyToken, async (req, res) => {
+router.put('/:id', verifyToken, requireOffersAccess, async (req, res) => {
   try {
     const offerId = req.params.id;
     const existing = await db.getAsync('SELECT * FROM customer_offers WHERE id = ?', [offerId]);
@@ -616,15 +667,32 @@ router.put('/:id', verifyToken, async (req, res) => {
     let totalDiscount = 0;
     let grandTotal = 0;
 
+    const allowedUpdateStatuses = ['draft', 'pending', 'reserved', 'accepted', 'rejected', 'expired'];
+    if (status !== undefined && status !== null && !allowedUpdateStatuses.includes(status)) {
+      return res.status(400).json({ success: false, message: 'حالة العرض غير صالحة' });
+    }
+
     const validatedItems = [];
     if (items && Array.isArray(items) && items.length > 0) {
       for (const item of items) {
         const prod = await db.getAsync('SELECT id, name, unit_price FROM products WHERE id = ?', [item.product_id]);
-        if (!prod) continue;
+        if (!prod) {
+          return res.status(400).json({ success: false, message: `المنتج رقم ${item.product_id} غير موجود` });
+        }
 
-        const qty = Math.max(1, Number(item.quantity) || 1);
-        const originalPrice = Number(item.original_price != null ? item.original_price : prod.unit_price);
+        const rawQty = Number(item.quantity);
+        if (!Number.isInteger(rawQty) || rawQty < 1) {
+          return res.status(400).json({ success: false, message: `الكمية للصنف (${prod.name}) يجب أن تكون عدداً صحيحاً موجباً` });
+        }
+        const qty = rawQty;
+        const requestedOriginal = Number(item.original_price != null ? item.original_price : prod.unit_price);
+        const originalPrice = req.user?.role === 'admin' && Number.isFinite(requestedOriginal) && requestedOriginal >= 0
+          ? requestedOriginal
+          : Number(prod.unit_price || 0);
         const offerPrice = Number(item.offer_price != null ? item.offer_price : originalPrice);
+        if (!Number.isFinite(offerPrice) || offerPrice < 0) {
+          return res.status(400).json({ success: false, message: `سعر العرض للصنف (${prod.name}) غير صالح` });
+        }
         const discountPercent = originalPrice > 0 ? Math.max(0, ((originalPrice - offerPrice) / originalPrice) * 100) : 0;
         const itemTotal = offerPrice * qty;
 
@@ -639,66 +707,76 @@ router.put('/:id', verifyToken, async (req, res) => {
           offer_price: offerPrice,
           discount_percent: Math.round(discountPercent * 10) / 10,
           total_price: itemTotal,
-          notes: item.notes ? item.notes.trim() : ''
+          notes: item.notes ? String(item.notes).trim() : ''
         });
       }
     }
 
-    await db.runAsync(`
-      UPDATE customer_offers
-      SET customer_id = ?,
-          title = ?,
-          status = COALESCE(?, status),
-          expiry_date = ?,
-          subtotal = ?,
-          discount_amount = ?,
-          total_amount = ?,
-          terms_conditions = ?,
-          notes = ?,
-          updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `, [
-      customer_id || existing.customer_id,
-      title !== undefined ? title : existing.title,
-      status || existing.status,
-      expiry_date !== undefined ? expiry_date : existing.expiry_date,
-      validatedItems.length > 0 ? subtotal : existing.subtotal,
-      validatedItems.length > 0 ? totalDiscount : existing.discount_amount,
-      validatedItems.length > 0 ? grandTotal : existing.total_amount,
-      terms_conditions !== undefined ? terms_conditions : existing.terms_conditions,
-      notes !== undefined ? notes : existing.notes,
-      offerId
-    ]);
-
-    if (validatedItems.length > 0) {
-      await db.runAsync('DELETE FROM customer_offer_items WHERE offer_id = ?', [offerId]);
-      for (const item of validatedItems) {
-        await db.runAsync(`
-          INSERT INTO customer_offer_items (
-            offer_id, product_id, quantity, original_price, offer_price, discount_percent, total_price, notes
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        `, [
-          offerId,
-          item.product_id,
-          item.quantity,
-          item.original_price,
-          item.offer_price,
-          item.discount_percent,
-          item.total_price,
-          item.notes
-        ]);
+    await db.runInTransaction(async (tx) => {
+      const upd = await tx.runAsync(`
+        UPDATE customer_offers
+        SET customer_id = ?,
+            title = ?,
+            status = COALESCE(?, status),
+            expiry_date = ?,
+            subtotal = ?,
+            discount_amount = ?,
+            total_amount = ?,
+            terms_conditions = ?,
+            notes = ?,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = ? AND status != 'converted'
+      `, [
+        customer_id || existing.customer_id,
+        title !== undefined ? title : existing.title,
+        status || existing.status,
+        expiry_date !== undefined ? expiry_date : existing.expiry_date,
+        validatedItems.length > 0 ? subtotal : existing.subtotal,
+        validatedItems.length > 0 ? totalDiscount : existing.discount_amount,
+        validatedItems.length > 0 ? grandTotal : existing.total_amount,
+        terms_conditions !== undefined ? terms_conditions : existing.terms_conditions,
+        notes !== undefined ? notes : existing.notes,
+        offerId
+      ]);
+      if (!upd || upd.changes !== 1) {
+        const err = new Error('لا يمكن تعديل عرض تم تحويله بالفعل إلى فاتورة بيع');
+        err.status = 400;
+        throw err;
       }
-    }
+
+      if (validatedItems.length > 0) {
+        await tx.runAsync('DELETE FROM customer_offer_items WHERE offer_id = ?', [offerId]);
+        for (const item of validatedItems) {
+          await tx.runAsync(`
+            INSERT INTO customer_offer_items (
+              offer_id, product_id, quantity, original_price, offer_price, discount_percent, total_price, notes
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          `, [
+            offerId,
+            item.product_id,
+            item.quantity,
+            item.original_price,
+            item.offer_price,
+            item.discount_percent,
+            item.total_price,
+            item.notes
+          ]);
+        }
+      }
+    });
 
     res.json({ success: true, message: 'تم تحديث عرض السعر بنجاح' });
   } catch (err) {
     console.error('Error updating customer offer:', err);
+    if (err.status) {
+      return res.status(err.status).json({ success: false, message: err.message });
+    }
     res.status(500).json({ success: false, message: 'فشل في تحديث عرض السعر' });
   }
 });
 
 // PATCH /api/offers/:id/status - Quick status update
-router.patch('/:id/status', verifyToken, async (req, res) => {
+router.patch('/:id/status', verifyToken, requireOffersAccess, async (req, res) => {
   try {
     const { status } = req.body;
     const allowed = ['draft', 'pending', 'reserved', 'accepted', 'rejected', 'expired'];

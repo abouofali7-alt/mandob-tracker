@@ -3,11 +3,31 @@ import { io } from 'socket.io-client';
 const API_BASE = '';
 
 export const socket = io(window.location.origin, {
-  autoConnect: true,
+  autoConnect: typeof window !== 'undefined' && Boolean(localStorage.getItem('token')),
+  auth: (cb) => {
+    const token = typeof window !== 'undefined' ? (localStorage.getItem('token') || '') : '';
+    cb({ token });
+  },
   reconnection: true,
   reconnectionAttempts: 20,
   reconnectionDelay: 1000,
 });
+
+export function reconnectAuthenticatedSocket() {
+  if (!socket) return;
+  try {
+    if (socket.connected) socket.disconnect();
+    const token = typeof window !== 'undefined' ? localStorage.getItem('token') : null;
+    if (token) socket.connect();
+  } catch {}
+}
+
+export function disconnectSocket() {
+  if (!socket) return;
+  try {
+    socket.disconnect();
+  } catch {}
+}
 
 let currentActionToken = null;
 
@@ -103,8 +123,11 @@ export async function apiFetch(endpoint, options = {}) {
       headers['Authorization'] = `Bearer ${token}`;
     }
 
-    if (options.actionToken || currentActionToken) {
+    if (!isGet && (options.actionToken || currentActionToken)) {
       headers['x-action-token'] = options.actionToken || currentActionToken;
+      if (!options.actionToken && currentActionToken) {
+        currentActionToken = null;
+      }
     }
 
     try {
@@ -199,6 +222,7 @@ export const api = {
     method: 'POST',
     body: JSON.stringify({ username, password })
   }),
+  logout: () => apiFetch('/api/auth/logout', { method: 'POST' }),
   getMe: () => apiFetch('/api/auth/me', { bypassCache: true }),
   getSystemStatus: () => apiFetch('/api/system-status', { bypassCache: true }),
 

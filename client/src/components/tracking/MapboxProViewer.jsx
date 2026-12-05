@@ -3,6 +3,7 @@ import mapboxgl from 'mapbox-gl';
 import 'mapbox-gl/dist/mapbox-gl.css';
 import * as turf from '@turf/turf';
 import { getMapboxTokenSync, useMapboxToken } from '../../services/mapboxConfig';
+import { escapeHtml } from '../../utils/htmlSanitizer';
 import { 
   Navigation, Compass, Layers, Eye, Battery, Gauge, 
   MapPin, CheckCircle2, RotateCcw, Sparkles, Building2, Sun, Moon,
@@ -301,7 +302,7 @@ export default function MapboxProViewer({
       el.innerHTML = `
         <div style="background: linear-gradient(135deg, #1d4ed8 0%, #2563eb 100%); border: 2.5px solid #93c5fd; border-radius: 14px; padding: 4.5px 10px; color: #ffffff; font-weight: 800; font-size: 11px; box-shadow: 0 6px 16px rgba(0,0,0,0.45); display: flex; align-items: center; gap: 6px; white-space: nowrap;">
           <span style="font-size: 14px;">🚗</span>
-          <span class="rep-name-text">${activeRepName}</span>
+          <span class="rep-name-text">${escapeHtml(activeRepName)}</span>
           <span class="rep-speed-tag" style="background: rgba(15, 23, 42, 0.75); color: #38bdf8; font-size: 9px; font-weight: 700; padding: 1.5px 6px; border-radius: 6px; font-family: monospace;">${Math.round(targetSpeed)} كم/س</span>
         </div>
         <!-- Needle Tip planted directly at exact GPS coordinates -->
@@ -313,7 +314,7 @@ export default function MapboxProViewer({
         <div class="p-2.5 text-right font-sans" dir="rtl">
           <div class="font-bold text-blue-900 text-xs flex items-center gap-1.5">
             <span>🚗</span>
-            <span>${activeRepName}</span>
+            <span>${escapeHtml(activeRepName)}</span>
           </div>
           <div class="text-[11px] text-slate-600 mt-1">السرعة الحالية: <b class="font-mono text-blue-600">${Math.round(targetSpeed)} كم/س</b></div>
           <div class="text-[10px] text-emerald-600 font-bold mt-1.5 flex items-center gap-1">
@@ -487,7 +488,7 @@ export default function MapboxProViewer({
             : 'bg-white text-slate-800 border-amber-400 shadow-slate-900/10'
         }">
           <span>${isDelivered ? '✓' : '🏪'}</span>
-          <span class="max-w-[100px] truncate">${stop.business_name || stop.customer_name}</span>
+          <span class="max-w-[100px] truncate">${escapeHtml(stop.business_name || stop.customer_name)}</span>
         </div>
       `;
 
@@ -498,9 +499,9 @@ export default function MapboxProViewer({
 
       const popup = new mapboxgl.Popup({ offset: 15, closeButton: false }).setHTML(`
         <div class="p-2.5 text-right font-sans" dir="rtl">
-          <div class="font-bold text-slate-900 text-xs">${stop.business_name}</div>
-          <div class="text-[11px] text-slate-500">${stop.customer_name}</div>
-          <div class="text-[10px] text-slate-400 mt-0.5">${stop.address || ''}</div>
+          <div class="font-bold text-slate-900 text-xs">${escapeHtml(stop.business_name)}</div>
+          <div class="text-[11px] text-slate-500">${escapeHtml(stop.customer_name)}</div>
+          <div class="text-[10px] text-slate-400 mt-0.5">${escapeHtml(stop.address || '')}</div>
           <div class="mt-1 text-[10px] font-bold ${isDelivered ? 'text-emerald-600' : 'text-amber-600'}">
             ${isDelivered ? 'تم التسليم وتسجيل الفاتورة ✓' : 'بانتظار وصول المندوب ⏳'}
           </div>
@@ -554,7 +555,7 @@ export default function MapboxProViewer({
     el.innerHTML = `
       <div style="background: linear-gradient(135deg, #1e1b4b 0%, #312e81 100%); border: 2.5px solid #818cf8; border-radius: 14px; padding: 5px 12px; color: #ffffff; font-weight: 900; font-size: 11px; box-shadow: 0 6px 16px rgba(0,0,0,0.45); display: flex; align-items: center; gap: 6px; white-space: nowrap; transform: translateZ(0);">
         <span style="font-size: 15px;">🏢</span>
-        <span>${storeLocation.name || 'المقر الرئيسي'}</span>
+        <span>${escapeHtml(storeLocation.name || 'المقر الرئيسي')}</span>
         <span style="background: rgba(99, 102, 241, 0.45); color: #c7d2fe; font-size: 9px; font-weight: 700; padding: 1.5px 6px; border-radius: 6px;">نقطة الانطلاق</span>
       </div>
       <div style="width: 0; height: 0; border-left: 7px solid transparent; border-right: 7px solid transparent; border-top: 9px solid #818cf8; margin-top: -1px;"></div>
@@ -565,9 +566,9 @@ export default function MapboxProViewer({
       <div class="p-2.5 text-right font-sans" dir="rtl">
         <div class="font-bold text-indigo-900 text-xs flex items-center gap-1">
           <span>🏢</span>
-          <span>${storeLocation.name || 'المقر الرئيسي / المخزن العام'}</span>
+          <span>${escapeHtml(storeLocation.name || 'المقر الرئيسي / المخزن العام')}</span>
         </div>
-        <div class="text-[11px] text-slate-600 mt-1">${storeLocation.address || 'المقر الرئيسي'}</div>
+        <div class="text-[11px] text-slate-600 mt-1">${escapeHtml(storeLocation.address || 'المقر الرئيسي')}</div>
         <div class="mt-2 text-[10px] text-indigo-800 font-bold bg-indigo-50 p-1 rounded text-center border border-indigo-200">
           نقطة انطلاق الرحلة وتصفية العهدة والفواتير 🏁
         </div>

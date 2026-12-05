@@ -1,10 +1,14 @@
 const express = require('express');
 const router = express.Router();
 const { db } = require('../config/db');
-const { verifyToken, requireAdmin, requireAdminOrActionToken } = require('../middleware/auth');
+const { verifyToken, requireAdmin, requireAdminOrPermission, requireScopedActionToken } = require('../middleware/auth');
+
+const requireSuppliersRead = requireAdminOrPermission('suppliers', 'purchases', 'purchase-returns', 'reports', 'all-invoices');
+const requireSuppliersWrite = requireAdminOrPermission('suppliers');
+const requireSupplierAction = requireScopedActionToken({ actionTypes: ['edit', 'delete'], resourceNames: ['مورد', 'supplier'] });
 
 // GET /api/suppliers - List all suppliers with balance summary & locations
-router.get('/', verifyToken, async (req, res) => {
+router.get('/', verifyToken, requireSuppliersRead, async (req, res) => {
   try {
     const suppliers = await db.allAsync(`
       SELECT s.*,
@@ -82,7 +86,7 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
 });
 
 // PUT /api/suppliers/:id - Update supplier
-router.put('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
+router.put('/:id', verifyToken, requireSuppliersWrite, requireSupplierAction, async (req, res) => {
   try {
     const { id } = req.params;
     const { name, company_name, phone, phone2, address, notes, balance, initial_balance, status, status_note } = req.body;
@@ -139,7 +143,7 @@ router.put('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
 });
 
 // PATCH /api/suppliers/:id/status - Update supplier active/inactive status with reason
-router.patch('/:id/status', verifyToken, requireAdminOrActionToken, async (req, res) => {
+router.patch('/:id/status', verifyToken, requireSuppliersWrite, requireSupplierAction, async (req, res) => {
   try {
     const { id } = req.params;
     const { status, status_note, note } = req.body;
@@ -186,7 +190,7 @@ router.patch('/:id/status', verifyToken, requireAdminOrActionToken, async (req, 
 });
 
 // DELETE /api/suppliers/:id - Delete supplier
-router.delete('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
+router.delete('/:id', verifyToken, requireSuppliersWrite, requireSupplierAction, async (req, res) => {
   try {
     const { id } = req.params;
     const purchasesCount = await db.getAsync('SELECT COUNT(*) as count FROM purchases WHERE supplier_id = ?', [id]);
@@ -203,7 +207,7 @@ router.delete('/:id', verifyToken, requireAdminOrActionToken, async (req, res) =
 });
 
 // GET /api/suppliers/:id/ledger - Full supplier account statement
-router.get('/:id/ledger', verifyToken, async (req, res) => {
+router.get('/:id/ledger', verifyToken, requireSuppliersRead, async (req, res) => {
   try {
     const { id } = req.params;
     const supplier = await db.getAsync('SELECT * FROM suppliers WHERE id = ?', [id]);
@@ -246,38 +250,54 @@ router.post('/:id/payments', verifyToken, requireAdmin, async (req, res) => {
     const { amount, payment_method, purchase_id, notes } = req.body;
 
     const payAmount = Number(amount);
-    if (!payAmount || payAmount <= 0) {
+    if (!Number.isFinite(payAmount) || payAmount <= 0) {
       return res.status(400).json({ success: false, message: 'يجب إدخال مبلغ صحيح' });
     }
 
-    const supplier = await db.getAsync('SELECT * FROM suppliers WHERE id = ?', [id]);
-    if (!supplier) {
-      return res.status(404).json({ success: false, message: 'المورد غير موجود' });
-    }
+    const newBalance = await db.runInTransaction(async (tx) => {
+      const supplier = await tx.getAsync('SELECT * FROM suppliers WHERE id = ?', [id]);
+      if (!supplier) {
+        const err = new Error('المورد غير موجود');
+        err.status = 404;
+        throw err;
+      }
 
-    // Insert payment
-    await db.runAsync(`
-      INSERT INTO supplier_payments (supplier_id, purchase_id, amount, payment_method, notes)
-      VALUES (?, ?, ?, ?, ?)
-    `, [id, purchase_id || null, payAmount, payment_method || 'cash', notes || '']);
+      let pur = null;
+      if (purchase_id) {
+        pur = await tx.getAsync('SELECT * FROM purchases WHERE id = ? AND supplier_id = ?', [purchase_id, id]);
+        if (!pur) {
+          const err = new Error('فاتورة الشراء غير موجودة أو لا تخص هذا المورد');
+          err.status = 400;
+          throw err;
+        }
+        if (Number(pur.remaining_amount || 0) <= 0) {
+          const err = new Error('فاتورة الشراء مسددة بالكامل بالفعل');
+          err.status = 400;
+          throw err;
+        }
+      }
 
-    // Deduct from supplier balance
-    const newBalance = Math.max(0, (supplier.balance || 0) - payAmount);
-    await db.runAsync('UPDATE suppliers SET balance = ? WHERE id = ?', [newBalance, id]);
+      await tx.runAsync(`
+        INSERT INTO supplier_payments (supplier_id, purchase_id, amount, payment_method, notes)
+        VALUES (?, ?, ?, ?, ?)
+      `, [id, purchase_id || null, payAmount, payment_method || 'cash', notes || '']);
 
-    // If payment was for a specific purchase, update remaining on that purchase
-    if (purchase_id) {
-      const pur = await db.getAsync('SELECT * FROM purchases WHERE id = ?', [purchase_id]);
+      await tx.runAsync('UPDATE suppliers SET balance = MAX(0, COALESCE(balance, 0) - ?) WHERE id = ?', [payAmount, id]);
+      const updatedSupplier = await tx.getAsync('SELECT balance FROM suppliers WHERE id = ?', [id]);
+
       if (pur) {
-        const purRemaining = Math.max(0, pur.remaining_amount - payAmount);
-        const purPaid = pur.paid_amount + payAmount;
+        const applied = Math.min(payAmount, Math.max(0, Number(pur.remaining_amount || 0)));
+        const purRemaining = Math.max(0, Number(pur.remaining_amount || 0) - applied);
+        const purPaid = Number(pur.paid_amount || 0) + applied;
         const purStatus = purRemaining === 0 ? 'paid' : 'partial';
-        await db.runAsync(
+        await tx.runAsync(
           'UPDATE purchases SET paid_amount = ?, remaining_amount = ?, payment_status = ? WHERE id = ?',
           [purPaid, purRemaining, purStatus, purchase_id]
         );
       }
-    }
+
+      return Number(updatedSupplier?.balance || 0);
+    });
 
     res.json({
       success: true,
@@ -285,6 +305,9 @@ router.post('/:id/payments', verifyToken, requireAdmin, async (req, res) => {
       new_balance: newBalance
     });
   } catch (error) {
+    if (error.status) {
+      return res.status(error.status).json({ success: false, message: error.message });
+    }
     console.error('Error recording supplier payment:', error);
     res.status(500).json({ success: false, message: 'فشل في تسجيل سند الصرف' });
   }
@@ -326,7 +349,7 @@ router.get('/:id/locations', verifyToken, async (req, res) => {
 });
 
 // POST /api/suppliers/:id/locations - Add a new location/warehouse
-router.post('/:id/locations', verifyToken, async (req, res) => {
+router.post('/:id/locations', verifyToken, requireSuppliersWrite, async (req, res) => {
   try {
     const supplierId = Number(req.params.id);
     const { name, address, phone, latitude, longitude, is_default, notes } = req.body;
@@ -371,7 +394,7 @@ router.post('/:id/locations', verifyToken, async (req, res) => {
 });
 
 // PUT /api/suppliers/:id/locations/:locId - Update location
-router.put('/:id/locations/:locId', verifyToken, async (req, res) => {
+router.put('/:id/locations/:locId', verifyToken, requireSuppliersWrite, async (req, res) => {
   try {
     const supplierId = Number(req.params.id);
     const locId = Number(req.params.locId);
@@ -411,7 +434,7 @@ router.put('/:id/locations/:locId', verifyToken, async (req, res) => {
 });
 
 // DELETE /api/suppliers/:id/locations/:locId - Delete location
-router.delete('/:id/locations/:locId', verifyToken, async (req, res) => {
+router.delete('/:id/locations/:locId', verifyToken, requireSuppliersWrite, async (req, res) => {
   try {
     const supplierId = Number(req.params.id);
     const locId = Number(req.params.locId);

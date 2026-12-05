@@ -76,12 +76,13 @@ async function syncHistoricalTransactionsToDrawer() {
       ]);
     }
 
-    // 3. Sync Sales Returns
+    // 3. Sync Sales Returns (physical cash/bank refunds only; credit_deduction does not remove cash)
     const unsyncedReturns = await db.allAsync(`
       SELECT r.*, c.name as customer_name
       FROM returns r
       LEFT JOIN customers c ON r.customer_id = c.id
       WHERE r.total_refund_amount > 0
+        AND COALESCE(r.refund_method, 'cash') != 'credit_deduction'
         AND NOT EXISTS (
           SELECT 1 FROM cash_drawer_transactions cdt 
           WHERE cdt.reference_type = 'return' AND cdt.reference_id = CAST(r.id AS TEXT)
@@ -167,12 +168,13 @@ async function syncHistoricalTransactionsToDrawer() {
       ]);
     }
 
-    // 6. Sync Partner Transactions
+    // 6. Sync Partner Transactions (cash capital deposits & withdrawals only; retained profit_distribution is ledger-only)
     const unsyncedPartnerTx = await db.allAsync(`
       SELECT pt.*, p.name as partner_name
       FROM partner_transactions pt
       LEFT JOIN partners p ON pt.partner_id = p.id
       WHERE pt.amount > 0
+        AND pt.type IN ('deposit', 'capital_deposit', 'withdrawal')
         AND NOT EXISTS (
           SELECT 1 FROM cash_drawer_transactions cdt 
           WHERE cdt.reference_type = 'partner_tx' AND cdt.reference_id = CAST(pt.id AS TEXT)
@@ -180,7 +182,7 @@ async function syncHistoricalTransactionsToDrawer() {
     `);
 
     for (const pt of unsyncedPartnerTx) {
-      const isDeposit = pt.type === 'deposit';
+      const isDeposit = pt.type === 'deposit' || pt.type === 'capital_deposit';
       const txNum = 'JRN-PRT-' + pt.id;
       await db.runAsync(`
         INSERT INTO cash_drawer_transactions
@@ -393,81 +395,110 @@ async function getCashDrawerAndSafeBalances() {
 }
 
 /**
- * Executes an approved safe transfer between Cash Drawer and Main Safe
+ * Executes an approved safe transfer between Cash Drawer and Main Safe inside a transaction.
  */
 async function executeApprovedSafeTransfer({ transferId, approvedAmount, adminId, adminName, adminNotes }) {
-  const transfer = await db.getAsync('SELECT * FROM safe_transfers WHERE id = ?', [transferId]);
-  if (!transfer || transfer.status === 'approved') return false;
+  return db.runInTransaction(async (tx) => {
+    const transfer = await tx.getAsync('SELECT * FROM safe_transfers WHERE id = ?', [transferId]);
+    if (!transfer || transfer.status !== 'pending') {
+      return false;
+    }
 
-  const finalAmount = approvedAmount != null ? parseFloat(approvedAmount) : parseFloat(transfer.amount);
-  const isDrawerToSafe = transfer.transfer_direction === 'drawer_to_safe';
+    const finalAmount = approvedAmount != null ? parseFloat(approvedAmount) : parseFloat(transfer.amount);
+    if (!Number.isFinite(finalAmount) || finalAmount <= 0) {
+      const err = new Error('مبلغ التحويل غير صالح');
+      err.status = 400;
+      throw err;
+    }
 
-  // 1. Update Safe balance
-  const safe = await db.getAsync('SELECT * FROM main_safe WHERE id = 1');
-  const currentSafeBalance = safe ? (safe.balance || 0) : 0;
-  const newSafeBalance = isDrawerToSafe ? (currentSafeBalance + finalAmount) : (currentSafeBalance - finalAmount);
-
-  await db.runAsync(`
-    UPDATE main_safe 
-    SET balance = ?, last_updated = CURRENT_TIMESTAMP
-    WHERE id = 1
-  `, [newSafeBalance]);
-
-  // 2. Insert into Daily Journal (cash_drawer_transactions)
-  const txNumber = 'JRN-TRF-' + Date.now();
-  const txType = isDrawerToSafe ? 'outflow' : 'inflow';
-  const category = isDrawerToSafe ? 'drawer_to_safe' : 'safe_to_drawer';
-  const notes = isDrawerToSafe 
-    ? `تحويل نقدية من الدرج إلى الخزنة الرئيسية (المبلغ: ${finalAmount} ج.م)`
-    : `تحويل وصرف عهدة نقدية من الخزنة الرئيسية إلى الدرج (المبلغ: ${finalAmount} ج.م)`;
-
-  await db.runAsync(`
-    INSERT INTO cash_drawer_transactions 
-    (transaction_number, transaction_type, category, amount, payment_method, safe_balance_after, user_id, user_name, reference_type, reference_id, notes)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'transfer', ?, ?)
-  `, [
-    txNumber,
-    txType,
-    category,
-    finalAmount,
-    transfer.payment_method || 'cash',
-    newSafeBalance,
-    adminId || null,
-    adminName || 'المدير العام',
-    String(transferId),
-    notes + (adminNotes ? ` | ملاحظات المدير: ${adminNotes}` : '')
-  ]);
-
-  // 3. Update transfer record
-  await db.runAsync(`
-    UPDATE safe_transfers 
-    SET status = ?, approved_by_id = ?, approved_by_name = ?, approved_amount = ?, notes = COALESCE(notes, '') || ?, resolved_at = CURRENT_TIMESTAMP
-    WHERE id = ?
-  `, [
-    approvedAmount != null ? 'modified' : 'approved',
-    adminId,
-    adminName,
-    finalAmount,
-    adminNotes ? ` | ملاحظات الاعتماد: ${adminNotes}` : '',
-    transferId
-  ]);
-
-  // 4. Update action request if linked
-  if (transfer.action_request_id) {
-    await db.runAsync(`
-      UPDATE manager_action_requests
-      SET status = ?, admin_id = ?, admin_name = ?, admin_notes = ?, resolved_at = CURRENT_TIMESTAMP
-      WHERE id = ?
+    const nextStatus = (approvedAmount != null && Math.abs(finalAmount - Number(transfer.amount)) > 0.001) ? 'modified' : 'approved';
+    const claim = await tx.runAsync(`
+      UPDATE safe_transfers 
+      SET status = ?, approved_by_id = ?, approved_by_name = ?, approved_amount = ?, notes = COALESCE(notes, '') || ?, resolved_at = CURRENT_TIMESTAMP
+      WHERE id = ? AND status = 'pending'
     `, [
-      approvedAmount != null ? 'modified' : 'approved',
+      nextStatus,
       adminId,
       adminName,
-      adminNotes || '',
-      transfer.action_request_id
+      finalAmount,
+      adminNotes ? ` | ملاحظات الاعتماد: ${adminNotes}` : '',
+      transferId
     ]);
-  }
+    if (!claim || claim.changes !== 1) {
+      return false;
+    }
 
-  return true;
+    const isDrawerToSafe = transfer.transfer_direction === 'drawer_to_safe';
+
+    // 1. Atomically update Main Safe balance
+    let safe = await tx.getAsync('SELECT * FROM main_safe WHERE id = 1');
+    if (!safe) {
+      await tx.runAsync('INSERT OR IGNORE INTO main_safe (id, balance, cash_balance) VALUES (1, 0, 0)');
+      safe = { balance: 0 };
+    }
+
+    if (isDrawerToSafe) {
+      await tx.runAsync(
+        'UPDATE main_safe SET balance = COALESCE(balance, 0) + ?, last_updated = CURRENT_TIMESTAMP WHERE id = 1',
+        [finalAmount]
+      );
+    } else {
+      const safeUpd = await tx.runAsync(
+        'UPDATE main_safe SET balance = COALESCE(balance, 0) - ?, last_updated = CURRENT_TIMESTAMP WHERE id = 1 AND COALESCE(balance, 0) >= ?',
+        [finalAmount, finalAmount]
+      );
+      if (!safeUpd || safeUpd.changes !== 1) {
+        const err = new Error('رصيد الخزنة الرئيسية غير كافٍ لإتمام التحويل');
+        err.status = 400;
+        throw err;
+      }
+    }
+
+    const updatedSafe = await tx.getAsync('SELECT balance FROM main_safe WHERE id = 1');
+    const newSafeBalance = Number(updatedSafe?.balance || 0);
+
+    // 2. Insert into Daily Journal (cash_drawer_transactions)
+    const txNumber = `JRN-TRF-${transferId}-${Date.now()}`;
+    const txType = isDrawerToSafe ? 'outflow' : 'inflow';
+    const category = isDrawerToSafe ? 'drawer_to_safe' : 'safe_to_drawer';
+    const notes = isDrawerToSafe 
+      ? `تحويل نقدية من الدرج إلى الخزنة الرئيسية (المبلغ: ${finalAmount} ج.م)`
+      : `تحويل وصرف عهدة نقدية من الخزنة الرئيسية إلى الدرج (المبلغ: ${finalAmount} ج.م)`;
+
+    await tx.runAsync(`
+      INSERT INTO cash_drawer_transactions 
+      (transaction_number, transaction_type, category, amount, payment_method, safe_balance_after, user_id, user_name, reference_type, reference_id, notes)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'transfer', ?, ?)
+    `, [
+      txNumber,
+      txType,
+      category,
+      finalAmount,
+      transfer.payment_method || 'cash',
+      newSafeBalance,
+      adminId || null,
+      adminName || 'المدير العام',
+      String(transferId),
+      notes + (adminNotes ? ` | ملاحظات المدير: ${adminNotes}` : '')
+    ]);
+
+    // 3. Update action request if linked
+    if (transfer.action_request_id) {
+      await tx.runAsync(`
+        UPDATE manager_action_requests
+        SET status = ?, admin_id = ?, admin_name = ?, admin_notes = ?, resolved_at = CURRENT_TIMESTAMP
+        WHERE id = ? AND status = 'pending'
+      `, [
+        nextStatus,
+        adminId,
+        adminName,
+        adminNotes || '',
+        transfer.action_request_id
+      ]);
+    }
+
+    return true;
+  });
 }
 
 module.exports = {

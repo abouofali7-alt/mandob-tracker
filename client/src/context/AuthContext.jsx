@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
-import { api } from '../services/api';
+import { api, reconnectAuthenticatedSocket, disconnectSocket } from '../services/api';
 
 const AuthContext = createContext(null);
 
@@ -43,15 +43,19 @@ export function AuthProvider({ children }) {
       localStorage.setItem('token', res.token);
       setToken(res.token);
       setUser(res.user);
-      setIsLocked(false);
-      setLockReason(null);
-      setActiveLeave(null);
+      setLockStatus({ locked: false, reason: null, leave: null });
+      reconnectAuthenticatedSocket();
       return res.user;
     }
     throw new Error(res.message || 'فشل تسجيل الدخول');
   };
 
   const logout = () => {
+    const existingToken = localStorage.getItem('token');
+    if (existingToken) {
+      api.logout().catch(() => {});
+    }
+    disconnectSocket();
     localStorage.removeItem('token');
     setToken(null);
     setUser(null);

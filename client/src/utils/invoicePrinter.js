@@ -1,4 +1,5 @@
 import JsBarcode from 'jsbarcode';
+import { escapeHtml } from './htmlSanitizer';
 
 /**
  * Generates an inline SVG string for the invoice barcode (Code128).
@@ -21,7 +22,7 @@ export function generateInvoiceBarcodeSvg(invoiceNumber) {
     return svgNode.outerHTML;
   } catch (e) {
     console.error('Failed to generate invoice barcode:', e);
-    return `<div style="font-family:monospace; font-size:12px; font-weight:bold; padding:4px;">*${invoiceNumber}*</div>`;
+    return `<div style="font-family:monospace; font-size:12px; font-weight:bold; padding:4px;">*${escapeHtml(invoiceNumber)}*</div>`;
   }
 }
 
@@ -126,8 +127,8 @@ export function printInvoiceDocument({
   }
 
   const itemsHtml = items.map((it, idx) => {
-    const pName = it.product_name || it.name || `صنف #${it.product_id || idx + 1}`;
-    const qty = it.quantity || 1;
+    const pName = escapeHtml(it.product_name || it.name || `صنف #${it.product_id || idx + 1}`);
+    const qty = Number(it.quantity || 1);
     const price = Number(it.unit_price || it.price || 0).toLocaleString('ar-EG');
     const total = Number(it.total_price || (qty * (it.unit_price || 0))).toLocaleString('ar-EG');
 
@@ -136,7 +137,7 @@ export function printInvoiceDocument({
       ? it.serial_numbers 
       : (typeof it.serial_numbers === 'string' ? JSON.parse(it.serial_numbers || '[]') : []);
     if (serialList && serialList.length > 0) {
-      serialsLine = `<div class="serials-text">سيريال: ${serialList.join(' | ')}</div>`;
+      serialsLine = `<div class="serials-text">سيريال: ${serialList.map(s => escapeHtml(s)).join(' | ')}</div>`;
     }
 
     let bundleLine = '';
@@ -149,7 +150,7 @@ export function printInvoiceDocument({
 
       if (comps.length > 0) {
         bundleLine = `<div style="font-size: 8px; color: #6b21a8; margin-top: 1px;">
-          <strong>[سلة]:</strong> ${comps.map(c => `${c.name || 'صنف'} × ${c.quantity || 1}`).join(' • ')}
+          <strong>[سلة]:</strong> ${comps.map(c => `${escapeHtml(c.name || 'صنف')} × ${Number(c.quantity || 1)}`).join(' • ')}
         </div>`;
       } else {
         bundleLine = `<div style="font-size: 8px; color: #6b21a8; margin-top: 1px;">[سلة منتجات]</div>`;
@@ -176,12 +177,22 @@ export function printInvoiceDocument({
     `;
   }).join('');
 
+  const safeInvNum = escapeHtml(invoice.invoice_number);
+  const safeStoreName = escapeHtml(settings.name || 'المقر الرئيسي / المخزن العام');
+  const safeStorePhone = escapeHtml(settings.phone || '');
+  const safeStoreAddress = escapeHtml(settings.address || '');
+  const safeCustName = escapeHtml(customerName);
+  const safeCustPhone = escapeHtml(customerPhone);
+  const safeRepName = escapeHtml(invoice.rep_name || '');
+  const safeFooter = escapeHtml(footerText);
+  const safeNotes = escapeHtml(invoice.notes || '');
+
   const html = `
     <!DOCTYPE html>
     <html lang="ar" dir="rtl">
     <head>
       <meta charset="UTF-8">
-      <title>فاتورة - ${invoice.invoice_number}</title>
+      <title>فاتورة - ${safeInvNum}</title>
       <style>
         * { box-sizing: border-box; margin: 0; padding: 0; }
         body {
@@ -211,9 +222,9 @@ export function printInvoiceDocument({
     <body class="${containerClass}">
       <div class="invoice-wrapper">
         <div class="header-box">
-          <div class="store-title">${settings.name || 'المقر الرئيسي / المخزن العام'}</div>
-          ${settings.phone ? `<div class="store-phone">هاتف: ${settings.phone}</div>` : ''}
-          ${settings.address ? `<div class="store-phone">${settings.address}</div>` : ''}
+          <div class="store-title">${safeStoreName}</div>
+          ${safeStorePhone ? `<div class="store-phone">هاتف: ${safeStorePhone}</div>` : ''}
+          ${safeStoreAddress ? `<div class="store-phone">${safeStoreAddress}</div>` : ''}
         </div>
 
         ${shouldShowBarcode && barcodeSvg ? `
@@ -224,16 +235,16 @@ export function printInvoiceDocument({
 
         <div class="inv-meta">
           <div class="meta-row">
-            <span><strong>رقم الفاتورة:</strong> ${invoice.invoice_number}</span>
-            <span><strong>التاريخ:</strong> ${dateStr}</span>
+            <span><strong>رقم الفاتورة:</strong> ${safeInvNum}</span>
+            <span><strong>التاريخ:</strong> ${escapeHtml(dateStr)}</span>
           </div>
           <div class="meta-row">
-            <span><strong>العميل:</strong> ${customerName}</span>
-            ${customerPhone ? `<span><strong>الهاتف:</strong> ${customerPhone}</span>` : ''}
+            <span><strong>العميل:</strong> ${safeCustName}</span>
+            ${safeCustPhone ? `<span><strong>الهاتف:</strong> ${safeCustPhone}</span>` : ''}
           </div>
-          ${invoice.rep_name ? `
+          ${safeRepName ? `
             <div class="meta-row">
-              <span><strong>المسؤول / المندوب:</strong> ${invoice.rep_name}</span>
+              <span><strong>المسؤول / المندوب:</strong> ${safeRepName}</span>
               <span><strong>نوع البيع:</strong> ${invoice.sale_type === 'wholesale' ? 'جملة' : 'قطاعي'}</span>
             </div>
           ` : ''}
@@ -291,14 +302,14 @@ export function printInvoiceDocument({
           ` : ''}
         </div>
 
-        ${invoice.notes ? `
+        ${safeNotes ? `
           <div style="font-size: 10px; margin-top: 6px; padding: 4px; background: #f8fafc; border-radius: 4px;">
-            <strong>ملاحظات:</strong> ${invoice.notes}
+            <strong>ملاحظات:</strong> ${safeNotes}
           </div>
         ` : ''}
 
         <div class="footer-box">
-          <div>${footerText}</div>
+          <div>${safeFooter}</div>
           <div style="font-size: 8.5px; color: #888; margin-top: 3px;">نظام إدارة المبيعات والمخزون والمناديب الذكي</div>
         </div>
       </div>

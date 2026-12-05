@@ -19,9 +19,20 @@ async function syncProductSideStockTotal(executor, productId) {
  */
 async function resolveSideVehicleId(requestedVehicleId, executor) {
   const exec = executor || db;
-  if (requestedVehicleId) {
-    const v = await exec.getAsync('SELECT * FROM side_warehouses WHERE id = ?', [Number(requestedVehicleId)]);
-    if (v) return v.id;
+  if (requestedVehicleId !== undefined && requestedVehicleId !== null && requestedVehicleId !== '') {
+    const parsedId = Number(requestedVehicleId);
+    if (!Number.isInteger(parsedId) || parsedId <= 0) {
+      const err = new Error('معرّف العربية / المخزن الجانبي غير صالح');
+      err.status = 400;
+      throw err;
+    }
+    const v = await exec.getAsync('SELECT id FROM side_warehouses WHERE id = ?', [parsedId]);
+    if (!v) {
+      const err = new Error('العربية / المخزن الجانبي المحدد غير موجود');
+      err.status = 404;
+      throw err;
+    }
+    return v.id;
   }
   const first = await exec.getAsync('SELECT id FROM side_warehouses ORDER BY is_active DESC, id ASC LIMIT 1');
   if (first) return first.id;

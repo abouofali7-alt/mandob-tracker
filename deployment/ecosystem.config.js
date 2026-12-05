@@ -10,8 +10,8 @@
       max_memory_restart: '500M',
       env: {
         NODE_ENV: 'production',
-        PORT: 5000,
-        JWT_SECRET: 'mandob_production_secret_key_change_me'
+        PORT: 5000
+        // Set JWT_SECRET in host environment or .env before starting PM2
       }
     }
   ]

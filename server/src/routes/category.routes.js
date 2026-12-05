@@ -59,11 +59,26 @@ router.put('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
   }
 
   try {
+    const existingCat = await db.getAsync('SELECT * FROM categories WHERE id = ?', [catId]);
+    if (!existingCat) {
+      return res.status(404).json({ success: false, message: 'القسم أو الفئة غير موجودة' });
+    }
+
+    const parsedParent = parent_id ? Number(parent_id) : null;
+    if (parsedParent !== null && parsedParent === Number(catId)) {
+      return res.status(400).json({ success: false, message: 'لا يمكن جعل الفئة أباً لنفسها' });
+    }
+
+    const dupName = await db.getAsync('SELECT id FROM categories WHERE name = ? AND id != ?', [name.trim(), catId]);
+    if (dupName) {
+      return res.status(400).json({ success: false, message: 'هذا الاسم مسجل مسبقاً لفئة أخرى' });
+    }
+
     await db.runAsync(
       `UPDATE categories 
        SET name = ?, parent_id = ?, type = ?, description = ?
        WHERE id = ?`,
-      [name.trim(), parent_id ? Number(parent_id) : null, type, description.trim(), catId]
+      [name.trim(), parsedParent, type, (description || '').trim(), catId]
     );
 
     const category = await db.getAsync('SELECT * FROM categories WHERE id = ?', [catId]);
@@ -78,8 +93,16 @@ router.put('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
 router.delete('/:id', verifyToken, requireAdminOrActionToken, async (req, res) => {
   const catId = req.params.id;
   try {
-    await db.runAsync('UPDATE categories SET parent_id = NULL WHERE parent_id = ?', [catId]);
-    await db.runAsync('DELETE FROM categories WHERE id = ?', [catId]);
+    const deleted = await db.runInTransaction(async (tx) => {
+      const existingCat = await tx.getAsync('SELECT id FROM categories WHERE id = ?', [catId]);
+      if (!existingCat) return false;
+      await tx.runAsync('UPDATE categories SET parent_id = NULL WHERE parent_id = ?', [catId]);
+      await tx.runAsync('DELETE FROM categories WHERE id = ?', [catId]);
+      return true;
+    });
+    if (!deleted) {
+      return res.status(404).json({ success: false, message: 'القسم أو الفئة غير موجودة' });
+    }
     res.json({ success: true, message: 'تم حذف الفئة/القسم بنجاح' });
   } catch (err) {
     console.error(err);
