@@ -100,6 +100,23 @@ export default function MyAccountPage() {
   };
 
   const emp = data?.employee || {};
+
+  if (!loading && data?.is_owner) {
+    return (
+      <div className="max-w-2xl mx-auto p-6 bg-white rounded-3xl border border-amber-200 shadow-sm text-center space-y-4 mt-6" dir="rtl">
+        <div className="w-14 h-14 rounded-2xl bg-amber-100 text-amber-700 flex items-center justify-center mx-auto text-2xl">
+          👑
+        </div>
+        <h2 className="text-xl font-black text-slate-900">{emp.name || user?.name} — مالك المشروع والشريك الأول</h2>
+        <p className="text-xs text-slate-600 leading-relaxed max-w-md mx-auto">
+          {data.message || 'المدير العام هو مالك المشروع وأول الشركاء ولا يُحتسب ضمن الموظفين أو مسير الرواتب.'}
+        </p>
+        <div className="inline-block px-4 py-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-bold">
+          يمكنك متابعة حصتك ورأس المال والأرباح من شاشة «حسابات المكان والشركاء»
+        </div>
+      </div>
+    );
+  }
   const summary = data?.summary || {};
   const leaveBalance = data?.leave_balance || {};
   const deductions = data?.deductions || [];

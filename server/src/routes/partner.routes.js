@@ -6,9 +6,39 @@ const { normalizeMethod, syncHistoricalTransactionsToDrawer, getCashDrawerAndSaf
 
 const requirePartnersAccess = requireAdminOrPermission('partners-accounts');
 
-// 1. GET /api/partners - List all partners with financial metrics
+// Helper: ensure primary admin exists as Project Owner & First Partner
+async function ensureOwnerPartner() {
+  try {
+    const primaryAdmin = await db.getAsync("SELECT id, name, phone FROM users WHERE role = 'admin' ORDER BY id ASC LIMIT 1");
+    if (!primaryAdmin) return;
+    const existingOwner = await db.getAsync(
+      "SELECT id FROM partners WHERE is_owner = 1 OR user_id = ? ORDER BY id ASC LIMIT 1",
+      [primaryAdmin.id]
+    );
+    if (existingOwner) return;
+
+    const allPartners = await db.allAsync("SELECT id, name, share_percentage FROM partners ORDER BY id ASC");
+    const matched = allPartners.find(
+      p => p.name && primaryAdmin.name && p.name.trim().toLowerCase() === primaryAdmin.name.trim().toLowerCase()
+    );
+    if (matched) {
+      await db.runAsync("UPDATE partners SET is_owner = 1, user_id = ? WHERE id = ?", [primaryAdmin.id, matched.id]);
+    } else {
+      const allocatedShare = allPartners.reduce((sum, p) => sum + (Number(p.share_percentage) || 0), 0);
+      const ownerShare = allPartners.length === 0 ? 100 : Math.max(0, Math.round((100 - allocatedShare) * 100) / 100);
+      await db.runAsync(
+        `INSERT INTO partners (name, phone, share_percentage, initial_capital, current_balance, notes, is_owner, user_id)
+         VALUES (?, ?, ?, 0, 0, ?, 1, ?)`,
+        [primaryAdmin.name || 'المدير العام (المالك)', primaryAdmin.phone || '', ownerShare, 'مالك المشروع والشريك الأول', primaryAdmin.id]
+      );
+    }
+  } catch (e) {}
+}
+
+// 1. GET /api/partners - List all partners with financial metrics (Owner ALWAYS first)
 router.get('/', verifyToken, requirePartnersAccess, async (req, res) => {
   try {
+    await ensureOwnerPartner();
     const partners = await db.allAsync(`
       SELECT 
         p.*,
@@ -17,7 +47,7 @@ router.get('/', verifyToken, requirePartnersAccess, async (req, res) => {
         COALESCE((SELECT SUM(amount) FROM partner_transactions WHERE partner_id = p.id AND type = 'profit_distribution'), 0) as total_profit_distributions,
         (SELECT COUNT(*) FROM partner_transactions WHERE partner_id = p.id) as transactions_count
       FROM partners p
-      ORDER BY p.id ASC
+      ORDER BY COALESCE(p.is_owner, 0) DESC, p.id ASC
     `);
 
     res.json({
@@ -55,7 +85,7 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
     if ((currentShares.total_share + parsedShare) > 100.01) {
       return res.status(400).json({ 
         success: false, 
-        message: `مجموع نسب الشراكة سيتجاوز 100% (المتاح حالياً: ${(100 - currentShares.total_share).toFixed(2)}%)` 
+        message: `مجموع نسب الشراكة سيتجاوز 100% (المتاح حالياً: ${Math.max(0, 100 - currentShares.total_share).toFixed(2)}%). يرجى تعديل نسبة مالك المشروع أو الشركاء أولاً لتوفير حصة.` 
       });
     }
 
@@ -213,12 +243,13 @@ router.get('/overview/hub', verifyToken, requirePartnersAccess, async (req, res)
     const totalPayables = supplierStats.total_payables || 0;
     const netEquity = totalLiquid + totalReceivables + totalInventoryCost - totalPayables;
 
-    // H. Partners List & Calculated Shares
+    // H. Partners List & Calculated Shares (Owner ALWAYS first)
+    await ensureOwnerPartner();
     const partnersList = await db.allAsync(`
       SELECT 
-        id, name, phone, share_percentage, initial_capital, current_balance, notes, created_at
+        id, name, phone, share_percentage, initial_capital, current_balance, notes, is_owner, user_id, created_at
       FROM partners
-      ORDER BY id ASC
+      ORDER BY COALESCE(is_owner, 0) DESC, id ASC
     `);
 
     const partnersWithShares = partnersList.map(p => {
@@ -893,6 +924,12 @@ router.delete('/:id', verifyToken, requireAdmin, async (req, res) => {
     if (!partner) {
       return res.status(404).json({ success: false, message: 'الشريك غير موجود' });
     }
+    if (Number(partner.is_owner) === 1) {
+      return res.status(400).json({
+        success: false,
+        message: 'لا يمكن حذف مالك المشروع والشريك الأول. يمكنك تعديل بياناته أو نسبة الشراكة بدلاً من الحذف.'
+      });
+    }
 
     const txCount = await db.getAsync('SELECT COUNT(*) as count FROM partner_transactions WHERE partner_id = ?', [id]);
     if (txCount.count > 1) {
@@ -981,6 +1018,12 @@ router.get('/:id/transactions', verifyToken, requirePartnersAccess, async (req, 
     const partner = await db.getAsync('SELECT * FROM partners WHERE id = ?', [id]);
     if (!partner) {
       return res.status(404).json({ success: false, message: 'الشريك غير موجود' });
+    }
+    if (Number(partner.is_owner) === 1) {
+      return res.status(400).json({
+        success: false,
+        message: 'لا يمكن حذف مالك المشروع والشريك الأول. يمكنك تعديل بياناته أو نسبة الشراكة بدلاً من الحذف.'
+      });
     }
 
     const transactions = await db.allAsync(

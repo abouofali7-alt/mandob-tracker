@@ -345,9 +345,9 @@ export const api = {
   returnTrip: (tripId) => apiFetch(`/api/trips/${tripId}/return`, {
     method: 'POST'
   }),
-  settleTrip: (tripId, returns, cash_collected, notes) => apiFetch(`/api/trips/${tripId}/settle`, {
+  settleTrip: (tripId, returns, cash_collected, notes, vehicle_returns = []) => apiFetch(`/api/trips/${tripId}/settle`, {
     method: 'POST',
-    body: JSON.stringify({ returns, cash_collected, notes })
+    body: JSON.stringify({ returns, vehicle_returns, cash_collected, notes })
   }),
   getTripHistory: () => apiFetch('/api/trips/history'),
   getTripDetails: (tripId) => apiFetch(`/api/trips/${tripId}`),

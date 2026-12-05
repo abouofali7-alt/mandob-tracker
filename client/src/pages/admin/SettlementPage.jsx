@@ -10,6 +10,7 @@ export default function SettlementPage() {
   const [settledHistory, setSettledHistory] = useState([]);
   const [selectedTrip, setSelectedTrip] = useState(null);
   const [returnsInput, setReturnsInput] = useState({});
+  const [vehicleReturnsInput, setVehicleReturnsInput] = useState({});
   const [cashCollected, setCashCollected] = useState('');
   const [settlementNotes, setSettlementNotes] = useState('');
   const [viewTab, setViewTab] = useState('pending'); // 'pending' | 'history'
@@ -57,10 +58,15 @@ export default function SettlementPage() {
     setSelectedTrip(trip);
     const initialReturns = {};
     (trip.items || []).forEach(item => {
-      const expected = Math.max(0, item.quantity_given - item.quantity_sold);
+      const expected = item.from_invoice === 1 ? 0 : Math.max(0, item.quantity_given - item.quantity_sold);
       initialReturns[item.product_id] = expected;
     });
     setReturnsInput(initialReturns);
+    const initVehReturns = {};
+    (trip.vehicle_items || []).forEach(vi => {
+      initVehReturns[vi.product_id] = Number(vi.quantity_remaining || 0);
+    });
+    setVehicleReturnsInput(initVehReturns);
     setCashCollected(trip.total_sales_amount?.toString() || '0');
     setSettlementNotes('');
     setError('');
@@ -85,12 +91,17 @@ export default function SettlementPage() {
         product_id: Number(pId),
         quantity_returned: Number(returnsInput[pId] || 0)
       }));
+      const vehicleReturnsPayload = (selectedTrip.vehicle_items || []).map(vi => ({
+        product_id: vi.product_id,
+        quantity_returned: Number(vehicleReturnsInput[vi.product_id] ?? 0)
+      }));
 
       const res = await api.settleTrip(
         selectedTrip.id,
         returnsPayload,
         Number(cashCollected || 0),
-        settlementNotes
+        settlementNotes,
+        vehicleReturnsPayload
       );
 
       if (res.success) {
@@ -269,7 +280,82 @@ export default function SettlementPage() {
               )}
 
               <form onSubmit={handleSubmitSettlement} className="space-y-5">
+                {/* 0. Vehicle Custody Contents Settlement (if a vehicle is assigned to this work order) */}
+                {selectedTrip.vehicle_items && selectedTrip.vehicle_items.length > 0 && (
+                  <div className="bg-indigo-50/50 border border-indigo-200 rounded-2xl p-4 space-y-3">
+                    <div className="flex items-center justify-between flex-wrap gap-2">
+                      <label className="text-xs sm:text-sm font-bold text-indigo-950 flex items-center gap-1.5">
+                        <span>🚐 عهدة العربية الخارجة ({selectedTrip.vehicle_name || `عربية #${selectedTrip.vehicle_id}`})</span>
+                      </label>
+                      <div className="flex items-center gap-1.5 text-[11px] font-bold">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next = {};
+                            selectedTrip.vehicle_items.forEach(vi => { next[vi.product_id] = Number(vi.quantity_remaining || 0); });
+                            setVehicleReturnsInput(next);
+                          }}
+                          className="px-2.5 py-1 bg-indigo-600 text-white rounded-lg cursor-pointer"
+                        >
+                          إرجاع الكل للمقر
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next = {};
+                            selectedTrip.vehicle_items.forEach(vi => { next[vi.product_id] = 0; });
+                            setVehicleReturnsInput(next);
+                          }}
+                          className="px-2.5 py-1 bg-white text-indigo-800 border border-indigo-300 rounded-lg cursor-pointer"
+                        >
+                          إبقاء الكل بالعربية (0)
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="border border-indigo-200 rounded-xl overflow-x-auto bg-white">
+                      <table className="w-full text-right text-xs min-w-[460px]">
+                        <thead className="bg-indigo-50 text-indigo-900 text-[11px] font-bold">
+                          <tr>
+                            <th className="py-2 px-3">الصنف بالعربية</th>
+                            <th className="py-2 px-3 text-center">المتبقي بالعربية</th>
+                            <th className="py-2 px-3 text-center">المرتجع للمقر الرئيسي *</th>
+                            <th className="py-2 px-3 text-center">المتبقي بالعربية بعد التسوية</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 font-mono">
+                          {selectedTrip.vehicle_items.map(vi => {
+                            const curQty = Number(vi.quantity_remaining || 0);
+                            const retQty = Math.min(curQty, Math.max(0, Number(vehicleReturnsInput[vi.product_id] ?? curQty)));
+                            return (
+                              <tr key={vi.product_id}>
+                                <td className="py-2.5 px-3 font-sans font-bold text-slate-900">{vi.product_name}</td>
+                                <td className="py-2.5 px-3 text-center font-bold text-indigo-700">{curQty} {vi.unit}</td>
+                                <td className="py-2.5 px-3 text-center">
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    max={curQty}
+                                    value={retQty}
+                                    onChange={(e) => {
+                                      const v = Math.min(curQty, Math.max(0, parseInt(e.target.value, 10) || 0));
+                                      setVehicleReturnsInput(prev => ({ ...prev, [vi.product_id]: v }));
+                                    }}
+                                    className="w-20 p-1 text-center font-bold border border-indigo-300 rounded-lg"
+                                  />
+                                </td>
+                                <td className="py-2.5 px-3 text-center font-bold text-slate-600">{curQty - retQty} {vi.unit}</td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+
                 {/* 1. Inventory Returns Table */}
+                {selectedTrip.items && selectedTrip.items.length > 0 && (
                 <div>
                   <div className="flex items-center justify-between mb-2">
                     <label className="text-xs sm:text-sm font-bold text-slate-800 flex items-center gap-1.5">
@@ -343,6 +429,7 @@ export default function SettlementPage() {
                     </table>
                   </div>
                 </div>
+                )}
 
                 {/* 2. Financial Reconciliation */}
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3 sm:gap-4 bg-slate-50 p-4 sm:p-5 rounded-2xl border border-slate-200">

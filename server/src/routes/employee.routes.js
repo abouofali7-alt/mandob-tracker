@@ -24,7 +24,7 @@ router.get('/', verifyToken, requireAdmin, async (req, res) => {
             'fingerprint_credential', u.fingerprint_credential
           ))
           FROM users u
-          WHERE u.employee_id = e.id
+          WHERE u.employee_id = e.id AND u.role != 'admin'
         ), '[]') as linked_accounts_json,
         COALESCE((
           SELECT SUM(commission_amount)
@@ -52,6 +52,7 @@ router.get('/', verifyToken, requireAdmin, async (req, res) => {
           WHERE employee_id = e.id AND status = 'approved' AND strftime('%Y', start_date) = strftime('%Y', 'now')
         ), 0) as current_year_leaves_taken
       FROM employees e
+      WHERE e.id NOT IN (SELECT DISTINCT employee_id FROM users WHERE role = 'admin' AND employee_id IS NOT NULL)
       ORDER BY e.id ASC
     `);
 
@@ -94,9 +95,9 @@ router.get('/', verifyToken, requireAdmin, async (req, res) => {
   }
 });
 
-// Helper to ensure employee record for a user
+// Helper to ensure employee record for a non-admin user (Admin is Project Owner / First Partner, NEVER an employee)
 async function getOrCreateEmployeeForUser(user) {
-  if (!user) return null;
+  if (!user || user.role === 'admin') return null;
   if (user.employee_id) {
     const emp = await db.getAsync('SELECT * FROM employees WHERE id = ?', [user.employee_id]);
     if (emp) return emp;
@@ -131,6 +132,16 @@ router.get('/my-leaves', verifyToken, async (req, res) => {
   try {
     const userId = req.user.id;
     const user = await db.getAsync('SELECT * FROM users WHERE id = ?', [userId]);
+    if (user?.role === 'admin') {
+      return res.json({
+        success: true,
+        is_owner: true,
+        employee: null,
+        leaves: [],
+        summary: { allowed_days: 0, used_days: 0, remaining_days: 0 },
+        message: 'حساب المدير العام هو مالك المشروع وأول الشركاء وليس موظفاً'
+      });
+    }
     const emp = await getOrCreateEmployeeForUser(user);
     if (!emp) {
       return res.status(404).json({ success: false, message: 'لم يتم العثور على ملف موظف مرتبط بهذا الحساب' });
@@ -400,6 +411,48 @@ router.get('/my-account/statement', verifyToken, async (req, res) => {
   try {
     const userId = req.user.id;
     const user = await db.getAsync('SELECT * FROM users WHERE id = ?', [userId]);
+    if (user?.role === 'admin') {
+      return res.json({
+        success: true,
+        is_owner: true,
+        employee: {
+          id: null,
+          code: 'OWNER',
+          name: user.name || 'المدير العام',
+          phone: user.phone || '',
+          job_title: 'مالك المشروع والشريك الأول',
+          salary_type: 'owner',
+          basic_salary: 0,
+          allowed_leave_days: 0,
+          status: 'active'
+        },
+        period: { month: req.query.month || new Date().toISOString().slice(0, 7) },
+        summary: {
+          basic_salary: 0,
+          total_commissions: 0,
+          total_gross: 0,
+          total_advances: 0,
+          total_deductions: 0,
+          total_payable: 0,
+          total_settled_paid: 0,
+          is_month_settled: false,
+          commissions_count: 0,
+          advances_count: 0,
+          deductions_count: 0,
+          leaves_count: 0
+        },
+        leave_balance: { allowed_days: 0, used_days: 0, remaining_days: 0 },
+        unseen_deductions_count: 0,
+        commissions: [],
+        advances: [],
+        advance_requests: [],
+        deductions: [],
+        leaves: [],
+        settlements: [],
+        current_month_settlements: [],
+        message: 'المدير العام هو مالك المشروع وأول الشركاء ولا يُحتسب ضمن الموظفين'
+      });
+    }
     const emp = await getOrCreateEmployeeForUser(user);
     if (!emp) {
       return res.status(404).json({ success: false, message: 'لم يتم العثور على ملف موظف مرتبط بهذا الحساب' });

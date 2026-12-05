@@ -183,6 +183,7 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
 
   // Settlement Form State
   const [settleReturns, setSettleReturns] = useState({});
+  const [settleVehicleReturns, setSettleVehicleReturns] = useState({});
   const [settleCash, setSettleCash] = useState('');
   const [settleNotes, setSettleNotes] = useState('');
   const [submittingSettle, setSubmittingSettle] = useState(false);
@@ -273,9 +274,9 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
     return acc + ((p?.unit_price || 0) * (it.quantity || 1));
   }, 0);
 
-  // Fetch selected vehicle stock map when stockSource === 'vehicle'
+  // Fetch selected vehicle stock map whenever selectedVehicleId is set (vehicle contents = rep custody)
   useEffect(() => {
-    if (stockSource === 'vehicle' && selectedVehicleId) {
+    if (selectedVehicleId) {
       api.getSideWarehouse(selectedVehicleId)
         .then(res => {
           if (res?.success && Array.isArray(res.products)) {
@@ -290,7 +291,7 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
     } else {
       setVehicleStockMap({});
     }
-  }, [stockSource, selectedVehicleId]);
+  }, [selectedVehicleId]);
 
   // Open New Work Order Modal
   const openNewWorkOrderModal = () => {
@@ -1039,15 +1040,16 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
 
     const invoiceItemsCount = (linkedInvoiceDraft?.items || []).length;
     const hasPhysicalItems = newPlanItems.length > 0 || invoiceItemsCount > 0;
+    const hasVehicleCustody = Boolean(selectedVehicleId);
     const hasServiceDetails = Boolean(maintenanceNotes.trim()) || Number(serviceFee || 0) > 0;
 
-    if (workOrderCategory === 'maintenance' && !maintenanceNotes.trim() && !hasPhysicalItems) {
-      setPlanError('يرجى كتابة تفاصيل الصيانة المطلوبة أو تحديد أصناف / قطع غيار');
+    if (workOrderCategory === 'maintenance' && !maintenanceNotes.trim() && !hasPhysicalItems && !hasVehicleCustody) {
+      setPlanError('يرجى كتابة تفاصيل الصيانة المطلوبة أو اختيار العربية المرافقة لأمر الشغل');
       return;
     }
 
-    if (!hasServiceDetails && !hasPhysicalItems) {
-      setPlanError('يرجى إدخال تفاصيل التنفيذ أو إضافة أصناف لأمر الشغل');
+    if (!hasServiceDetails && !hasPhysicalItems && !hasVehicleCustody) {
+      setPlanError('يرجى إدخال تفاصيل التنفيذ أو اختيار العربية الخارجة مع المندوب');
       return;
     }
 
@@ -1232,6 +1234,12 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
     });
     setSettleReturns(initReturns);
 
+    const initVehReturns = {};
+    (trip.vehicle_items || []).forEach(vi => {
+      initVehReturns[vi.product_id] = Number(vi.quantity_remaining || 0);
+    });
+    setSettleVehicleReturns(initVehReturns);
+
     const initialCash = getTripRequiredAmount(trip);
     setSettleCash(initialCash.toString());
   };
@@ -1247,13 +1255,18 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
       product_id: item.product_id,
       quantity_returned: Number(settleReturns[item.product_id] || 0)
     }));
+    const vehicleReturnsArray = (settleTripModal.vehicle_items || []).map(vi => ({
+      product_id: vi.product_id,
+      quantity_returned: Number(settleVehicleReturns[vi.product_id] ?? 0)
+    }));
 
     try {
       const res = await api.settleTrip(
         settleTripModal.id,
         returnsArray,
         Number(settleCash || 0),
-        settleNotes
+        settleNotes,
+        vehicleReturnsArray
       );
 
       if (res.success) {
@@ -2767,212 +2780,41 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
                 </div>
               )}
 
-              {/* Physical Products Selection (always available cleanly from Main Warehouse or Selected Vehicle!) */}
-              {workOrderCategory && (
-                <div className="bg-slate-50 p-4 rounded-2xl border border-slate-200 space-y-3">
-                  <div className="flex items-center justify-between flex-wrap gap-2">
-                    <label className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
-                      <Package className="w-4 h-4 text-blue-600" />
-                      <span>
-                        الأصناف وقطع الغيار الإضافية ({stockSource === 'vehicle' && selectedVehicleId ? 'من مخزون العربية المختارة' : 'من المخزن الرئيسي'}) — اختياري
+              {/* Vehicle Contents Summary (Vehicle stock IS the custody carried with the rep!) */}
+              {selectedVehicleId && (() => {
+                const chosenVeh = vehicles.find(v => String(v.id) === String(selectedVehicleId));
+                const vehItems = products.filter(p => Number(vehicleStockMap[p.id] || 0) > 0);
+                return (
+                  <div className="bg-indigo-50/60 p-3.5 rounded-2xl border border-indigo-200 space-y-2">
+                    <div className="flex items-center justify-between flex-wrap gap-2">
+                      <span className="text-xs font-black text-indigo-950 flex items-center gap-1.5">
+                        <Truck className="w-4 h-4 text-indigo-600" />
+                        <span>محتويات العربية ({chosenVeh?.name || 'العربية المختارة'}) — عهدة المندوب</span>
                       </span>
-                    </label>
-                    <span className="text-[11px] text-slate-500 font-mono bg-white px-2.5 py-0.5 rounded-full border border-slate-200">
-                      {newPlanItems.length} أصناف مختارة
-                    </span>
-                  </div>
-
-                  {/* Dropdown with search at top for choosing products */}
-                  <div className="space-y-1">
-                    <label className="text-[11px] font-bold text-slate-600 block">
-                      اختر صنفاً أو قطعة غيار لإضافتها لعهدة أمر الشغل:
-                    </label>
-                    <SearchableSelect
-                      options={availablePhysicalProducts.map(p => {
-                        const avail = getAvailableStockForPlan(p);
-                        return {
-                          value: p.id,
-                          label: p.name,
-                          sublabel: `كود: ${p.code} • المتاح (${stockSource === 'vehicle' && selectedVehicleId ? 'العربية' : 'المقر'}): ${avail} ${p.unit} • السعر: ${p.unit_price} ج.م`,
-                          badge: p.has_serial ? 'مسلسل (سيريال)' : null,
-                          disabled: avail <= 0
-                        };
-                      })}
-                      value=""
-                      onChange={(productId) => {
-                        if (productId) handleAddProductToPlan(productId);
-                      }}
-                      placeholder="-- اضغط للبحث واختيار صنف --"
-                      searchPlaceholder="🔍 ابحث بالاسم، الكود، الباركود..."
-                    />
-                  </div>
-
-                  {/* Selected Items List */}
-                  {newPlanItems.length === 0 ? (
-                    <div className="p-3 bg-white border border-dashed border-slate-300 rounded-xl text-center text-[11px] text-slate-400">
-                      لم يتم إضافة أصناف إضافية بعد (اختياري — لو الأمر يتطلب قطع غيار أو بضاعة اخترها من القائمة أعلاه).
+                      <span className="text-[11px] font-bold bg-white text-indigo-700 px-2.5 py-0.5 rounded-full border border-indigo-200">
+                        {vehItems.length} صنف ({vehItems.reduce((s, p) => s + Number(vehicleStockMap[p.id] || 0), 0)} قطعة)
+                      </span>
                     </div>
-                  ) : (
-                    <div className="space-y-2.5">
-                      {newPlanItems.map(item => {
-                        const prod = products.find(p => p.id === item.product_id);
-                        if (!prod) return null;
-                        const availQty = getAvailableStockForPlan(prod);
-                        const isSerialized = prod.has_serial === 1;
-                        const selectedSerials = item.serial_numbers || [];
-                        const serialsInStock = inStockSerialsMap[item.product_id] || [];
-                        const isLoadingSerials = loadingSerialsFor[item.product_id];
-                        const serialsComplete = selectedSerials.length === item.quantity;
-
-                        return (
-                          <div key={item.product_id} className="bg-white border border-slate-200 rounded-xl p-3 shadow-xs space-y-2">
-                            <div className="flex items-center justify-between gap-2 flex-wrap">
-                              <div className="flex items-center gap-2">
-                                <div className="w-8 h-8 rounded-lg bg-blue-50 text-blue-600 flex items-center justify-center font-bold text-xs shrink-0">
-                                  <Package className="w-4 h-4" />
-                                </div>
-                                <div>
-                                  <div className="font-bold text-slate-900 text-xs flex items-center gap-1.5">
-                                    <span>{prod.name}</span>
-                                    {isSerialized && (
-                                      <span className="text-[10px] bg-amber-50 text-amber-700 px-1.5 py-0.5 rounded-md font-mono border border-amber-200 font-bold">
-                                        🔢 تتبع سيريال
-                                      </span>
-                                    )}
-                                  </div>
-                                  <div className="text-[10px] text-slate-400 font-mono">
-                                    كود: {prod.code} • المتاح: {availQty} {prod.unit} • السعر: {prod.unit_price} ج.م
-                                  </div>
-                                </div>
-                              </div>
-
-                              {/* Quantity Controls & Delete */}
-                              <div className="flex items-center gap-2">
-                                <div className="flex items-center border border-slate-200 rounded-lg overflow-hidden bg-slate-50">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleUpdateItemQty(item.product_id, item.quantity - 1)}
-                                    className="px-2 py-1 text-slate-600 hover:bg-slate-200 font-bold text-xs cursor-pointer"
-                                    disabled={item.quantity <= 1}
-                                  >
-                                    -
-                                  </button>
-                                  <input
-                                    type="number"
-                                    min="1"
-                                    max={Math.max(1, availQty)}
-                                    value={item.quantity}
-                                    onChange={(e) => handleUpdateItemQty(item.product_id, e.target.value)}
-                                    className="w-12 text-center py-1 bg-white text-xs font-bold font-mono focus:outline-hidden"
-                                  />
-                                  <button
-                                    type="button"
-                                    onClick={() => handleUpdateItemQty(item.product_id, item.quantity + 1)}
-                                    className="px-2 py-1 text-slate-600 hover:bg-slate-200 font-bold text-xs cursor-pointer"
-                                    disabled={item.quantity >= availQty}
-                                  >
-                                    +
-                                  </button>
-                                </div>
-
-                                <button
-                                  type="button"
-                                  onClick={() => handleRemoveProductFromPlan(item.product_id)}
-                                  className="p-1.5 text-rose-500 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
-                                  title="حذف الصنف"
-                                >
-                                  <Trash2 className="w-4 h-4" />
-                                </button>
-                              </div>
-                            </div>
-
-                            {/* Serial Numbers Selection Box (If Serialized) */}
-                            {isSerialized && (
-                              <div className="pt-2 border-t border-slate-100 bg-amber-50/40 rounded-xl p-2.5 space-y-2">
-                                <div className="flex items-center justify-between text-xs">
-                                  <div className="flex items-center gap-1.5 font-bold text-slate-700">
-                                    <span>أرقام السيريال للعهدة:</span>
-                                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold ${
-                                      serialsComplete 
-                                        ? 'bg-emerald-100 text-emerald-800 border border-emerald-300' 
-                                        : 'bg-amber-100 text-amber-800 border border-amber-300'
-                                    }`}>
-                                      محدد {selectedSerials.length} من {item.quantity} مطلوب
-                                    </span>
-                                  </div>
-
-                                  <div className="flex items-center gap-1.5 text-[11px]">
-                                    <button
-                                      type="button"
-                                      onClick={() => handleAutoSelectSerials(item.product_id)}
-                                      className="px-2 py-0.5 bg-blue-600 hover:bg-blue-700 text-white rounded-md font-semibold text-[10px] cursor-pointer"
-                                    >
-                                      تحديد تلقائي
-                                    </button>
-                                    {selectedSerials.length > 0 && (
-                                      <button
-                                        type="button"
-                                        onClick={() => handleClearSerials(item.product_id)}
-                                        className="px-2 py-0.5 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-md text-[10px] cursor-pointer"
-                                      >
-                                        مسح
-                                      </button>
-                                    )}
-                                  </div>
-                                </div>
-
-                                <div className="flex items-center gap-1.5">
-                                  <input
-                                    type="text"
-                                    placeholder="امسح الباركود أو اكتب السيريال ثم اضغط Enter..."
-                                    onKeyDown={(e) => {
-                                      if (e.key === 'Enter') {
-                                        e.preventDefault();
-                                        handleAddManualSerial(item.product_id, e.target.value);
-                                        e.target.value = '';
-                                      }
-                                    }}
-                                    className="flex-1 px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-mono focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
-                                  />
-                                </div>
-
-                                {isLoadingSerials ? (
-                                  <div className="text-[11px] text-slate-400 py-1">جاري تحميل السيريالات المتاحة...</div>
-                                ) : serialsInStock.length === 0 ? (
-                                  <div className="text-[11px] text-rose-600 font-semibold py-1">
-                                    ⚠️ لا توجد سيريالات متاحة في {stockSource === 'vehicle' && selectedVehicleId ? 'العربية المختارة' : 'المخزن الرئيسي'} لهذا الصنف!
-                                  </div>
-                                ) : (
-                                  <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto p-1 bg-white rounded-lg border border-slate-200">
-                                    {serialsInStock.map(sn => {
-                                      const isPicked = selectedSerials.includes(sn);
-                                      return (
-                                        <button
-                                          key={sn}
-                                          type="button"
-                                          onClick={() => handleToggleSerialSelection(item.product_id, sn)}
-                                          className={`px-2 py-1 rounded-md text-xs font-mono font-bold transition-all cursor-pointer flex items-center gap-1 ${
-                                            isPicked
-                                              ? 'bg-emerald-600 text-white shadow-xs'
-                                              : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200'
-                                          }`}
-                                        >
-                                          {isPicked && <Check className="w-3 h-3" />}
-                                          <span>{sn}</span>
-                                        </button>
-                                      );
-                                    })}
-                                  </div>
-                                )}
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
+                    {vehItems.length === 0 ? (
+                      <div className="p-2.5 bg-white/80 border border-dashed border-indigo-200 rounded-xl text-[11px] text-slate-500 text-center">
+                        لا توجد أصناف في هذه العربية حالياً (يمكنك شحن العربية من شاشة المخزن الجانبي في أي وقت).
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+                        {vehItems.map(p => (
+                          <span key={p.id} className="px-2.5 py-1 bg-white rounded-xl border border-indigo-200 text-[11px] font-bold text-slate-800 flex items-center gap-1.5">
+                            <span>{p.name}</span>
+                            <span className="font-mono text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded">{vehicleStockMap[p.id]} {p.unit}</span>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    <div className="text-[10px] font-bold text-indigo-800">
+                      💡 محتويات هذه العربية تُحتسب تلقائياً كعهدة مع المندوب أثناء تنفيذ أمر الشغل، ويمكنك تقفيلها وتسويتها وقتما تشاء.
                     </div>
-                  )}
-                </div>
-              )}
+                  </div>
+                );
+              })()}
 
               {/* ------------------------------------------------------------- */}
               {/* STEP 3: إسناد المناديب والفنيين وتوزيع العمولات               */}
@@ -3545,6 +3387,38 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
                 </div>
               </div>
 
+              {/* Vehicle Custody Inventory Breakdown */}
+              {detailsTrip.vehicle_items && detailsTrip.vehicle_items.length > 0 && (
+                <div>
+                  <h4 className="font-bold text-indigo-950 text-sm flex items-center gap-1.5 mb-2.5">
+                    <Truck className="w-4 h-4 text-indigo-600" />
+                    <span>محتويات العربية المرافقة ({detailsTrip.vehicle_name || `عربية #${detailsTrip.vehicle_id}`}) — العهدة</span>
+                  </h4>
+                  <div className="border border-indigo-200 rounded-2xl overflow-hidden">
+                    <table className="w-full text-right text-xs">
+                      <thead className="bg-indigo-50 text-indigo-900 text-[11px]">
+                        <tr>
+                          <th className="p-2.5">الصنف</th>
+                          <th className="p-2.5 text-center">المتبقي بالعربية</th>
+                          <th className="p-2.5 text-center">المباع من العربية</th>
+                          <th className="p-2.5 text-center">سعر الوحدة</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 font-mono">
+                        {detailsTrip.vehicle_items.map((vi) => (
+                          <tr key={vi.product_id} className="hover:bg-indigo-50/30">
+                            <td className="p-2.5 font-sans font-bold text-slate-900">{vi.product_name}</td>
+                            <td className="p-2.5 text-center text-indigo-700 font-bold">{vi.quantity_remaining} {vi.unit}</td>
+                            <td className="p-2.5 text-center text-emerald-700 font-bold">{vi.quantity_sold || 0} {vi.unit}</td>
+                            <td className="p-2.5 text-center text-slate-700 font-sans">{vi.unit_price} ج.م</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
               {/* Custody Inventory Breakdown */}
               {detailsTrip.items && detailsTrip.items.length > 0 && (
                 <div>
@@ -3678,6 +3552,80 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
                 <div className="p-3 bg-indigo-50/70 border border-indigo-200 rounded-2xl flex items-center justify-between text-xs">
                   <span className="font-bold text-indigo-900">رسوم خدمة الصيانة المستحقة:</span>
                   <span className="font-mono font-black text-indigo-900 text-sm">{settleTripModal.service_fee} ج.م</span>
+                </div>
+              )}
+
+              {/* Vehicle Custody Returns (if work order has a vehicle with items) */}
+              {settleTripModal.vehicle_items && settleTripModal.vehicle_items.length > 0 && (
+                <div className="bg-indigo-50/50 border border-indigo-200 rounded-2xl p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between flex-wrap gap-2">
+                    <label className="text-xs font-bold text-indigo-950 flex items-center gap-1.5">
+                      <Truck className="w-4 h-4 text-indigo-600" />
+                      <span>عهدة العربية الخارجة ({settleTripModal.vehicle_name || `عربية #${settleTripModal.vehicle_id}`})</span>
+                    </label>
+                    <div className="flex items-center gap-1.5 text-[10px] font-bold">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = {};
+                          settleTripModal.vehicle_items.forEach(vi => { next[vi.product_id] = Number(vi.quantity_remaining || 0); });
+                          setSettleVehicleReturns(next);
+                        }}
+                        className="px-2 py-1 bg-indigo-600 text-white rounded-lg cursor-pointer"
+                      >
+                        إرجاع الكل للمقر
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = {};
+                          settleTripModal.vehicle_items.forEach(vi => { next[vi.product_id] = 0; });
+                          setSettleVehicleReturns(next);
+                        }}
+                        className="px-2 py-1 bg-white text-indigo-800 border border-indigo-300 rounded-lg cursor-pointer"
+                      >
+                        إبقاء بالعربية (0)
+                      </button>
+                    </div>
+                  </div>
+                  <div className="border border-indigo-200 rounded-xl overflow-hidden bg-white">
+                    <table className="w-full text-right text-xs">
+                      <thead className="bg-indigo-50 text-indigo-900 text-[11px]">
+                        <tr>
+                          <th className="p-2">الصنف بالعربية</th>
+                          <th className="p-2 text-center">المتوفر بالعربية</th>
+                          <th className="p-2 text-center">المرتجع للمقر *</th>
+                          <th className="p-2 text-center">المتبقي بالعربية</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 font-mono text-xs">
+                        {settleTripModal.vehicle_items.map(vi => {
+                          const curQty = Number(vi.quantity_remaining || 0);
+                          const retQty = Math.min(curQty, Math.max(0, Number(settleVehicleReturns[vi.product_id] ?? curQty)));
+                          return (
+                            <tr key={vi.product_id}>
+                              <td className="p-2 font-sans font-bold text-slate-900">{vi.product_name}</td>
+                              <td className="p-2 text-center font-bold text-indigo-700">{curQty}</td>
+                              <td className="p-2 text-center">
+                                <input
+                                  type="number"
+                                  min="0"
+                                  max={curQty}
+                                  value={retQty}
+                                  onChange={(e) => {
+                                    const v = Math.min(curQty, Math.max(0, parseInt(e.target.value, 10) || 0));
+                                    setSettleVehicleReturns(prev => ({ ...prev, [vi.product_id]: v }));
+                                  }}
+                                  className="w-16 p-1 text-center bg-white border border-indigo-300 rounded-lg font-bold"
+                                />
+                              </td>
+                              <td className="p-2 text-center text-slate-600 font-bold">{curQty - retQty}</td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
               )}
 

@@ -31,6 +31,64 @@ async function syncRepIsOnTrip(txOrDb, userIds = []) {
   }
 }
 
+// Helper: load live vehicle custody items & serials for a work order that carries a vehicle
+async function getVehicleCustodyItemsForTrip(trip) {
+  if (!trip || !trip.vehicle_id) return [];
+  const vehId = Number(trip.vehicle_id);
+  const vehRows = await db.allAsync(`
+    SELECT sws.product_id, sws.quantity,
+           p.name as product_name, p.code as product_code, p.unit_price, p.wholesale_price, p.unit, p.has_serial, p.item_type
+    FROM side_warehouse_stock sws
+    JOIN products p ON p.id = sws.product_id
+    WHERE sws.warehouse_id = ? AND sws.quantity > 0 AND (p.item_type IS NULL OR p.item_type != 'service')
+    ORDER BY p.name ASC
+  `, [vehId]);
+
+  const soldRows = await db.allAsync(`
+    SELECT ii.product_id, COALESCE(SUM(ii.quantity), 0) as sold_qty
+    FROM invoice_items ii
+    JOIN invoices inv ON inv.id = ii.invoice_id
+    WHERE inv.trip_id = ? AND COALESCE(inv.stock_source, 'main') = 'vehicle'
+    GROUP BY ii.product_id
+  `, [trip.id]);
+  const soldMap = new Map(soldRows.map(r => [Number(r.product_id), Number(r.sold_qty) || 0]));
+
+  const result = [];
+  for (const r of (vehRows || [])) {
+    const remQty = Number(r.quantity) || 0;
+    const soldQty = soldMap.get(Number(r.product_id)) || 0;
+    let availableSerials = [];
+    if (Number(r.has_serial) === 1) {
+      const sRows = await db.allAsync(
+        `SELECT serial_number FROM product_serials
+         WHERE product_id = ? AND status = 'in_stock' AND warehouse = 'side' AND side_warehouse_id = ?
+         ORDER BY id ASC`,
+        [r.product_id, vehId]
+      );
+      availableSerials = sRows.map(s => s.serial_number);
+    }
+    result.push({
+      id: `veh-${r.product_id}`,
+      trip_id: trip.id,
+      product_id: r.product_id,
+      vehicle_id: vehId,
+      source: 'vehicle',
+      from_invoice: 0,
+      quantity_remaining: remQty,
+      quantity_sold: soldQty,
+      quantity_given: remQty + soldQty,
+      product_name: r.product_name,
+      product_code: r.product_code,
+      unit_price: r.unit_price,
+      wholesale_price: r.wholesale_price,
+      unit: r.unit,
+      has_serial: r.has_serial,
+      available_serials: availableSerials
+    });
+  }
+  return result;
+}
+
 // POST /api/trips/dispatch (Admin assigns custody and customers/orders and starts trip)
 router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
   const { 
@@ -72,8 +130,8 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
 
   const primaryRepId = Number(repList.find(r => r.is_primary)?.rep_id || repList[0].rep_id);
 
-  if (order_type !== 'service' && !linked_invoice_id && !pending_invoice_payload && (!items || !items.length)) {
-    return res.status(400).json({ success: false, message: 'يرجى تحديد الأصناف وقطع الغيار المسلمة للمندوب' });
+  if (order_type !== 'service' && !linked_invoice_id && !pending_invoice_payload && !vehicle_id && (!items || !items.length)) {
+    return res.status(400).json({ success: false, message: 'يرجى تحديد العربية أو تفاصيل الخدمة / الفاتورة لأمر الشغل' });
   }
 
   try {
@@ -801,6 +859,8 @@ router.get('/active', verifyToken, requireAdmin, async (req, res) => {
         }
       }
 
+      trip.vehicle_items = trip.vehicle_id ? await getVehicleCustodyItemsForTrip(trip) : [];
+
       trip.invoices = await db.allAsync(`
         SELECT inv.*, c.name as customer_name, c.business_name
         FROM invoices inv
@@ -923,6 +983,8 @@ router.get('/my-active', verifyToken, async (req, res) => {
       category: t.category,
       order_type: t.order_type,
       service_fee: t.service_fee,
+      vehicle_id: t.vehicle_id || null,
+      vehicle_name: t.vehicle_name || '',
       paused_at: t.paused_at,
       paused_reason: t.paused_reason,
       customers_summary: t.customers_summary || '',
@@ -935,14 +997,15 @@ router.get('/my-active', verifyToken, async (req, res) => {
     const items = await db.allAsync(`
       SELECT ti.id, ti.trip_id, ti.product_id, ti.quantity_given, ti.quantity_sold,
              (ti.quantity_given - ti.quantity_sold) as quantity_remaining,
-             ti.serial_numbers,
-             p.name as product_name, p.code as product_code, p.unit_price, p.unit, p.has_serial
+             ti.serial_numbers, ti.from_invoice,
+             p.name as product_name, p.code as product_code, p.unit_price, p.wholesale_price, p.unit, p.has_serial
       FROM trip_items ti
       JOIN products p ON p.id = ti.product_id
       WHERE ti.trip_id = ?
     `, [trip.id]);
 
     for (const item of items) {
+      item.source = 'trip';
       if (item.has_serial === 1) {
         const activeSerials = await db.allAsync(
           `SELECT serial_number FROM product_serials 
@@ -955,6 +1018,19 @@ router.get('/my-active', verifyToken, async (req, res) => {
       } else {
         item.available_serials = [];
         item.all_assigned_serials = [];
+      }
+    }
+
+    // Include live vehicle contents as the rep's custody when a vehicle is assigned to this work order
+    if (trip.vehicle_id) {
+      const vehCustody = await getVehicleCustodyItemsForTrip(trip);
+      const manualProductIds = new Set(
+        items.filter(i => !i.from_invoice).map(i => Number(i.product_id))
+      );
+      for (const vc of vehCustody) {
+        if (!manualProductIds.has(Number(vc.product_id))) {
+          items.push(vc);
+        }
       }
     }
 
@@ -1080,10 +1156,10 @@ router.post('/:id/return', verifyToken, async (req, res) => {
   }
 });
 
-// POST /api/trips/:id/settle (Admin performs final end-of-day custody settlement)
+// POST /api/trips/:id/settle (Admin performs custody settlement whenever desired, including vehicle custody)
 router.post('/:id/settle', verifyToken, requireAdmin, async (req, res) => {
   const tripId = req.params.id;
-  const { returns, cash_collected, notes } = req.body;
+  const { returns, vehicle_returns, cash_collected, notes } = req.body;
 
   try {
     const trip = await db.getAsync('SELECT * FROM trips WHERE id = ?', [tripId]);
@@ -1121,6 +1197,26 @@ router.post('/:id/settle', verifyToken, requireAdmin, async (req, res) => {
       }
     }
 
+    const vehReturnList = Array.isArray(vehicle_returns) ? vehicle_returns : [];
+    for (const vRet of vehReturnList) {
+      const rQty = Number(vRet.quantity_returned || 0);
+      if (!Number.isInteger(rQty) || rQty < 0) {
+        return res.status(400).json({ success: false, message: 'كمية مرتجع العربية يجب أن تكون عدداً صحيحاً غير سالب' });
+      }
+      if (rQty > 0) {
+        if (!trip.vehicle_id) {
+          return res.status(400).json({ success: false, message: 'أمر الشغل غير مرتبط بعربية لتسوية عهدتها' });
+        }
+        const availInVeh = await getVehicleProductQty(trip.vehicle_id, vRet.product_id);
+        if (rQty > availInVeh) {
+          return res.status(400).json({
+            success: false,
+            message: `الكمية المرتجعة من العربية (${rQty}) للصنف رقم ${vRet.product_id} تتجاوز المتاح حالياً بالعربية (${availInVeh})`
+          });
+        }
+      }
+    }
+
     await db.runInTransaction(async (tx) => {
       // Claim settlement atomically
       const claim = await tx.runAsync(
@@ -1135,7 +1231,7 @@ router.post('/:id/settle', verifyToken, requireAdmin, async (req, res) => {
         throw err;
       }
 
-      // Process each return item inside transaction
+      // Process each manual custody return item inside transaction
       for (const ret of returnList) {
         const pId = ret.product_id;
         const returnedQty = Number(ret.quantity_returned || 0);
@@ -1166,6 +1262,40 @@ router.post('/:id/settle', verifyToken, requireAdmin, async (req, res) => {
               );
             }
           }
+        }
+      }
+
+      // Process vehicle custody settlement returns (Vehicle -> Main Warehouse)
+      if (trip.vehicle_id && vehReturnList.length > 0) {
+        for (const vRet of vehReturnList) {
+          const pId = Number(vRet.product_id);
+          const returnedQty = Number(vRet.quantity_returned || 0);
+          if (returnedQty <= 0) continue;
+
+          await adjustVehicleProductStock(trip.vehicle_id, pId, -returnedQty, tx);
+          await tx.runAsync('UPDATE products SET stock_quantity = stock_quantity + ? WHERE id = ?', [returnedQty, pId]);
+
+          // Move matching in-stock vehicle serials back to Main Warehouse
+          const vehSerials = await tx.allAsync(
+            `SELECT id FROM product_serials
+             WHERE product_id = ? AND status = 'in_stock' AND warehouse = 'side' AND (side_warehouse_id = ? OR side_warehouse_id IS NULL)
+             ORDER BY id ASC LIMIT ?`,
+            [pId, trip.vehicle_id, returnedQty]
+          );
+          for (const vs of vehSerials) {
+            await tx.runAsync(
+              `UPDATE product_serials SET warehouse = 'main', side_warehouse_id = NULL WHERE id = ?`,
+              [vs.id]
+            );
+          }
+
+          const trfNum = `TRF-SET-${tripId}-${pId}-${Date.now().toString().slice(-4)}`;
+          await tx.runAsync(
+            `INSERT INTO inventory_transfers
+             (transfer_number, product_id, from_warehouse, to_warehouse, side_warehouse_id, quantity, transfer_type, notes, user_id)
+             VALUES (?, ?, 'side', 'main', ?, ?, 'trip_settlement', ?, ?)`,
+            [trfNum, pId, trip.vehicle_id, returnedQty, `تسوية عهدة العربية لأمر شغل #${tripId}`, req.user.id]
+          );
         }
       }
 
@@ -1289,6 +1419,8 @@ router.get('/:id', verifyToken, requireAdmin, async (req, res) => {
       JOIN products p ON p.id = ti.product_id
       WHERE ti.trip_id = ?
     `, [trip.id]);
+
+    trip.vehicle_items = trip.vehicle_id ? await getVehicleCustodyItemsForTrip(trip) : [];
 
     trip.invoices = await db.allAsync(`
       SELECT inv.*, c.name as customer_name, c.business_name, c.phone as customer_phone

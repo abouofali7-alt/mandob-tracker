@@ -4,6 +4,7 @@ const { db } = require('../config/db');
 const { verifyToken, requireAdminOrPermission, requireScopedActionToken } = require('../middleware/auth');
 const requireInvoiceEditAction = requireScopedActionToken({ actionTypes: ['edit'], resourceNames: ['فاتورة / حركة مالية', 'invoice'] });
 const { checkAndTriggerCustomerMilestone } = require('../utils/milestoneHelper');
+const { getVehicleProductQty, adjustVehicleProductStock } = require('../utils/vehicleStock');
 const {
   calculateAndRecordEmployeeCommission,
   validateAndPrepareDirectInvoice,
@@ -76,25 +77,38 @@ router.post('/', verifyToken, async (req, res) => {
           return res.status(400).json({ success: false, message: `المنتج رقم ${pId} غير صالح` });
         }
 
-        // Check custody remaining for this rep in this trip
+        // Check custody remaining for this rep in this trip (manual trip_items OR assigned vehicle contents)
         const custodyItem = await db.getAsync(
-          'SELECT quantity_given, quantity_sold FROM trip_items WHERE trip_id = ? AND product_id = ?',
+          'SELECT quantity_given, quantity_sold, from_invoice FROM trip_items WHERE trip_id = ? AND product_id = ?',
           [trip.id, pId]
         );
 
-        if (!custodyItem) {
+        let fromVehicleCustody = false;
+        if (custodyItem && !custodyItem.from_invoice) {
+          const remainingInCustody = custodyItem.quantity_given - custodyItem.quantity_sold;
+          if (qty > remainingInCustody) {
+            return res.status(400).json({
+              success: false,
+              message: `الكمية المطلوبة من (${product.name}) هي ${qty}، بينما المتبقي معك في العهدة هو ${remainingInCustody} فقط`
+            });
+          }
+        } else if (trip.vehicle_id) {
+          const vehQty = await getVehicleProductQty(trip.vehicle_id, pId);
+          if (vehQty <= 0) {
+            return res.status(400).json({ success: false, message: `المنتج (${product.name}) غير متوفر في عهدة العربية المسندة (${trip.vehicle_name || ''})` });
+          }
+          if (qty > vehQty) {
+            return res.status(400).json({
+              success: false,
+              message: `الكمية المطلوبة من (${product.name}) هي ${qty}، بينما المتبقي في عهدة العربية هو ${vehQty} فقط`
+            });
+          }
+          fromVehicleCustody = true;
+        } else {
           return res.status(400).json({ success: false, message: `المنتج (${product.name}) غير موجود في عهدتك المسلمة` });
         }
 
-        const remainingInCustody = custodyItem.quantity_given - custodyItem.quantity_sold;
-        if (qty > remainingInCustody) {
-          return res.status(400).json({
-            success: false,
-            message: `الكمية المطلوبة من (${product.name}) هي ${qty}، بينما المتبقي معك في العهدة هو ${remainingInCustody} فقط`
-          });
-        }
-
-        // If product has serial tracking, validate rep's custody serials
+        // If product has serial tracking, validate rep's custody serials (trip or vehicle)
         let cleanSerials = null;
         if (product.has_serial === 1) {
           if (!item.serial_numbers || !Array.isArray(item.serial_numbers) || item.serial_numbers.length !== qty) {
@@ -115,15 +129,20 @@ router.post('/', verifyToken, async (req, res) => {
             }
             sSet.add(sn);
 
-            const serialRecord = await db.getAsync(
-              "SELECT * FROM product_serials WHERE product_id = ? AND serial_number = ? AND used_trip_id = ? AND status = 'with_rep'",
-              [pId, sn, trip.id]
-            );
+            const serialRecord = fromVehicleCustody
+              ? await db.getAsync(
+                  "SELECT * FROM product_serials WHERE product_id = ? AND serial_number = ? AND status = 'in_stock' AND warehouse = 'side' AND (side_warehouse_id = ? OR side_warehouse_id IS NULL)",
+                  [pId, sn, trip.vehicle_id]
+                )
+              : await db.getAsync(
+                  "SELECT * FROM product_serials WHERE product_id = ? AND serial_number = ? AND used_trip_id = ? AND status = 'with_rep'",
+                  [pId, sn, trip.id]
+                );
 
             if (!serialRecord) {
               return res.status(400).json({
                 success: false,
-                message: `السيريال (${sn}) غير موجود في عهدتك الحالية للصنف (${product.name}) أو تم تسليمه مسبقاً`
+                message: `السيريال (${sn}) غير موجود في ${fromVehicleCustody ? 'عهدة العربية' : 'عهدتك الحالية'} للصنف (${product.name}) أو تم تسليمه مسبقاً`
               });
             }
           }
@@ -158,7 +177,8 @@ router.post('/', verifyToken, async (req, res) => {
           serial_numbers: cleanSerials,
           discount_type: dType,
           discount_percent: dPercent,
-          discount_amount: dAmount
+          discount_amount: dAmount,
+          from_vehicle: fromVehicleCustody
         });
       }
     }
@@ -272,10 +292,11 @@ router.post('/', verifyToken, async (req, res) => {
         }
       }
 
+      const anyFromVehicle = validatedItems.some(v => v.from_vehicle);
       const invoiceResult = await tx.runAsync(
         `INSERT INTO invoices 
-         (invoice_number, trip_id, rep_id, customer_id, total_amount, subtotal, discount_amount, discount_request_id, discount_notes, payment_status, paid_amount, remaining_amount, payment_method, due_date, lat_at_sale, lng_at_sale, notes, service_fee, device_model, serial_number, maintenance_notes, sale_type, customer_location_id, customer_location_name, customer_location_address)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (invoice_number, trip_id, rep_id, customer_id, total_amount, subtotal, discount_amount, discount_request_id, discount_notes, payment_status, paid_amount, remaining_amount, payment_method, due_date, lat_at_sale, lng_at_sale, notes, service_fee, device_model, serial_number, maintenance_notes, sale_type, customer_location_id, customer_location_name, customer_location_address, stock_source, vehicle_id, vehicle_name)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           invoiceNumber,
           trip.id,
@@ -301,7 +322,10 @@ router.post('/', verifyToken, async (req, res) => {
           sale_type || 'retail',
           resolvedLocId,
           resolvedLocName,
-          resolvedLocAddress
+          resolvedLocAddress,
+          anyFromVehicle ? 'vehicle' : 'main',
+          anyFromVehicle ? trip.vehicle_id : null,
+          anyFromVehicle ? (trip.vehicle_name || '') : ''
         ]
       );
 
@@ -334,26 +358,37 @@ router.post('/', verifyToken, async (req, res) => {
 
         if (vItem.serial_numbers && vItem.serial_numbers.length > 0) {
           for (const sNum of vItem.serial_numbers) {
-            const sUpd = await tx.runAsync(
-              `UPDATE product_serials 
-               SET status = 'sold', sold_invoice_id = ?, notes = COALESCE(notes || ' ', '') || ?
-               WHERE serial_number = ? AND product_id = ? AND status = 'with_rep' AND used_trip_id = ?`,
-              [newInvoiceId, `تم البيع بفاتورة ${invoiceNumber}`, sNum.trim(), vItem.product_id, trip.id]
-            );
+            const sUpd = vItem.from_vehicle
+              ? await tx.runAsync(
+                  `UPDATE product_serials
+                   SET status = 'sold', sold_invoice_id = ?, used_trip_id = ?, notes = COALESCE(notes || ' ', '') || ?
+                   WHERE serial_number = ? AND product_id = ? AND status = 'in_stock' AND warehouse = 'side' AND (side_warehouse_id = ? OR side_warehouse_id IS NULL)`,
+                  [newInvoiceId, trip.id, `تم البيع بفاتورة ${invoiceNumber}`, sNum.trim(), vItem.product_id, trip.vehicle_id]
+                )
+              : await tx.runAsync(
+                  `UPDATE product_serials 
+                   SET status = 'sold', sold_invoice_id = ?, notes = COALESCE(notes || ' ', '') || ?
+                   WHERE serial_number = ? AND product_id = ? AND status = 'with_rep' AND used_trip_id = ?`,
+                  [newInvoiceId, `تم البيع بفاتورة ${invoiceNumber}`, sNum.trim(), vItem.product_id, trip.id]
+                );
             if ((sUpd?.changes || 0) !== 1) {
               throw new Error(`عفواً، السيريال (${sNum}) لم يعد متاحاً بعهدة هذه الرحلة`);
             }
           }
         }
 
-        const custodyUpd = await tx.runAsync(
-          `UPDATE trip_items 
-           SET quantity_sold = quantity_sold + ? 
-           WHERE trip_id = ? AND product_id = ? AND (quantity_given - quantity_sold) >= ?`,
-          [vItem.quantity, trip.id, vItem.product_id, vItem.quantity]
-        );
-        if ((custodyUpd?.changes || 0) !== 1) {
-          throw new Error(`عفواً، الكمية المتبقية في العهدة للصنف "${vItem.product_name}" غير كافية لإتمام الفاتورة`);
+        if (vItem.from_vehicle) {
+          await adjustVehicleProductStock(trip.vehicle_id, vItem.product_id, -vItem.quantity, tx);
+        } else {
+          const custodyUpd = await tx.runAsync(
+            `UPDATE trip_items 
+             SET quantity_sold = quantity_sold + ? 
+             WHERE trip_id = ? AND product_id = ? AND (quantity_given - quantity_sold) >= ?`,
+            [vItem.quantity, trip.id, vItem.product_id, vItem.quantity]
+          );
+          if ((custodyUpd?.changes || 0) !== 1) {
+            throw new Error(`عفواً، الكمية المتبقية في العهدة للصنف "${vItem.product_name}" غير كافية لإتمام الفاتورة`);
+          }
         }
       }
 

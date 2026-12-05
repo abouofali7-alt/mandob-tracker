@@ -17,9 +17,9 @@ const { isValidRasterImageDataUrl } = require('../utils/securityHelpers');
 
 const getLocalTimeData = getCairoTimeData;
 
-// Helper to ensure employee record for a user
+// Helper to ensure employee record for a non-admin user (Admin is Project Owner / First Partner, NOT an employee)
 async function getOrCreateEmployeeForUser(user) {
-  if (!user) return null;
+  if (!user || user.role === 'admin') return null;
   if (user.employee_id) {
     const emp = await db.getAsync('SELECT * FROM employees WHERE id = ?', [user.employee_id]);
     if (emp) return emp;

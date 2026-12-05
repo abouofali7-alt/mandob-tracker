@@ -798,9 +798,16 @@ export default function PartnersAccountsPage() {
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {partnersInfo.list.map((partner) => (
-                      <tr key={partner.id} className="hover:bg-slate-50/50 transition-colors">
+                      <tr key={partner.id} className={`transition-colors ${Number(partner.is_owner) === 1 ? 'bg-amber-50/40 hover:bg-amber-50/70' : 'hover:bg-slate-50/50'}`}>
                         <td className="p-4">
-                          <div className="font-black text-slate-900">{partner.name}</div>
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-black text-slate-900">{partner.name}</span>
+                            {Number(partner.is_owner) === 1 && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-black bg-amber-100 text-amber-900 border border-amber-300">
+                                👑 مالك المشروع والشريك الأول
+                              </span>
+                            )}
+                          </div>
                           {partner.phone && (
                             <div className="text-xs text-slate-400 flex items-center gap-1 mt-0.5" dir="ltr">
                               <Phone className="w-3 h-3" />
@@ -873,14 +880,16 @@ export default function PartnersAccountsPage() {
                               <Edit className="w-4 h-4" />
                             </button>
 
-                            {/* Action: Delete */}
-                            <button
-                              onClick={() => handleDeletePartner(partner)}
-                              className="p-1.5 hover:bg-rose-50 text-slate-400 hover:text-rose-600 rounded-lg transition cursor-pointer"
-                              title="حذف الشريك"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
+                            {/* Action: Delete (not allowed for Project Owner / First Partner) */}
+                            {Number(partner.is_owner) !== 1 && (
+                              <button
+                                onClick={() => handleDeletePartner(partner)}
+                                className="p-1.5 hover:bg-rose-50 text-slate-400 hover:text-rose-600 rounded-lg transition cursor-pointer"
+                                title="حذف الشريك"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            )}
                           </div>
                         </td>
                       </tr>

@@ -168,8 +168,8 @@ router.get('/overview', verifyToken, requireReports, async (req, res) => {
     // 10. HR & Payroll Overhead Summary
     const hrSummary = await db.getAsync(`
       SELECT 
-        (SELECT COUNT(*) FROM employees WHERE status = 'active') as active_employees_count,
-        COALESCE((SELECT SUM(basic_salary) FROM employees WHERE status = 'active'), 0) as total_basic_salaries,
+        (SELECT COUNT(*) FROM employees WHERE status = 'active' AND id NOT IN (SELECT DISTINCT employee_id FROM users WHERE role = 'admin' AND employee_id IS NOT NULL)) as active_employees_count,
+        COALESCE((SELECT SUM(basic_salary) FROM employees WHERE status = 'active' AND id NOT IN (SELECT DISTINCT employee_id FROM users WHERE role = 'admin' AND employee_id IS NOT NULL)), 0) as total_basic_salaries,
         COALESCE((SELECT SUM(commission_amount) FROM employee_commissions ${from_date && to_date ? 'WHERE date(created_at) >= date(?) AND date(created_at) <= date(?)' : ''}), 0) as total_commissions_earned,
         COALESCE((SELECT SUM(amount) FROM employee_advances WHERE status != 'rejected' ${from_date && to_date ? 'AND date(advance_date) >= date(?) AND date(advance_date) <= date(?)' : ''}), 0) as total_advances,
         COALESCE((SELECT SUM(amount) FROM employee_deductions WHERE 1=1 ${from_date && to_date ? 'AND date(deduction_date) >= date(?) AND date(deduction_date) <= date(?)' : ''}), 0) as total_deductions,
@@ -693,7 +693,7 @@ router.get('/payroll', verifyToken, requireReports, async (req, res) => {
   try {
     const { from_date, to_date, employee_id } = req.query;
 
-    let empWhere = "status != 'deleted'";
+    let empWhere = "status != 'deleted' AND id NOT IN (SELECT DISTINCT employee_id FROM users WHERE role = 'admin' AND employee_id IS NOT NULL)";
     const empParams = [];
     if (employee_id) {
       empWhere += ' AND id = ?';

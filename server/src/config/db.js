@@ -8,7 +8,7 @@ const bcrypt = require('bcryptjs');
 
 let db;
 
-const SCHEMA_VERSION = '2026.12.05.4';
+const SCHEMA_VERSION = '2026.12.05.5';
 
 const rawTursoUrl = process.env.TURSO_DATABASE_URL ? process.env.TURSO_DATABASE_URL.trim() : '';
 const rawTursoAuthToken = process.env.TURSO_AUTH_TOKEN ? process.env.TURSO_AUTH_TOKEN.trim() : '';
@@ -1555,6 +1555,7 @@ async function initDB() {
     await db.runAsync("ALTER TABLE trips ADD COLUMN paused_reason TEXT DEFAULT '';");
   } catch (e) {}
 
+
   await db.runAsync(`
     CREATE TABLE IF NOT EXISTS cash_drawer_settings (
       id INTEGER PRIMARY KEY DEFAULT 1,
@@ -1595,6 +1596,7 @@ async function initDB() {
   try {
     await db.runAsync("ALTER TABLE trips ADD COLUMN paused_reason TEXT DEFAULT '';");
   } catch (e) {}
+
 
   await db.runAsync(`
     CREATE TABLE IF NOT EXISTS safe_transfers (
@@ -1682,6 +1684,7 @@ async function initDB() {
   try {
     await db.runAsync("ALTER TABLE trips ADD COLUMN paused_reason TEXT DEFAULT '';");
   } catch (e) {}
+
 
   await db.runAsync(`
     CREATE TABLE IF NOT EXISTS employee_advance_requests (
@@ -1790,6 +1793,7 @@ async function initDB() {
   try {
     await db.runAsync("ALTER TABLE trips ADD COLUMN paused_reason TEXT DEFAULT '';");
   } catch (e) {}
+
 
   await db.runAsync(`
     CREATE TABLE IF NOT EXISTS status_change_logs (
@@ -2110,6 +2114,90 @@ async function initDB() {
   try {
     await db.runAsync("ALTER TABLE trips ADD COLUMN paused_reason TEXT DEFAULT '';");
   } catch (e) {}
+
+
+  // 10. Partners Owner Flag & Admin Separation from Employees
+  try {
+    await db.runAsync("ALTER TABLE partners ADD COLUMN is_owner INTEGER DEFAULT 0;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE partners ADD COLUMN user_id INTEGER;");
+  } catch (e) {}
+
+  // Ensure Admin accounts are NEVER treated or counted as employees
+  try {
+    const adminLinkedEmps = await db.allAsync(
+      "SELECT DISTINCT employee_id FROM users WHERE role = 'admin' AND employee_id IS NOT NULL"
+    );
+    await db.runAsync("UPDATE users SET employee_id = NULL WHERE role = 'admin' AND employee_id IS NOT NULL");
+
+    for (const row of (adminLinkedEmps || [])) {
+      const empId = Number(row.employee_id);
+      if (!empId) continue;
+      const otherUsers = await db.getAsync(
+        "SELECT COUNT(*) as c FROM users WHERE employee_id = ? AND role != 'admin'",
+        [empId]
+      );
+      if ((otherUsers?.c || 0) === 0) {
+        const hasHistory = await db.getAsync(
+          `SELECT
+            (SELECT COUNT(*) FROM employee_commissions WHERE employee_id = ?) +
+            (SELECT COUNT(*) FROM employee_advances WHERE employee_id = ?) +
+            (SELECT COUNT(*) FROM employee_deductions WHERE employee_id = ?) +
+            (SELECT COUNT(*) FROM employee_salary_settlements WHERE employee_id = ?) +
+            (SELECT COUNT(*) FROM employee_leaves WHERE employee_id = ?) +
+            (SELECT COUNT(*) FROM employee_attendance WHERE employee_id = ?) as total_refs`,
+          [empId, empId, empId, empId, empId, empId]
+        );
+        if ((hasHistory?.total_refs || 0) === 0) {
+          await db.runAsync("DELETE FROM employees WHERE id = ?", [empId]);
+        }
+      }
+    }
+  } catch (e) {
+    console.error('Admin employee separation warning:', e);
+  }
+
+  // Ensure Primary Admin is registered as Project Owner & First Partner in partners table
+  try {
+    const primaryAdmin = await db.getAsync("SELECT id, name, phone FROM users WHERE role = 'admin' ORDER BY id ASC LIMIT 1");
+    if (primaryAdmin) {
+      const existingOwner = await db.getAsync(
+        "SELECT id FROM partners WHERE is_owner = 1 OR user_id = ? ORDER BY id ASC LIMIT 1",
+        [primaryAdmin.id]
+      );
+      if (!existingOwner) {
+        const allPartners = await db.allAsync("SELECT id, name, share_percentage FROM partners ORDER BY id ASC");
+        const matchedByName = allPartners.find(
+          p => p.name && primaryAdmin.name && p.name.trim().toLowerCase() === primaryAdmin.name.trim().toLowerCase()
+        );
+        if (matchedByName) {
+          await db.runAsync(
+            "UPDATE partners SET is_owner = 1, user_id = ? WHERE id = ?",
+            [primaryAdmin.id, matchedByName.id]
+          );
+        } else {
+          const allocatedShare = allPartners.reduce((sum, p) => sum + (Number(p.share_percentage) || 0), 0);
+          const ownerShare = allPartners.length === 0
+            ? 100
+            : Math.max(0, Math.round((100 - allocatedShare) * 100) / 100);
+          await db.runAsync(
+            `INSERT INTO partners (name, phone, share_percentage, initial_capital, current_balance, notes, is_owner, user_id)
+             VALUES (?, ?, ?, 0, 0, ?, 1, ?)`,
+            [
+              primaryAdmin.name || 'المدير العام (المالك)',
+              primaryAdmin.phone || '',
+              ownerShare,
+              'مالك المشروع والشريك الأول',
+              primaryAdmin.id
+            ]
+          );
+        }
+      }
+    }
+  } catch (e) {
+    console.error('Owner partner seeding warning:', e);
+  }
 
   await db.runAsync(`
     INSERT INTO system_settings (key, value, updated_at)

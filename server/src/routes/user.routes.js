@@ -358,7 +358,8 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
 
     const passwordHash = await bcrypt.hash(password, 10);
     const permsJson = JSON.stringify(Array.isArray(permissions) ? permissions : []);
-    const resolvedEmpId = employee_id ? Number(employee_id) : null;
+    // Admin is Project Owner & First Partner, never linked as an employee
+    const resolvedEmpId = (role === 'admin') ? null : (employee_id ? Number(employee_id) : null);
     const resolvedSalesDept = sales_department ? sales_department.trim() : null;
 
     let finalFace = face_photo || null;
@@ -489,7 +490,10 @@ router.put('/:id', verifyToken, requireAdmin, async (req, res) => {
     }
 
     const newPerms = permissions !== undefined ? JSON.stringify(permissions) : existing.permissions;
-    const finalEmpId = employee_id !== undefined ? (employee_id ? Number(employee_id) : null) : existing.employee_id;
+    // Admin is Project Owner & First Partner, never linked as an employee
+    const finalEmpId = newRole === 'admin'
+      ? null
+      : (employee_id !== undefined ? (employee_id ? Number(employee_id) : null) : existing.employee_id);
     const finalSalesDept = sales_department !== undefined ? (sales_department ? sales_department.trim() : null) : existing.sales_department;
     let finalFacePhoto = face_photo !== undefined ? face_photo : existing.face_photo;
     let finalFingerprint = fingerprint_credential !== undefined ? fingerprint_credential : existing.fingerprint_credential;
