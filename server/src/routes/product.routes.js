@@ -1,4 +1,5 @@
 const express = require('express');
+const crypto = require('crypto');
 const router = express.Router();
 const { db } = require('../config/db');
 const { verifyToken, requireAdmin, requireAdminOrPermission, requireScopedActionToken } = require('../middleware/auth');
@@ -138,6 +139,17 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
     const existing = await db.getAsync('SELECT id FROM products WHERE code = ?', [code.trim()]);
     if (existing) {
       return res.status(400).json({ success: false, message: 'كود المنتج مسجل مسبقاً' });
+    }
+
+    const cleanBarcode = barcode ? String(barcode).trim() : null;
+    if (cleanBarcode) {
+      const dupBarcode = await db.getAsync('SELECT id, name FROM products WHERE barcode = ?', [cleanBarcode]);
+      if (dupBarcode) {
+        return res.status(400).json({
+          success: false,
+          message: `الباركود (${cleanBarcode}) مستخدم بالفعل للصنف (${dupBarcode.name})`
+        });
+      }
     }
 
     const retailPrice = Number(unit_price);
@@ -302,6 +314,17 @@ router.put('/:id', verifyToken, requireProductsManage, requireProductAction, asy
             return res.status(400).json({ success: false, message: 'كمية مكونات الباقة يجب أن تكون عدداً صحيحاً موجباً' });
           }
         }
+      }
+    }
+
+    const cleanBarcode = barcode ? String(barcode).trim() : null;
+    if (cleanBarcode && cleanBarcode !== existing.barcode) {
+      const dupBarcode = await db.getAsync('SELECT id, name FROM products WHERE barcode = ? AND id != ?', [cleanBarcode, productId]);
+      if (dupBarcode) {
+        return res.status(400).json({
+          success: false,
+          message: `الباركود (${cleanBarcode}) مستخدم بالفعل للصنف (${dupBarcode.name})`
+        });
       }
     }
 
@@ -898,27 +921,45 @@ function computeEAN13(base12) {
   return `${base12}${check}`;
 }
 
-async function getNextUniqueBarcode() {
-  for (let attempt = 0; attempt < 50; attempt++) {
-    // Prefix 200 (internal store) + 9 random digits
-    const randPart = Math.floor(100000000 + Math.random() * 900000000).toString();
+async function getNextUniqueBarcode(excludeSet = new Set(), executor = db) {
+  for (let attempt = 0; attempt < 80; attempt++) {
+    // Prefix 200 (internal store) + 9 cryptographically random digits
+    const randPart = crypto.randomInt(100000000, 1000000000).toString();
     const candidate12 = `200${randPart}`;
     const candidate13 = computeEAN13(candidate12);
 
-    const exists = await db.getAsync('SELECT id FROM products WHERE barcode = ?', [candidate13]);
+    if (excludeSet.has(candidate13)) continue;
+    const exists = await executor.getAsync('SELECT id FROM products WHERE barcode = ?', [candidate13]);
     if (!exists) {
+      excludeSet.add(candidate13);
       return candidate13;
     }
   }
-  // Fallback to timestamp based
-  const ts = Date.now().toString().slice(-9);
-  return computeEAN13(`200${ts}`);
+  // Collision-safe fallback
+  for (let i = 0; i < 20; i++) {
+    const ts = `${Date.now()}${crypto.randomInt(100, 999)}`.slice(-9);
+    const candidate13 = computeEAN13(`200${ts}`);
+    if (!excludeSet.has(candidate13)) {
+      const exists = await executor.getAsync('SELECT id FROM products WHERE barcode = ?', [candidate13]);
+      if (!exists) {
+        excludeSet.add(candidate13);
+        return candidate13;
+      }
+    }
+  }
+  throw new Error('تعذر توليد باركود فريد، يرجى المحاولة مرة أخرى');
 }
 
-// GET /api/products/generate-barcode - Generate a guaranteed unique 13-digit barcode
+// GET /api/products/generate-barcode - Generate a guaranteed unique 13-digit barcode (uncached)
 router.get('/generate-barcode', verifyToken, async (req, res) => {
   try {
-    const barcode = await getNextUniqueBarcode();
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.set('Pragma', 'no-cache');
+    const rawExclude = req.query.exclude ? String(req.query.exclude) : '';
+    const excludeSet = new Set(
+      rawExclude.split(',').map(s => s.trim()).filter(Boolean)
+    );
+    const barcode = await getNextUniqueBarcode(excludeSet, db);
     res.json({ success: true, barcode });
   } catch (err) {
     console.error('Barcode generation error:', err);
@@ -926,28 +967,82 @@ router.get('/generate-barcode', verifyToken, async (req, res) => {
   }
 });
 
-// POST /api/products/batch-generate-barcodes - Auto-generate barcodes for all products missing one
-router.post('/batch-generate-barcodes', verifyToken, requireAdmin, async (req, res) => {
+// POST /api/products/batch-generate-barcodes - Generate unique barcodes for missing/duplicated or all products/services/bundles
+router.post('/batch-generate-barcodes', verifyToken, requireAdminOrPermission('products', 'barcode-print'), async (req, res) => {
   try {
-    const missing = await db.allAsync(
-      "SELECT id, name, code FROM products WHERE barcode IS NULL OR TRIM(barcode) = ''"
-    );
+    const body = req.body || {};
+    const regenerateAll = body.mode === 'all' || body.overwrite_all === true;
 
-    if (!missing || missing.length === 0) {
-      return res.json({ success: true, message: 'جميع المنتجات تملك باركود بالفعل', count: 0 });
+    const resultSummary = await db.runInTransaction(async (tx) => {
+      const allProducts = await tx.allAsync(
+        'SELECT id, name, code, item_type, barcode FROM products ORDER BY id ASC'
+      );
+
+      if (!allProducts || allProducts.length === 0) {
+        return { updatedCount: 0, totalCount: 0, missingCount: 0, deduplicatedCount: 0 };
+      }
+
+      const usedSet = new Set();
+      const targets = [];
+      let missingCount = 0;
+      let deduplicatedCount = 0;
+
+      if (regenerateAll) {
+        for (const prod of allProducts) {
+          if (prod.barcode && String(prod.barcode).trim()) {
+            usedSet.add(String(prod.barcode).trim());
+          }
+          targets.push(prod);
+        }
+      } else {
+        for (const prod of allProducts) {
+          const clean = prod.barcode ? String(prod.barcode).trim() : '';
+          if (!clean) {
+            missingCount++;
+            targets.push(prod);
+          } else if (usedSet.has(clean)) {
+            // Repair previously duplicated barcode so every item has a distinct barcode
+            deduplicatedCount++;
+            targets.push(prod);
+          } else {
+            usedSet.add(clean);
+          }
+        }
+      }
+
+      let updatedCount = 0;
+      for (const prod of targets) {
+        const nextBarcode = await getNextUniqueBarcode(usedSet, tx);
+        await tx.runAsync('UPDATE products SET barcode = ? WHERE id = ?', [nextBarcode, prod.id]);
+        updatedCount++;
+      }
+
+      return {
+        updatedCount,
+        totalCount: allProducts.length,
+        missingCount,
+        deduplicatedCount
+      };
+    });
+
+    if (resultSummary.updatedCount === 0) {
+      return res.json({
+        success: true,
+        message: 'جميع المنتجات والخدمات والسلات تملك باركودات فريدة بالفعل',
+        count: 0,
+        ...resultSummary
+      });
     }
 
-    let updatedCount = 0;
-    for (const prod of missing) {
-      const barcode = await getNextUniqueBarcode();
-      await db.runAsync('UPDATE products SET barcode = ? WHERE id = ?', [barcode, prod.id]);
-      updatedCount++;
-    }
+    const msg = regenerateAll
+      ? `تم توليد باركود جديد ومختلف لجميع الأصناف والخدمات والسلات (${resultSummary.updatedCount} صنف) بنجاح`
+      : `تم توليد باركود فريد لـ ${resultSummary.updatedCount} صنف${resultSummary.deduplicatedCount > 0 ? ` (منها ${resultSummary.deduplicatedCount} معالجة تكرار)` : ''}`;
 
     res.json({
       success: true,
-      message: `تم توليد وتعيين باركود بنجاح لـ ${updatedCount} صنف`,
-      count: updatedCount
+      message: msg,
+      count: resultSummary.updatedCount,
+      ...resultSummary
     });
   } catch (err) {
     console.error('Batch barcode generation error:', err);

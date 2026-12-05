@@ -43,6 +43,9 @@ export default function ProductsPage() {
   const [isDiscountModalOpen, setIsDiscountModalOpen] = useState(false);
   const [isBulkPriceModalOpen, setIsBulkPriceModalOpen] = useState(false);
   const [isPriceHistoryModalOpen, setIsPriceHistoryModalOpen] = useState(false);
+  const [isBatchBarcodeModalOpen, setIsBatchBarcodeModalOpen] = useState(false);
+  const [batchBarcodeSubmitting, setBatchBarcodeSubmitting] = useState(false);
+  const [batchBarcodeStatus, setBatchBarcodeStatus] = useState(null);
 
   // Multi-Warehouse Transfer & Adjustment Modal State
   const [stockModalMode, setStockModalMode] = useState('transfer'); // 'transfer' | 'adjust'
@@ -117,14 +120,56 @@ export default function ProductsPage() {
   const handleAutoGenerateBarcode = async () => {
     try {
       setIsGeneratingBarcode(true);
-      const res = await api.generateBarcode();
+      setError('');
+      const res = await api.generateBarcode(formData.barcode || '');
       if (res.success && res.barcode) {
         setFormData(prev => ({ ...prev, barcode: res.barcode }));
+      } else {
+        setError(res.message || 'تعذر توليد باركود تلقائي');
       }
     } catch (e) {
       console.error('Error generating barcode:', e);
+      setError(e.message || 'فشل في الاتصال بالسيرفر لتوليد الباركود');
     } finally {
       setIsGeneratingBarcode(false);
+    }
+  };
+
+  const barcodeStats = useMemo(() => {
+    let missing = 0;
+    let duplicates = 0;
+    const seen = new Set();
+    for (const p of products) {
+      const clean = p.barcode ? String(p.barcode).trim() : '';
+      if (!clean) {
+        missing++;
+      } else if (seen.has(clean)) {
+        duplicates++;
+      } else {
+        seen.add(clean);
+      }
+    }
+    return { total: products.length, missing, duplicates, needsFix: missing + duplicates };
+  }, [products]);
+
+  const handleBatchGenerateAllBarcodes = async (mode = 'missing_and_duplicates') => {
+    try {
+      setBatchBarcodeSubmitting(true);
+      setBatchBarcodeStatus(null);
+      const res = await api.batchGenerateBarcodes({
+        mode,
+        overwrite_all: mode === 'all'
+      });
+      if (res.success) {
+        setBatchBarcodeStatus({ type: 'success', text: res.message });
+        await loadData();
+      } else {
+        setBatchBarcodeStatus({ type: 'error', text: res.message || 'فشل التوليد الجماعي للباركود' });
+      }
+    } catch (err) {
+      setBatchBarcodeStatus({ type: 'error', text: err.message || 'تعذر توليد الباركودات تلقائياً' });
+    } finally {
+      setBatchBarcodeSubmitting(false);
     }
   };
 
@@ -982,6 +1027,23 @@ export default function ProductsPage() {
           >
             <FolderTree className="w-4 h-4 text-indigo-600" />
             <span>إدارة الأقسام والفئات 📁</span>
+          </button>
+
+          <button
+            onClick={() => {
+              setBatchBarcodeStatus(null);
+              setIsBatchBarcodeModalOpen(true);
+            }}
+            className="flex-1 sm:flex-none px-3.5 py-2.5 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 rounded-2xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-xs"
+            title="توليد باركود تلقائي ومختلف لكل المنتجات والخدمات والسلات دفعة واحدة"
+          >
+            <Barcode className="w-4 h-4 text-amber-600" />
+            <span>توليد باركود تلقائي 🏷️</span>
+            {barcodeStats.needsFix > 0 && (
+              <span className="bg-amber-600 text-white text-[10px] px-1.5 py-0.2 rounded-full">
+                {barcodeStats.needsFix}
+              </span>
+            )}
           </button>
 
           <button
@@ -3104,6 +3166,91 @@ export default function ProductsPage() {
           loadData();
         }}
       />
+
+      {/* Batch Unique Barcode Generator Modal */}
+      <Modal
+        isOpen={isBatchBarcodeModalOpen}
+        onClose={() => !batchBarcodeSubmitting && setIsBatchBarcodeModalOpen(false)}
+        title="🏷️ توليد باركود تلقائي دفعة واحدة"
+        maxWidth="max-w-lg"
+      >
+        <div className="space-y-4 text-xs text-slate-700">
+          <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-2xl space-y-1.5">
+            <div className="font-bold text-amber-950 flex items-center gap-1.5 text-sm">
+              <Barcode className="w-4 h-4 text-amber-600" />
+              <span>ضمان باركود فريد ومختلف لكل منتج وخدمة وسلة</span>
+            </div>
+            <p className="text-[11px] text-amber-900 leading-relaxed">
+              يقوم النظام بتوليد أرقام باركود قياسية (EAN-13) مع التحقق الفوري من عدم تشابه أي باركود مع أي منتج أو خدمة صيانة أو سلة أخرى.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2.5 text-center">
+            <div className="p-3 bg-slate-50 border border-slate-200 rounded-2xl">
+              <div className="text-[11px] text-slate-500 font-bold">إجمالي الأصناف</div>
+              <div className="text-lg font-black text-slate-900 mt-0.5">{barcodeStats.total}</div>
+            </div>
+            <div className="p-3 bg-rose-50 border border-rose-200 rounded-2xl">
+              <div className="text-[11px] text-rose-700 font-bold">بدون باركود</div>
+              <div className="text-lg font-black text-rose-700 mt-0.5">{barcodeStats.missing}</div>
+            </div>
+            <div className="p-3 bg-amber-50 border border-amber-200 rounded-2xl">
+              <div className="text-[11px] text-amber-800 font-bold">باركود مكرر</div>
+              <div className="text-lg font-black text-amber-800 mt-0.5">{barcodeStats.duplicates}</div>
+            </div>
+          </div>
+
+          {batchBarcodeStatus && (
+            <div className={`p-3 rounded-xl border font-bold flex items-center gap-2 ${
+              batchBarcodeStatus.type === 'success'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                : 'bg-rose-50 border-rose-200 text-rose-700'
+            }`}>
+              {batchBarcodeStatus.type === 'success'
+                ? <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                : <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />}
+              <span>{batchBarcodeStatus.text}</span>
+            </div>
+          )}
+
+          <div className="space-y-2.5 pt-1">
+            <button
+              type="button"
+              disabled={batchBarcodeSubmitting || barcodeStats.total === 0}
+              onClick={() => handleBatchGenerateAllBarcodes('missing_and_duplicates')}
+              className="w-full p-3 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-2xl font-bold flex items-center justify-center gap-2 transition-all cursor-pointer shadow-sm"
+            >
+              <Sparkles className={`w-4 h-4 ${batchBarcodeSubmitting ? 'animate-spin' : ''}`} />
+              <span>
+                {batchBarcodeSubmitting
+                  ? 'جاري توليد الباركودات...'
+                  : `توليد للناقص وإصلاح المكرر فقط (${barcodeStats.needsFix})`}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={batchBarcodeSubmitting || barcodeStats.total === 0}
+              onClick={() => handleBatchGenerateAllBarcodes('all')}
+              className="w-full p-3 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white rounded-2xl font-bold flex items-center justify-center gap-2 transition-all cursor-pointer shadow-sm"
+            >
+              <Barcode className="w-4 h-4" />
+              <span>إعادة توليد باركود جديد ومختلف للجميع دفعة واحدة ({barcodeStats.total})</span>
+            </button>
+          </div>
+
+          <div className="flex justify-end pt-2 border-t border-slate-100">
+            <button
+              type="button"
+              disabled={batchBarcodeSubmitting}
+              onClick={() => setIsBatchBarcodeModalOpen(false)}
+              className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-bold cursor-pointer"
+            >
+              إغلاق
+            </button>
+          </div>
+        </div>
+      </Modal>
 
     </div>
   );

@@ -864,9 +864,19 @@ export const api = {
   }),
 
   // Barcode Generation & Batch Processing
-  generateBarcode: () => apiFetch('/api/products/generate-barcode'),
-  batchGenerateBarcodes: () => apiFetch('/api/products/batch-generate-barcodes', {
-    method: 'POST'
+  generateBarcode: (exclude = '') => {
+    const qs = new URLSearchParams({ t: String(Date.now()) });
+    if (exclude && String(exclude).trim()) {
+      qs.set('exclude', String(exclude).trim());
+    }
+    return apiFetch(`/api/products/generate-barcode?${qs.toString()}`, {
+      noCache: true,
+      cacheTtl: 0
+    });
+  },
+  batchGenerateBarcodes: (options = {}) => apiFetch('/api/products/batch-generate-barcodes', {
+    method: 'POST',
+    body: JSON.stringify(options)
   }),
 
   // Customer Offers & Quotations (عروض الأسعار والعملاء)
