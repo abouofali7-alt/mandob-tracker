@@ -173,20 +173,43 @@ router.get('/', verifyToken, requireProductsRead, async (req, res) => {
   }
 });
 
+async function computeBundleTotalsFromDb(bundleItems = [], installationFee = 0) {
+  let retailSum = 0;
+  let wholesaleSum = 0;
+  for (const bi of bundleItems || []) {
+    if (!bi || !bi.product_id) continue;
+    const p = await db.getAsync('SELECT unit_price, wholesale_price FROM products WHERE id = ?', [Number(bi.product_id)]);
+    if (!p) continue;
+    const q = Math.max(1, Number(bi.quantity) || 1);
+    const rPrice = Number(p.unit_price || 0);
+    const wPrice = (p.wholesale_price !== null && p.wholesale_price !== undefined && Number(p.wholesale_price) > 0)
+      ? Number(p.wholesale_price)
+      : rPrice;
+    retailSum += q * rPrice;
+    wholesaleSum += q * wPrice;
+  }
+  const cleanFee = Math.max(0, Number(installationFee || 0) || 0);
+  return {
+    totalRetail: Math.round((retailSum + cleanFee) * 100) / 100,
+    totalWholesale: Math.round((wholesaleSum + cleanFee) * 100) / 100
+  };
+}
+
 // POST /api/products (Admin only)
 router.post('/', verifyToken, requireAdmin, async (req, res) => {
   const { 
-    code, name, category, department = '', subcategory = '', unit, unit_price, wholesale_price, stock_quantity, 
+    code, name, category, department = '', subcategory = '', unit, unit_price, wholesale_price, purchase_price = 0, stock_quantity, 
     item_type = 'product', barcode = '', has_serial = 0,
     discount_type = null, discount_value = 0, discount_end_date = null,
-    min_stock = 5, purchase_price = 0,
+    min_stock = 5,
     status = 'active', status_note = '',
     bundle_items = [],
     commission_type = 'percent', commission_value = 0, commission_base = 'sales',
-    installation_fee = 0, installation_rep_commission = 0, service_type = 'general'
+    installation_fee = 0, installation_rep_commission = 0, service_type = 'general',
+    auto_calculate_price = false
   } = req.body;
 
-  if (!code || !name || unit_price === undefined) {
+  if (!code || !name || (unit_price === undefined && !(item_type === 'bundle' && Array.isArray(bundle_items) && bundle_items.length > 0))) {
     return res.status(400).json({ success: false, message: 'كود المنتج والاسم وسعر البيع حقول مطلوبة' });
   }
 
@@ -207,10 +230,15 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
       }
     }
 
-    const retailPrice = Number(unit_price);
-    const resolvedWholesalePrice = wholesale_price !== undefined && wholesale_price !== null && wholesale_price !== ''
+    let retailPrice = Number(unit_price || 0);
+    let resolvedWholesalePrice = wholesale_price !== undefined && wholesale_price !== null && wholesale_price !== ''
       ? Number(wholesale_price)
       : retailPrice;
+    if (item_type === 'bundle' && Array.isArray(bundle_items) && bundle_items.length > 0 && (auto_calculate_price === true || unit_price === undefined)) {
+      const calcTotals = await computeBundleTotalsFromDb(bundle_items, installation_fee);
+      retailPrice = calcTotals.totalRetail;
+      resolvedWholesalePrice = calcTotals.totalWholesale;
+    }
     const purchaseNum = Number(purchase_price || 0);
     const stockNum = stock_quantity !== undefined && stock_quantity !== null && stock_quantity !== '' ? Number(stock_quantity) : 0;
     const discountNum = Number(discount_value || 0);
@@ -339,7 +367,8 @@ router.put('/:id', verifyToken, requireProductsManage, requireProductAction, asy
     status, status_note,
     bundle_items = [],
     commission_type, commission_value, commission_base,
-    installation_fee, installation_rep_commission, service_type
+    installation_fee, installation_rep_commission, service_type,
+    auto_calculate_price = false
   } = req.body;
   const productId = req.params.id;
 
@@ -353,10 +382,18 @@ router.put('/:id', verifyToken, requireProductsManage, requireProductAction, asy
     const resolvedSub = (subcategory || '').trim();
     const resolvedCat = (category || (resolvedSub ? (resolvedDept ? `${resolvedDept} > ${resolvedSub}` : resolvedSub) : resolvedDept)).trim();
     
-    const newRetail = Number(unit_price);
-    const newWholesale = wholesale_price !== undefined && wholesale_price !== null && wholesale_price !== ''
+    let newRetail = Number(unit_price);
+    let newWholesale = wholesale_price !== undefined && wholesale_price !== null && wholesale_price !== ''
       ? Number(wholesale_price)
       : (existing.wholesale_price || newRetail);
+    const resolvedEffInstallFee = installation_fee !== undefined && installation_fee !== null && installation_fee !== ''
+      ? Number(installation_fee)
+      : Number(existing.installation_fee || 0);
+    if ((item_type || existing.item_type) === 'bundle' && Array.isArray(bundle_items) && bundle_items.length > 0 && auto_calculate_price === true) {
+      const calcTotals = await computeBundleTotalsFromDb(bundle_items, resolvedEffInstallFee);
+      newRetail = calcTotals.totalRetail;
+      newWholesale = calcTotals.totalWholesale;
+    }
     const newPurchase = purchase_price !== undefined && purchase_price !== null && purchase_price !== ''
       ? Number(purchase_price)
       : (existing.purchase_price || 0);

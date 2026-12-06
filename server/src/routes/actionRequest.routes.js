@@ -31,6 +31,44 @@ router.post('/request', verifyToken, async (req, res) => {
     const userName = user?.name || req.user.username;
     const userRole = user?.role || req.user.role;
 
+    // Immutability Guard: Reps cannot request ANY edit to delivered/completed maintenance invoices or fees
+    if (userRole === 'rep' && action_type === 'edit') {
+      const resNameLower = String(resource_name || '').toLowerCase();
+      const targetsInvoiceOrMaint = ['invoice', 'فاتور', 'maintenance', 'صيان', 'trip', 'أمر', 'service_fee'].some(k => resNameLower.includes(k));
+      if (targetsInvoiceOrMaint && resource_id) {
+        const resIdNum = Number(resource_id);
+        let lockedMaintenance = false;
+        if (resNameLower.includes('invoice') || resNameLower.includes('فاتور')) {
+          const invRow = await db.getAsync(
+            `SELECT inv.id, inv.trip_id, t.category, t.maintenance_status, t.status as trip_status
+             FROM invoices inv
+             LEFT JOIN trips t ON t.id = inv.trip_id
+             WHERE inv.id = ?`,
+            [resIdNum]
+          );
+          if (invRow && invRow.category === 'maintenance') {
+            lockedMaintenance = true;
+          }
+        } else {
+          const tripRow = await db.getAsync(
+            `SELECT t.id, t.category, t.maintenance_status, t.status,
+                    (SELECT COUNT(*) FROM invoices WHERE trip_id = t.id) as inv_count
+             FROM trips t WHERE t.id = ?`,
+            [resIdNum]
+          );
+          if (tripRow && tripRow.category === 'maintenance' && (tripRow.maintenance_status === 'delivered' || ['confirmed', 'settled'].includes(tripRow.status) || Number(tripRow.inv_count) > 0)) {
+            lockedMaintenance = true;
+          }
+        }
+        if (lockedMaintenance) {
+          return res.status(403).json({
+            success: false,
+            message: 'محظور: لا يمكن للمندوب طلب أي تعديل على الفاتورة أو سعر الصيانة بعد إتمام العملية والتسليم للعميل'
+          });
+        }
+      }
+    }
+
     // Check if an identical request is already pending
     const existing = await db.getAsync(
       `SELECT id FROM manager_action_requests 
@@ -367,6 +405,44 @@ router.post('/audit-log', verifyToken, requireAdmin, async (req, res) => {
     const user = await db.getAsync('SELECT name, role FROM users WHERE id = ?', [req.user.id]);
     const userName = user?.name || req.user.username;
     const userRole = user?.role || req.user.role;
+
+    // Immutability Guard: Reps cannot request ANY edit to delivered/completed maintenance invoices or fees
+    if (userRole === 'rep' && action_type === 'edit') {
+      const resNameLower = String(resource_name || '').toLowerCase();
+      const targetsInvoiceOrMaint = ['invoice', 'فاتور', 'maintenance', 'صيان', 'trip', 'أمر', 'service_fee'].some(k => resNameLower.includes(k));
+      if (targetsInvoiceOrMaint && resource_id) {
+        const resIdNum = Number(resource_id);
+        let lockedMaintenance = false;
+        if (resNameLower.includes('invoice') || resNameLower.includes('فاتور')) {
+          const invRow = await db.getAsync(
+            `SELECT inv.id, inv.trip_id, t.category, t.maintenance_status, t.status as trip_status
+             FROM invoices inv
+             LEFT JOIN trips t ON t.id = inv.trip_id
+             WHERE inv.id = ?`,
+            [resIdNum]
+          );
+          if (invRow && invRow.category === 'maintenance') {
+            lockedMaintenance = true;
+          }
+        } else {
+          const tripRow = await db.getAsync(
+            `SELECT t.id, t.category, t.maintenance_status, t.status,
+                    (SELECT COUNT(*) FROM invoices WHERE trip_id = t.id) as inv_count
+             FROM trips t WHERE t.id = ?`,
+            [resIdNum]
+          );
+          if (tripRow && tripRow.category === 'maintenance' && (tripRow.maintenance_status === 'delivered' || ['confirmed', 'settled'].includes(tripRow.status) || Number(tripRow.inv_count) > 0)) {
+            lockedMaintenance = true;
+          }
+        }
+        if (lockedMaintenance) {
+          return res.status(403).json({
+            success: false,
+            message: 'محظور: لا يمكن للمندوب طلب أي تعديل على الفاتورة أو سعر الصيانة بعد إتمام العملية والتسليم للعميل'
+          });
+        }
+      }
+    }
 
     const oldStr = old_values ? (typeof old_values === 'string' ? old_values : JSON.stringify(old_values)) : null;
     const newStr = new_values ? (typeof new_values === 'string' ? new_values : JSON.stringify(new_values)) : null;

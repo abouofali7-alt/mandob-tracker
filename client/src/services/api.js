@@ -338,6 +338,22 @@ export const api = {
     method: 'POST',
     body: JSON.stringify(data || {})
   }),
+  markTripPrepared: (tripId, data) => apiFetch(`/api/trips/${tripId}/mark-prepared`, {
+    method: 'POST',
+    body: JSON.stringify(data || {})
+  }),
+  approveTripExecution: (tripId, data) => apiFetch(`/api/trips/${tripId}/approve-execution`, {
+    method: 'POST',
+    body: JSON.stringify(data || {})
+  }),
+  arriveAtCustomer: (tripId, data) => apiFetch(`/api/trips/${tripId}/arrive`, {
+    method: 'POST',
+    body: JSON.stringify(data || {})
+  }),
+  promoteTripStage: (tripId, data) => apiFetch(`/api/trips/${tripId}/promote`, {
+    method: 'POST',
+    body: JSON.stringify(data || {})
+  }),
   confirmTrip: (tripId, data) => apiFetch(`/api/trips/${tripId}/confirm`, {
     method: 'POST',
     body: JSON.stringify(data || {})

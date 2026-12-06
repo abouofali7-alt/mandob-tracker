@@ -66,6 +66,26 @@ async function validateAndPrepareRepInvoice({ reqUser, body, requireCustomerSign
   }
 
   const rawSignature = typeof body?.customer_signature === 'string' ? body.customer_signature.trim() : '';
+
+  // Enforce Customer Site Arrival before Rep can deliver / submit invoice
+  if (reqUser && reqUser.role === 'rep') {
+    const tcRow = await db.getAsync(
+      'SELECT id, arrived_at, status FROM trip_customers WHERE trip_id = ? AND customer_id = ? LIMIT 1',
+      [trip.id, Number(customer_id)]
+    );
+    if (tcRow && !tcRow.arrived_at) {
+      return {
+        earlyResponse: {
+          status: 403,
+          body: {
+            success: false,
+            requires_arrival: true,
+            message: 'لا يمكن للمندوب التعديل أو تسليم الفاتورة قبل الوصول إلى مقر العميل وتأكيد الوصول أولاً'
+          }
+        }
+      };
+    }
+  }
   if (requireCustomerSignature && !isValidRasterImageDataUrl(rawSignature, { allowEmpty: false })) {
     return {
       earlyResponse: {

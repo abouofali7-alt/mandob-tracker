@@ -46,6 +46,14 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
     return saved ? Number(saved) : null;
   });
   const [custody, setCustody] = useState([]);
+  const [stockRequests, setStockRequests] = useState([]);
+  const [catalogProducts, setCatalogProducts] = useState([]);
+  const [transferProductId, setTransferProductId] = useState('');
+  const [transferQty, setTransferQty] = useState('1');
+  const [transferNotes, setTransferNotes] = useState('');
+  const [submittingTransfer, setSubmittingTransfer] = useState(false);
+  const [markingPrepared, setMarkingPrepared] = useState(false);
+  const [confirmingArrivalId, setConfirmingArrivalId] = useState(null);
   const [assignedCustomers, setAssignedCustomers] = useState([]);
   const [loading, setLoading] = useState(true);
   const [actionMsg, setActionMsg] = useState('');
@@ -222,7 +230,15 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
         setMyTrips(res.my_trips || []);
         setTripData(res.trip);
         setCustody(res.custody || []);
+        setStockRequests(res.stock_requests || []);
         setAssignedCustomers(res.assigned_customers || []);
+        if (res.trip?.status === 'preparing' || res.trip?.status === 'ready_to_confirm') {
+          api.getCatalogProducts().then(cRes => {
+            if (cRes?.success && Array.isArray(cRes.products)) {
+              setCatalogProducts(cRes.products);
+            }
+          }).catch(() => {});
+        }
         if (res.trip?.id) {
           setSelectedTripId(res.trip.id);
           selectedTripIdRef.current = res.trip.id;
@@ -252,6 +268,87 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
     setTargetStop(null);
     setNavRouteData(null);
     await loadMyTrip(numId);
+  };
+
+  const handleSubmitVehicleTransfer = async (e) => {
+    e.preventDefault();
+    if (!tripData?.id || !tripData?.vehicle_id || !transferProductId || Number(transferQty) <= 0) {
+      alert('يرجى اختيار الصنف والكمية المطلوبة لتحويلها للعربية');
+      return;
+    }
+    setSubmittingTransfer(true);
+    try {
+      const res = await api.requestStock({
+        product_id: Number(transferProductId),
+        from_warehouse: 'main',
+        to_warehouse: 'side',
+        to_side_warehouse_id: Number(tripData.vehicle_id),
+        trip_id: Number(tripData.id),
+        quantity: Number(transferQty),
+        notes: transferNotes.trim() || `تجهيز قطع لأمر شغل #أمر-${tripData.id}`
+      });
+      if (res.success) {
+        setActionMsg('📤 تم إرسال طلب تحويل القطع من المخزن الرئيسي للعربية إلى المدير وأمين المخازن');
+        setTransferProductId('');
+        setTransferQty('1');
+        setTransferNotes('');
+        loadMyTrip(tripData.id);
+        setTimeout(() => setActionMsg(''), 5000);
+      }
+    } catch (err) {
+      alert(err.message || 'فشل في إرسال طلب تحويل المخزون للعربية');
+    } finally {
+      setSubmittingTransfer(false);
+    }
+  };
+
+  const handleMarkPrepared = async () => {
+    if (!tripData?.id) return;
+    setMarkingPrepared(true);
+    try {
+      const res = await api.markTripPrepared(tripData.id);
+      if (res.success) {
+        setActionMsg(res.message);
+        loadMyTrip(tripData.id);
+        setTimeout(() => setActionMsg(''), 5000);
+      }
+    } catch (err) {
+      alert(err.message || 'تعذر تحديث حالة التجهيز');
+    } finally {
+      setMarkingPrepared(false);
+    }
+  };
+
+  const handleConfirmArrival = async (cust) => {
+    if (!tripData?.id || !cust?.customer_id) return;
+    setConfirmingArrivalId(cust.customer_id);
+    let lat = null;
+    let lng = null;
+    if (navigator.geolocation) {
+      try {
+        const pos = await new Promise((resolve, reject) => {
+          navigator.geolocation.getCurrentPosition(resolve, reject, { timeout: 5000 });
+        });
+        lat = pos.coords.latitude;
+        lng = pos.coords.longitude;
+      } catch (_) {}
+    }
+    try {
+      const res = await api.arriveAtCustomer(tripData.id, {
+        customer_id: cust.customer_id,
+        lat,
+        lng
+      });
+      if (res.success) {
+        setActionMsg(`📍 ${res.message}`);
+        await loadMyTrip(tripData.id);
+        setTimeout(() => setActionMsg(''), 5000);
+      }
+    } catch (err) {
+      alert(err.message || 'تعذر تأكيد الوصول لمقر العميل');
+    } finally {
+      setConfirmingArrivalId(null);
+    }
   };
 
   const loadStoreSettings = async () => {
@@ -489,6 +586,12 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
     }
 
     socket.on('trip-dispatched', onTripEvent);
+    socket.on('trip-preparing', onTripEvent);
+    socket.on('trip-preparation-ready', onTripEvent);
+    socket.on('trip-execution-confirmed', onTripEvent);
+    socket.on('trip-promoted', onTripEvent);
+    socket.on('trip-customer-arrived', onTripEvent);
+    socket.on('stock-request-updated', onTripEvent);
     socket.on('trip-started', onTripEvent);
     socket.on('trip-paused', onTripEvent);
     socket.on('trip-resumed', onTripEvent);
@@ -500,6 +603,12 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
 
     return () => {
       socket.off('trip-dispatched', onTripEvent);
+      socket.off('trip-preparing', onTripEvent);
+      socket.off('trip-preparation-ready', onTripEvent);
+      socket.off('trip-execution-confirmed', onTripEvent);
+      socket.off('trip-promoted', onTripEvent);
+      socket.off('trip-customer-arrived', onTripEvent);
+      socket.off('stock-request-updated', onTripEvent);
       socket.off('trip-started', onTripEvent);
       socket.off('trip-paused', onTripEvent);
       socket.off('trip-resumed', onTripEvent);
@@ -749,9 +858,11 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
             {myTrips.map((t) => {
               const isSelected = Number(t.id) === Number(tripData?.id);
               const statusBadge =
+                t.status === 'preparing' ? { text: '📦 للتجهيز', cls: 'bg-amber-500 text-white' } :
+                t.status === 'ready_to_confirm' ? { text: '🔔 جاهز للتأكيد', cls: 'bg-indigo-500 text-white' } :
                 t.status === 'in_progress' ? { text: 'جاري الآن', cls: 'bg-emerald-500 text-white' } :
                 t.status === 'paused' ? { text: '⏸️ معلق', cls: 'bg-orange-500 text-white' } :
-                t.status === 'pending_start' ? { text: '⏳ بانتظار البدء', cls: 'bg-amber-500 text-white' } :
+                t.status === 'pending_start' ? { text: '🚀 للتنفيذ', cls: 'bg-amber-600 text-white' } :
                 t.status === 'prepared' ? { text: '✨ مجهز', cls: 'bg-purple-500 text-white' } :
                 { text: 'عودة', cls: 'bg-blue-500 text-white' };
 
@@ -825,14 +936,18 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
             }`}></span>
             <span>
               {tripData 
-                ? (tripData.status === 'prepared' 
-                    ? '✨ مجهز (بانتظار تأكيد المدير)' 
+                ? (tripData.status === 'preparing'
+                    ? '📦 قيد التجهيز'
+                    : tripData.status === 'ready_to_confirm'
+                    ? '🔔 مجهز (بانتظار تأكيد المدير)'
+                    : tripData.status === 'prepared' 
+                    ? '✨ مجهز (بانتظار التأكيد النهائي)' 
                     : tripData.status === 'confirmed' 
                     ? '✅ مؤكد ومعتمد' 
                     : tripData.status === 'paused'
                     ? '⏸️ معلق مؤقتاً حتى الإتمام'
                     : tripData.status === 'pending_start' 
-                    ? 'بانتظار خروجك وبدء الرحلة' 
+                    ? '🚀 جاهز للتنفيذ - اضغط للبدء' 
                     : (tripData.status === 'returned' ? 'في طريق العودة للمقر' : 'في الميدان - رحلة نشطة'))
                 : 'لا توجد رحلة حالياً'}
             </span>
@@ -929,6 +1044,109 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
         )}
       </div>
 
+      {/* PREPARATION WORKFLOW CARD FOR PREPARING / READY_TO_CONFIRM */}
+      {tripData && (tripData.status === 'preparing' || tripData.status === 'ready_to_confirm') && (
+        <div className="bg-white rounded-3xl border-2 border-amber-300 shadow-lg p-5 space-y-4">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h2 className="text-sm sm:text-base font-black text-slate-900 flex items-center gap-2">
+                <span>📦 تجهيز أمر الشغل #{tripData.id}</span>
+                {tripData.status === 'ready_to_confirm' && (
+                  <span className="text-[11px] bg-indigo-100 text-indigo-800 px-2 py-0.5 rounded-full font-bold">
+                    ✓ تم إشعار المدير للتأكيد
+                  </span>
+                )}
+              </h2>
+              <p className="text-xs text-slate-500 mt-1">
+                {tripData.status === 'preparing'
+                  ? 'تحقق من القطع الموجودة بالعربية، وإذا نقصت قطع أرسل طلب تحويل من المخزن الرئيسي للعربية ثم اضغط تم التجهيز.'
+                  : 'تم إرسال إشعار للمدير بأن الأمر جاهز وبانتظار تأكيد المدير لبدء التنفيذ.'}
+              </p>
+            </div>
+          </div>
+
+          {/* Request Stock Transfer from Main Warehouse to Trip Vehicle */}
+          {tripData.vehicle_id && (
+            <form onSubmit={handleSubmitVehicleTransfer} className="bg-amber-50/70 border border-amber-200 rounded-2xl p-3.5 space-y-2.5 text-xs">
+              <div className="font-bold text-amber-950 flex items-center justify-between">
+                <span>📤 طلب تحويل من المخزن الرئيسي إلى العربية ({tripData.vehicle_name || `#${tripData.vehicle_id}`})</span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <select
+                  value={transferProductId}
+                  onChange={(e) => setTransferProductId(e.target.value)}
+                  className="sm:col-span-2 p-2 bg-white border border-amber-300 rounded-xl font-bold text-slate-800"
+                >
+                  <option value="">-- اختر القطعة أو المنتج المطلوب من المخزن الرئيسي --</option>
+                  {catalogProducts.map(p => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} (متاح بالمخزن: {p.stock_quantity} {p.unit || ''})
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="number"
+                  min="1"
+                  value={transferQty}
+                  onChange={(e) => setTransferQty(e.target.value)}
+                  placeholder="الكمية"
+                  className="p-2 bg-white border border-amber-300 rounded-xl font-mono font-bold text-center"
+                />
+              </div>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="text"
+                  value={transferNotes}
+                  onChange={(e) => setTransferNotes(e.target.value)}
+                  placeholder="ملاحظات لمدير النظام / أمين المخازن (اختياري)..."
+                  className="flex-1 p-2 bg-white border border-amber-200 rounded-xl text-xs"
+                />
+                <button
+                  type="submit"
+                  disabled={submittingTransfer}
+                  className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-xl shadow-xs cursor-pointer disabled:opacity-50"
+                >
+                  {submittingTransfer ? 'جاري الإرسال...' : 'إرسال طلب التحويل للعربية 📤'}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* Linked Stock Transfer Requests Status */}
+          {stockRequests.length > 0 && (
+            <div className="space-y-1.5 text-xs">
+              <div className="font-bold text-slate-700">طلبات التحويل المرتبطة بالأمر:</div>
+              {stockRequests.map(sr => (
+                <div key={sr.id} className="flex items-center justify-between p-2.5 bg-slate-50 border border-slate-200 rounded-xl">
+                  <span className="font-bold text-slate-800">{sr.product_name} × {sr.quantity}</span>
+                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                    sr.status === 'approved'
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : sr.status === 'rejected'
+                      ? 'bg-rose-100 text-rose-800'
+                      : 'bg-amber-100 text-amber-800'
+                  }`}>
+                    {sr.status === 'approved' ? '✅ تم الصرف للعربية' : sr.status === 'rejected' ? '❌ مرفوض' : '⏳ بانتظار موافقة أمين المخازن/المدير'}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {tripData.status === 'preparing' && (
+            <button
+              type="button"
+              onClick={handleMarkPrepared}
+              disabled={markingPrepared}
+              className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-2xl text-xs shadow-md transition flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+            >
+              <CheckCircle2 className="w-4 h-4" />
+              <span>{markingPrepared ? 'جاري الإرسال...' : '✅ تم تجهيز أمر الشغل — إشعار المدير للتأكيد'}</span>
+            </button>
+          )}
+        </div>
+      )}
+
       {/* START TRIP PROMPT BANNER FOR PENDING_START */}
       {tripData && tripData.status === 'pending_start' && (
         <div className="bg-linear-to-r from-amber-500 via-orange-500 to-amber-600 text-white rounded-3xl p-5 shadow-xl space-y-3">
@@ -938,8 +1156,8 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
                 🚗
               </div>
               <div>
-                <h2 className="text-base font-bold">أمر الشغل #{tripData.id} بانتظار البدء!</h2>
-                <p className="text-amber-100 text-xs">اضغط لبدء التنفيذ على هذا الأمر (وإذا كان لديك أمر مفتوح حالياً يمكنك تعليقه أولاً أو تلقائياً)</p>
+                <h2 className="text-base font-bold">تم تأكيد أمر الشغل #{tripData.id} — يجب تنفيذه الآن!</h2>
+                <p className="text-amber-100 text-xs">اضغط لبدء الرحلة والتوجه إلى مقر العميل (لن يتم التعديل أو تسليم الفاتورة إلا بعد الوصول لمقر العميل)</p>
               </div>
             </div>
           </div>
@@ -1172,14 +1390,17 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
                   </div>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={openEditMaintenance}
-                  className="px-3 py-1.5 bg-white/10 hover:bg-white/20 text-white rounded-xl text-xs font-bold border border-white/20 flex items-center gap-1.5 cursor-pointer transition-colors"
-                >
-                  <Edit3 className="w-3.5 h-3.5 text-indigo-300" />
-                  <span>تعديل المواصفات</span>
-                </button>
+                {!(tripData.category === 'maintenance' && (tripData.maintenance_status === 'delivered' || ['confirmed', 'settled'].includes(tripData.status))) &&
+                 (assignedCustomers.length === 0 || assignedCustomers.some(c => Boolean(c.arrived_at))) && (
+                  <button
+                    type="button"
+                    onClick={openEditMaintenance}
+                    className="px-3 py-1.5 bg-white/10 hover:bg-white/20 text-white rounded-xl text-xs font-bold border border-white/20 flex items-center gap-1.5 cursor-pointer transition-colors"
+                  >
+                    <Edit3 className="w-3.5 h-3.5 text-indigo-300" />
+                    <span>تعديل المواصفات</span>
+                  </button>
+                )}
               </div>
 
               {/* Device Info Grid */}
@@ -1240,15 +1461,21 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
                   )}
                 </div>
 
-                <button
-                  type="button"
-                  onClick={openRequestFeeModal}
-                  disabled={feeStatus === 'pending'}
-                  className="px-4 py-2 bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-600 hover:to-orange-600 text-white rounded-xl text-xs font-bold shadow-md transition-all flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
-                >
-                  <Sparkles className="w-3.5 h-3.5" />
-                  <span>طلب تعديل سعر الصيانة ⚡</span>
-                </button>
+                {tripData.category !== 'maintenance' ? (
+                  <button
+                    type="button"
+                    onClick={openRequestFeeModal}
+                    disabled={feeStatus === 'pending'}
+                    className="px-4 py-2 bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-600 hover:to-orange-600 text-white rounded-xl text-xs font-bold shadow-md transition-all flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>طلب تعديل سعر الصيانة ⚡</span>
+                  </button>
+                ) : (
+                  <span className="px-3 py-1.5 bg-emerald-500/20 border border-emerald-400/30 text-emerald-200 rounded-xl text-[11px] font-bold">
+                    🔒 الأسعار محددة من الإدارة ولا تقبل التعديل
+                  </span>
+                )}
               </div>
             </div>
           )}
@@ -1359,14 +1586,32 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
                         </div>
 
                         {!isDelivered && tripData.status === 'in_progress' && (
-                          <button
-                            type="button"
-                            onClick={() => handleStartInvoiceForCustomer(c)}
-                            className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl shadow-xs transition-all flex items-center gap-1 cursor-pointer"
-                          >
-                            <ReceiptText className="w-3.5 h-3.5" />
-                            <span>تسجيل تسليم وفاتورة</span>
-                          </button>
+                          c.arrived_at ? (
+                            <div className="flex items-center gap-2">
+                              <span className="text-[10px] font-bold bg-emerald-100 text-emerald-800 px-2 py-1 rounded-lg">
+                                📍 تم الوصول
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => handleStartInvoiceForCustomer(c)}
+                                className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl shadow-xs transition-all flex items-center gap-1 cursor-pointer"
+                              >
+                                <ReceiptText className="w-3.5 h-3.5" />
+                                <span>تسجيل تسليم وفاتورة</span>
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={confirmingArrivalId === c.customer_id}
+                              onClick={() => handleConfirmArrival(c)}
+                              className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold rounded-xl shadow-xs transition-all flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                              title="تأكيد الوصول إلى مقر العميل لتفعيل التعديل وتسليم الفاتورة"
+                            >
+                              <MapPin className="w-3.5 h-3.5" />
+                              <span>{confirmingArrivalId === c.customer_id ? 'جاري التحقق من الموقع...' : '📍 تأكيد الوصول لمقر العميل'}</span>
+                            </button>
+                          )
                         )}
                       </div>
                     </div>

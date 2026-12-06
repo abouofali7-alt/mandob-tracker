@@ -103,6 +103,12 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
   const [isAddCustomerOpen, setIsAddCustomerOpen] = useState(false);
   const [barcodeTripModal, setBarcodeTripModal] = useState(null);
   const [editTripModal, setEditTripModal] = useState(null);
+  const [promoteTripModal, setPromoteTripModal] = useState(null);
+  const [promoteTargetCategory, setPromoteTargetCategory] = useState('setup');
+  const [promoteServiceFee, setPromoteServiceFee] = useState('');
+  const [promoteNotes, setPromoteNotes] = useState('');
+  const [promoteVehicleId, setPromoteVehicleId] = useState('');
+  const [submittingPromote, setSubmittingPromote] = useState(false);
 
   // Maintenance Device fields in New Work Order
   const [deviceModel, setDeviceModel] = useState('');
@@ -238,12 +244,23 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
     }
 
     socket.on('trip-dispatched', onSocketUpdate);
+    socket.on('trip-preparing', onSocketUpdate);
+    socket.on('trip-preparation-ready', (data) => {
+      if (data?.message) {
+        setAttendanceNotice(`🔔 ${data.message}`);
+        setTimeout(() => setAttendanceNotice(null), 12000);
+      }
+      loadAllData(true);
+    });
+    socket.on('trip-execution-confirmed', onSocketUpdate);
+    socket.on('trip-promoted', onSocketUpdate);
     socket.on('trip-started', onSocketUpdate);
     socket.on('trip-paused', onSocketUpdate);
     socket.on('trip-resumed', onSocketUpdate);
     socket.on('trip-prepared', onSocketUpdate);
     socket.on('trip-confirmed', onSocketUpdate);
     socket.on('trip-settled', onSocketUpdate);
+    socket.on('stock-request-updated', onSocketUpdate);
     socket.on('new-invoice', onSocketUpdate);
     socket.on('rep-returned-to-base', onSocketUpdate);
     socket.on('attendance_updated', onAttendanceChange);
@@ -251,12 +268,17 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
 
     return () => {
       socket.off('trip-dispatched', onSocketUpdate);
+      socket.off('trip-preparing', onSocketUpdate);
+      socket.off('trip-preparation-ready');
+      socket.off('trip-execution-confirmed', onSocketUpdate);
+      socket.off('trip-promoted', onSocketUpdate);
       socket.off('trip-started', onSocketUpdate);
       socket.off('trip-paused', onSocketUpdate);
       socket.off('trip-resumed', onSocketUpdate);
       socket.off('trip-prepared', onSocketUpdate);
       socket.off('trip-confirmed', onSocketUpdate);
       socket.off('trip-settled', onSocketUpdate);
+      socket.off('stock-request-updated', onSocketUpdate);
       socket.off('new-invoice', onSocketUpdate);
       socket.off('rep-returned-to-base', onSocketUpdate);
       socket.off('attendance_updated', onAttendanceChange);
@@ -581,7 +603,54 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
     }));
   };
 
-  // Manager Confirms the Prepared Order
+  // Manager confirms execution of a preparing / ready_to_confirm order -> notifies Reps to start
+  const handleApproveExecution = async (trip) => {
+    if (!window.confirm(`هل أنت متأكد من تأكيد أمر الشغل #${trip.id} وإرساله للمناديب للتنفيذ الفعلي والتوجه للعميل؟`)) return;
+    try {
+      const res = await api.approveTripExecution(trip.id);
+      if (res.success) {
+        alert(res.message);
+        loadAllData(true);
+      }
+    } catch (err) {
+      alert(err.message || 'حدث خطأ أثناء تأكيد أمر الشغل');
+    }
+  };
+
+  // Open Promote Modal (inspection -> setup, setup -> installation)
+  const handleOpenPromoteModal = (trip, targetCat) => {
+    setPromoteTripModal(trip);
+    setPromoteTargetCategory(targetCat);
+    setPromoteServiceFee('');
+    setPromoteNotes('');
+    setPromoteVehicleId(trip.vehicle_id ? String(trip.vehicle_id) : '');
+  };
+
+  const handleConfirmPromote = async (e) => {
+    e.preventDefault();
+    if (!promoteTripModal) return;
+    setSubmittingPromote(true);
+    try {
+      const res = await api.promoteTripStage(promoteTripModal.id, {
+        target_category: promoteTargetCategory,
+        service_fee: Number(promoteServiceFee || 0),
+        maintenance_notes: promoteNotes.trim(),
+        vehicle_id: promoteVehicleId ? Number(promoteVehicleId) : null,
+        initial_status: 'preparing'
+      });
+      if (res.success) {
+        alert(res.message);
+        setPromoteTripModal(null);
+        loadAllData(true);
+      }
+    } catch (err) {
+      alert(err.message || 'فشل في تحويل مرحلة أمر الشغل');
+    } finally {
+      setSubmittingPromote(false);
+    }
+  };
+
+  // Manager Confirms the Prepared Order (post-execution settlement & piece-rate payout)
   const handleConfirmTrip = async (trip) => {
     if (!window.confirm(`هل أنت متأكد من اعتماد وتأكيد أمر الشغل #${trip.id}؟\nسيتم احتساب عمولات المناديب وصرف عمولة مناديب القطعة فورياً.`)) return;
     try {
@@ -1048,8 +1117,8 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
     const hasVehicleCustody = Boolean(selectedVehicleId);
     const hasServiceDetails = Boolean(maintenanceNotes.trim()) || Number(serviceFee || 0) > 0;
 
-    if (workOrderCategory !== 'maintenance' && !hasServiceDetails && !hasPhysicalItems && !hasVehicleCustody) {
-      setPlanError('يرجى إدخال تفاصيل التنفيذ أو اختيار العربية الخارجة مع المندوب');
+    if (workOrderCategory === 'installation' && !hasServiceDetails && !hasPhysicalItems && !hasVehicleCustody) {
+      setPlanError('يرجى تحديد السلة / الأصناف المطلوب تركيبها أو تفاصيل التركيب');
       return;
     }
 
@@ -1102,7 +1171,7 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
       }));
       const itemsPayload = [...invoiceItemsPayload, ...extraItemsPayload];
 
-      const computedOrderType = workOrderCategory === 'maintenance'
+      const computedOrderType = (workOrderCategory === 'maintenance' || workOrderCategory === 'setup' || workOrderCategory === 'inspection')
         ? ((itemsPayload.length > 0 || hasVehicleCustody) ? 'both' : 'service')
         : (hasServiceDetails && itemsPayload.length > 0)
         ? 'both'
@@ -1147,7 +1216,8 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
         linked_invoice_id: linkedInvoiceDraft?._isUnsavedInvoice ? null : (linkedInvoiceDraft?.invoice_id || null),
         linked_invoice_number: linkedInvoiceDraft?._isUnsavedInvoice ? '' : (linkedInvoiceDraft?.invoice_number || ''),
         pending_invoice_payload: pendingInvoicePayload,
-        action_request_id: linkedInvoiceDraft?.action_request_id || null
+        action_request_id: linkedInvoiceDraft?.action_request_id || null,
+        initial_status: 'preparing'
       };
 
       let res = await api.dispatchTrip(dispatchBody);
@@ -1315,6 +1385,20 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
   // Helper for Status Badge
   const getStatusBadge = (status) => {
     switch (status) {
+      case 'preparing':
+        return (
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold bg-amber-100 text-amber-900 border border-amber-300">
+            <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse"></span>
+            <span>📦 قيد التجهيز عند المناديب</span>
+          </span>
+        );
+      case 'ready_to_confirm':
+        return (
+          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-black bg-indigo-100 text-indigo-900 border border-indigo-300 animate-pulse">
+            <span className="w-2 h-2 rounded-full bg-indigo-600"></span>
+            <span>🔔 تم التجهيز (بانتظار تأكيد المدير)</span>
+          </span>
+        );
       case 'in_progress':
         return (
           <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-blue-100 text-blue-800 border border-blue-200">
@@ -1597,12 +1681,14 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
           <div className="flex items-center gap-1 overflow-x-auto w-full md:w-auto pb-1 md:pb-0 scrollbar-none">
             {[
               { id: 'all', label: 'الكل' },
-              { id: 'prepared', label: '✨ مجهز (بانتظار التأكيد)' },
-              { id: 'confirmed', label: '✅ مؤكد ومعتمد' },
+              { id: 'ready_to_confirm', label: '🔔 جاهز للتأكيد' },
+              { id: 'preparing', label: '📦 قيد التجهيز' },
+              { id: 'pending_start', label: '⏳ بانتظار التنفيذ' },
               { id: 'in_progress', label: 'في الميدان' },
               { id: 'paused', label: '⏸️ معلق حتى الإتمام' },
               { id: 'returned', label: 'عاد للمقر' },
-              { id: 'pending_start', label: 'بانتظار الانطلاق' },
+              { id: 'prepared', label: '✨ مجهز نهائي' },
+              { id: 'confirmed', label: '✅ مؤكد ومعتمد' },
               { id: 'settled', label: 'مقفلة / منتهية' }
             ].map((tab) => (
               <button
@@ -1812,6 +1898,45 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
                         title="استئناف العمل على هذا الأمر المعلق"
                       >
                         <span>▶️ استئناف</span>
+                      </button>
+                    )}
+
+                    {/* Manager Execution Confirm Button (releases preparing / ready_to_confirm order to Rep execution) */}
+                    {(trip.status === 'preparing' || trip.status === 'ready_to_confirm') && (
+                      <button
+                        onClick={() => handleApproveExecution(trip)}
+                        className={`px-3.5 py-2 bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 active:scale-95 text-white text-xs font-black rounded-xl shadow-md transition-all flex items-center gap-1.5 cursor-pointer ${
+                          trip.status === 'ready_to_confirm' ? 'ring-2 ring-indigo-300 animate-pulse' : ''
+                        }`}
+                        title="تأكيد أمر الشغل وإرسال إشعار للمندوب بوجود أمر شغل يجب تنفيذه"
+                      >
+                        <CheckCircle2 className="w-4 h-4" />
+                        <span>تأكيد أمر الشغل للتنفيذ 🚀</span>
+                      </button>
+                    )}
+
+                    {/* Stage Promotion Buttons: inspection -> setup, setup -> installation */}
+                    {(['confirmed', 'settled', 'returned', 'prepared'].includes(trip.status) || trip.maintenance_status === 'delivered' || (trip.invoices || []).length > 0) &&
+                     trip.category === 'inspection' && (
+                      <button
+                        onClick={() => handleOpenPromoteModal(trip, 'setup')}
+                        className="px-3 py-2 bg-purple-600 hover:bg-purple-700 active:scale-95 text-white text-xs font-bold rounded-xl shadow-xs transition-all flex items-center gap-1.5 cursor-pointer"
+                        title="تحويل نفس أمر الشغل من معاينة إلى تجهيزات"
+                      >
+                        <Wrench className="w-3.5 h-3.5" />
+                        <span>تحويل إلى تجهيز 🛠️</span>
+                      </button>
+                    )}
+
+                    {(['confirmed', 'settled', 'returned', 'prepared'].includes(trip.status) || trip.maintenance_status === 'delivered' || (trip.invoices || []).length > 0) &&
+                     trip.category === 'setup' && (
+                      <button
+                        onClick={() => handleOpenPromoteModal(trip, 'installation')}
+                        className="px-3 py-2 bg-teal-600 hover:bg-teal-700 active:scale-95 text-white text-xs font-bold rounded-xl shadow-xs transition-all flex items-center gap-1.5 cursor-pointer"
+                        title="تحويل نفس أمر الشغل من تجهيزات إلى تركيب"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>تحويل إلى تركيب 🚀</span>
                       </button>
                     )}
 
@@ -3042,7 +3167,7 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
                   disabled={submittingPlan}
                   className="px-6 py-2.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-xl shadow-md transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                 >
-                  {submittingPlan ? 'جاري الاعتماد...' : 'اعتماد أمر الشغل وإرساله للمندوب 🚀'}
+                  {submittingPlan ? 'جاري التجهيز...' : 'تجهيز أمر الشغل وإرساله للمناديب 📦'}
                 </button>
               </div>
             </form>
@@ -3815,6 +3940,91 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
             onClose={() => setBarcodeTripModal(null)}
           />
         </ErrorBoundary>
+      )}
+
+      {/* Promote Work Order Modal (inspection -> setup, setup -> installation) */}
+      {promoteTripModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3">
+          <div className="bg-white rounded-3xl max-w-md w-full p-5 shadow-2xl border border-slate-100 space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+              <div className="flex items-center gap-2">
+                <div className="w-9 h-9 rounded-xl bg-purple-600 text-white flex items-center justify-center">
+                  <Wrench className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-slate-900 text-sm">
+                    تحويل أمر الشغل #أمر-{promoteTripModal.id} إلى {promoteTargetCategory === 'setup' ? 'تجهيزات' : 'تركيب'}
+                  </h3>
+                  <p className="text-[11px] text-slate-400">ترقية نفس أمر الشغل للمرحلة التالية وإرسال إشعار للتجهيز</p>
+                </div>
+              </div>
+              <button onClick={() => setPromoteTripModal(null)} className="p-1.5 text-slate-400 hover:text-slate-600 rounded-lg cursor-pointer">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmPromote} className="space-y-3 text-xs">
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">
+                  {promoteTargetCategory === 'setup'
+                    ? 'تكلفة / رسوم التجهيز (ج.م - اختياري)'
+                    : 'أجرة / تكلفة التركيب (ج.م - اختياري)'}
+                </label>
+                <input
+                  type="number"
+                  step="any"
+                  min="0"
+                  placeholder="0.00 (اختياري)"
+                  value={promoteServiceFee}
+                  onChange={(e) => setPromoteServiceFee(e.target.value)}
+                  className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-mono font-bold text-emerald-700"
+                />
+              </div>
+
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">العربية المرافقة (اختياري)</label>
+                <select
+                  value={promoteVehicleId}
+                  onChange={(e) => setPromoteVehicleId(e.target.value)}
+                  className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-800"
+                >
+                  <option value="">-- بدون عربية --</option>
+                  {vehicles.map(v => (
+                    <option key={v.id} value={v.id}>{v.name} {v.plate_number ? `(${v.plate_number})` : ''}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">تعليمات وملاحظات المرحلة الجديدة</label>
+                <textarea
+                  rows="3"
+                  value={promoteNotes}
+                  onChange={(e) => setPromoteNotes(e.target.value)}
+                  placeholder={promoteTargetCategory === 'setup' ? 'تفاصيل التجهيز المطلوب بناءً على المعاينة...' : 'تفاصيل التركيب والسلال المطلوبة...'}
+                  className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setPromoteTripModal(null)}
+                  className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl cursor-pointer"
+                >
+                  إلغاء
+                </button>
+                <button
+                  type="submit"
+                  disabled={submittingPromote}
+                  className="px-5 py-2 bg-purple-600 hover:bg-purple-700 text-white font-bold rounded-xl shadow-xs cursor-pointer disabled:opacity-50"
+                >
+                  {submittingPromote ? 'جاري التحويل...' : 'تأكيد التحويل والتجهيز 📦'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
       )}
 
       {/* Edit Previous Work Order Modal */}

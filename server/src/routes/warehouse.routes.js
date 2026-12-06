@@ -775,6 +775,7 @@ router.post('/request-stock', verifyToken, async (req, res) => {
     to_warehouse = 'main',
     side_warehouse_id = null,
     to_side_warehouse_id = null,
+    trip_id = null,
     quantity,
     notes
   } = req.body;
@@ -821,11 +822,19 @@ router.post('/request-stock', verifyToken, async (req, res) => {
 
     const user = await db.getAsync('SELECT name, role FROM users WHERE id = ?', [req.user.id]);
 
+    const resolvedTripId = trip_id ? Number(trip_id) : null;
+    if (resolvedTripId) {
+      const linkedTrip = await db.getAsync('SELECT id FROM trips WHERE id = ?', [resolvedTripId]);
+      if (!linkedTrip) {
+        return res.status(404).json({ success: false, message: 'أمر الشغل المرتبط غير موجود' });
+      }
+    }
+
     const result = await db.runAsync(`
       INSERT INTO stock_requests 
-      (request_number, product_id, from_warehouse, to_warehouse, side_warehouse_id, to_side_warehouse_id, quantity, notes, requested_by_user_id, status)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
-    `, [requestNumber, product_id, from_warehouse, to_warehouse, fromVId || toVId || null, toVId || null, qty, notes || '', req.user.id]);
+      (request_number, product_id, from_warehouse, to_warehouse, side_warehouse_id, to_side_warehouse_id, trip_id, quantity, notes, requested_by_user_id, status)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+    `, [requestNumber, product_id, from_warehouse, to_warehouse, fromVId || toVId || null, toVId || null, resolvedTripId, qty, notes || '', req.user.id]);
 
     const requestId = result.lastID;
 
@@ -844,6 +853,7 @@ router.post('/request-stock', verifyToken, async (req, res) => {
       to_side_vehicle_name: toVehicleObj?.name || null,
       from_vehicle_name: fromVehicleObj?.name || null,
       to_vehicle_name: toVehicleObj?.name || null,
+      trip_id: resolvedTripId,
       quantity: qty,
       notes: notes || '',
       requested_by_user_id: req.user.id,
@@ -978,6 +988,15 @@ router.post('/stock-requests/:id/respond', verifyToken, requireAdminOrPermission
           (transfer_number, product_id, from_warehouse, to_warehouse, side_warehouse_id, to_side_warehouse_id, quantity, transfer_type, notes, user_id)
           VALUES (?, ?, ?, ?, ?, ?, ?, 'stock_request_approved', ?, ?)
         `, [transferNumber, request.product_id, request.from_warehouse, request.to_warehouse, fromVId || toVId || null, toVId || null, qty, `بناءً على طلب صرف رقم ${request.request_number} - ${notes || ''}`, req.user.id]);
+
+        if (request.trip_id) {
+          await tx.runAsync(`
+            UPDATE trips
+            SET status = 'ready_to_confirm',
+                work_order_status = 'ready_to_confirm'
+            WHERE id = ? AND status = 'preparing'
+          `, [Number(request.trip_id)]);
+        }
       });
     } else {
       const rejUpd = await db.runAsync(`
@@ -1006,6 +1025,15 @@ router.post('/stock-requests/:id/respond', verifyToken, requireAdminOrPermission
         storekeeper_notes: notes || ''
       });
       target.emit('stock-request-updated', updated);
+      if (action === 'approve' && request.trip_id) {
+        io.to('role:admin').to('perm:work-plan').to('perm:active-trips').to('perm:dispatch').emit('trip-preparation-ready', {
+          tripId: Number(request.trip_id),
+          stock_request_id: Number(id),
+          product_name: product.name,
+          quantity: request.quantity,
+          message: `تمت الموافقة على تحويل (${product.name}) وتجهيز أمر الشغل #أمر-${request.trip_id} — بانتظار تأكيد المدير للبدء`
+        });
+      }
     }
 
     res.json({

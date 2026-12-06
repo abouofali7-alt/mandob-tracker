@@ -35,6 +35,20 @@ router.post('/request', verifyToken, async (req, res) => {
     const customer = await db.getAsync('SELECT name, business_name FROM customers WHERE id = ?', [targetCustomerId]);
     const rep = await db.getAsync('SELECT name, phone FROM users WHERE id = ?', [req.user.id]);
 
+    if (req.user.role === 'rep' && trip_id) {
+      const maintTrip = await db.getAsync(
+        `SELECT id, category, maintenance_status, status, (SELECT COUNT(*) FROM invoices WHERE trip_id = trips.id) as inv_count
+         FROM trips WHERE id = ?`,
+        [Number(trip_id)]
+      );
+      if (maintTrip && maintTrip.category === 'maintenance' && (maintTrip.maintenance_status === 'delivered' || ['confirmed', 'settled'].includes(maintTrip.status) || Number(maintTrip.inv_count) > 0)) {
+        return res.status(403).json({
+          success: false,
+          message: 'محظور: لا يمكن للمندوب طلب تعديل أو خصم على أمر صيانة بعد إتمام الفاتورة والتسليم للعميل'
+        });
+      }
+    }
+
     const result = await db.runAsync(`
       INSERT INTO discount_requests (
         rep_id, customer_id, trip_id, subtotal, requested_discount, status, reason

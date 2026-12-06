@@ -2,7 +2,16 @@ const express = require('express');
 const router = express.Router();
 const { db } = require('../config/db');
 const jwt = require('jsonwebtoken');
-const { verifyToken, hydrateUserFromDb, JWT_SECRET, requireAdmin } = require('../middleware/auth');
+const { verifyToken, hydrateUserFromDb, JWT_SECRET, requireAdmin, requireAdminOrPermission } = require('../middleware/auth');
+
+function calcDistanceMeters(lat1, lon1, lat2, lon2) {
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const R = 6371000;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
 const {
   getCairoTimeData,
   getShiftContext,
@@ -91,8 +100,8 @@ async function getVehicleCustodyItemsForTrip(trip) {
   return result;
 }
 
-// POST /api/trips/dispatch (Admin assigns custody and customers/orders and starts trip)
-router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
+// POST /api/trips/dispatch (Admin or authorized deputy dispatches or prepares a Work Order)
+router.post('/dispatch', verifyToken, requireAdminOrPermission('work-plan', 'dispatch'), async (req, res) => {
   const { 
     rep_id, 
     assigned_reps = [],
@@ -114,7 +123,8 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
     linked_invoice_id = null,
     linked_invoice_number = '',
     pending_invoice_payload = null,
-    action_request_id = null
+    action_request_id = null,
+    initial_status = 'pending_start'
   } = req.body;
   // items: [{ product_id, quantity }]
   // customer_ids: [1, 2, 3] (Optional or Required assigned order destinations)
@@ -315,6 +325,8 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
     const validCategory = ['maintenance', 'installation', 'setup', 'inspection'].includes(category) 
       ? category 
       : 'maintenance';
+    const resolvedInitialStatus = initial_status === 'preparing' ? 'preparing' : 'pending_start';
+    const resolvedWoStatus = initial_status === 'preparing' ? 'preparing' : 'pending';
 
     // Begin atomic transactional work-order creation (DO NOT deduct stock for converted invoices until completion)
     const { tripId } = await db.runInTransaction(async (tx) => {
@@ -330,9 +342,11 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
           maintenance_status, customer_location_id, customer_location_name, customer_location_address,
           assigned_reps_json, vehicle_id, vehicle_name, stock_source, linked_invoice_id, linked_invoice_number, pending_invoice_payload
         ) 
-        VALUES (?, 'pending_start', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
-          primaryRepId, 
+          primaryRepId,
+          resolvedInitialStatus,
+          resolvedWoStatus,
           validCategory,
           notes || '', 
           order_type, 
@@ -467,25 +481,31 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
         rep_id: primaryRepId, 
         rep_ids: repIds, 
         category: validCategory, 
-        status: 'pending_start' 
+        status: resolvedInitialStatus 
       });
 
       for (const rId of repIds) {
         io.to(`user:${rId}`).emit(`rep-notification-${rId}`, {
-          type: 'work_order_dispatched',
+          type: resolvedInitialStatus === 'preparing' ? 'work_order_preparing' : 'work_order_dispatched',
           tripId,
           category: validCategory,
-          message: `تم إسناد أمر شغل جديد لك (#${tripId})`
+          status: resolvedInitialStatus,
+          message: resolvedInitialStatus === 'preparing'
+            ? `يوجد أمر شغل جديد (#أمر-${tripId}) يجب تجهيزه الآن وتأكيد قطع العربية`
+            : `تم إسناد أمر شغل جديد لك (#${tripId})`
         });
       }
     }
 
     res.status(201).json({ 
       success: true, 
-      message: preparedInvoiceData
+      message: resolvedInitialStatus === 'preparing'
+        ? `تم إرسال أمر الشغل (#${tripId}) لمرحلة التجهيز وإشعار المناديب المختارة بتجهيزه`
+        : preparedInvoiceData
         ? `تم اعتماد أمر الشغل (#${tripId}) وربط مسودة الفاتورة (#${preparedInvoiceData.invoiceNumber}) — لن يتأثر رصيد المخزن حتى إتمام أمر الشغل`
         : 'تم تسليم العهدة واعتماد أمر الشغل وإشعار كافة المناديب بنجاح',
       tripId,
+      status: resolvedInitialStatus,
       assigned_reps_count: repList.length,
       pending_invoice_deferred: Boolean(preparedInvoiceData),
       invoice: null
@@ -520,6 +540,13 @@ router.post('/:id/start', verifyToken, async (req, res) => {
     const assignedRep = await isUserAssignedToTrip(trip, req.user.id);
     if (req.user.role !== 'admin' && !assignedRep) {
       return res.status(403).json({ success: false, message: 'غير مصرح لك ببدء هذه الرحلة' });
+    }
+
+    if (trip.status === 'preparing' || trip.status === 'ready_to_confirm') {
+      return res.status(400).json({
+        success: false,
+        message: 'لا يمكن بدء تنفيذ أمر الشغل قبل إتمام التجهيز وتأكيد المدير العام لأمر الشغل'
+      });
     }
 
     if (trip.status !== 'pending_start') {
@@ -793,8 +820,208 @@ router.post('/:id/resume', verifyToken, async (req, res) => {
   }
 });
 
-// GET /api/trips/active (Admin gets all active trips: pending_start, in_progress, returned)
-router.get('/active', verifyToken, requireAdmin, async (req, res) => {
+// POST /api/trips/:id/mark-prepared (Rep or Admin signals work order preparation is complete -> notifies Admin for confirmation)
+router.post('/:id/mark-prepared', verifyToken, async (req, res) => {
+  const tripId = req.params.id;
+  try {
+    const trip = await db.getAsync('SELECT * FROM trips WHERE id = ?', [tripId]);
+    if (!trip) {
+      return res.status(404).json({ success: false, message: 'أمر الشغل غير موجود' });
+    }
+
+    const hasOpsPerm = Array.isArray(req.user.permissions) && ['work-plan', 'dispatch', 'side-warehouse'].some(p => req.user.permissions.includes(p));
+    const assignedRep = await isUserAssignedToTrip(trip, req.user.id);
+    if (req.user.role !== 'admin' && !hasOpsPerm && !assignedRep) {
+      return res.status(403).json({ success: false, message: 'غير مصرح لك بتجهيز هذا الأمر' });
+    }
+
+    if (!['preparing', 'ready_to_confirm'].includes(trip.status)) {
+      return res.status(400).json({ success: false, message: 'أمر الشغل ليس في مرحلة التجهيز المبدئي' });
+    }
+
+    await db.runAsync(
+      `UPDATE trips SET status = 'ready_to_confirm', work_order_status = 'ready_to_confirm' WHERE id = ?`,
+      [tripId]
+    );
+
+    const io = req.app.get('io');
+    if (io) {
+      io.to('role:admin').to('perm:work-plan').to('perm:active-trips').to('perm:dispatch').emit('trip-preparation-ready', {
+        tripId: Number(tripId),
+        prepared_by: req.user.name,
+        message: `تم تجهيز أمر الشغل #أمر-${tripId} — بانتظار تأكيد المدير للبدء والتنفيذ`
+      });
+    }
+
+    res.json({
+      success: true,
+      status: 'ready_to_confirm',
+      message: `تم إشعار المدير بأن أمر الشغل #أمر-${tripId} جاهز وبانتظار التأكيد`
+    });
+  } catch (err) {
+    console.error('Error in mark-prepared:', err);
+    res.status(500).json({ success: false, message: 'خطأ في تحديث حالة تجهيز أمر الشغل' });
+  }
+});
+
+// POST /api/trips/:id/approve-execution (Manager confirms prepared order -> releases to Reps for execution!)
+router.post('/:id/approve-execution', verifyToken, requireAdmin, async (req, res) => {
+  const tripId = req.params.id;
+  try {
+    const trip = await db.getAsync('SELECT * FROM trips WHERE id = ?', [tripId]);
+    if (!trip) {
+      return res.status(404).json({ success: false, message: 'أمر الشغل غير موجود' });
+    }
+
+    if (!['preparing', 'ready_to_confirm'].includes(trip.status)) {
+      return res.status(400).json({ success: false, message: 'أمر الشغل تم تأكيده للبدء بالفعل أو ليس في مرحلة التجهيز' });
+    }
+
+    const assignedRepIds = await db.runInTransaction(async (tx) => {
+      const upd = await tx.runAsync(
+        `UPDATE trips
+         SET status = 'pending_start',
+             work_order_status = 'confirmed_dispatch',
+             dispatch_confirmed_at = CURRENT_TIMESTAMP,
+             dispatch_confirmed_by = ?
+         WHERE id = ? AND status IN ('preparing', 'ready_to_confirm')`,
+        [req.user.id, tripId]
+      );
+      if (!upd || upd.changes !== 1) {
+        const err = new Error('تعذر تأكيد أمر الشغل لتغير حالته');
+        err.status = 409;
+        throw err;
+      }
+      const repsRows = await tx.allAsync('SELECT rep_id FROM trip_reps WHERE trip_id = ?', [tripId]);
+      return [...new Set([trip.rep_id, ...repsRows.map(r => r.rep_id)].filter(Boolean))];
+    });
+
+    const io = req.app.get('io');
+    if (io) {
+      let target = io.to('role:admin').to('perm:work-plan').to('perm:active-trips').to('perm:dispatch');
+      for (const rId of assignedRepIds) {
+        target = target.to(`user:${rId}`);
+      }
+      target.emit('trip-execution-confirmed', {
+        tripId: Number(tripId),
+        confirmed_by: req.user.name,
+        status: 'pending_start'
+      });
+
+      for (const rId of assignedRepIds) {
+        io.to(`user:${rId}`).emit(`rep-notification-${rId}`, {
+          type: 'work_order_execute',
+          tripId: Number(tripId),
+          category: trip.category,
+          message: `تم تأكيد أمر الشغل #أمر-${tripId} من المدير — يوجد أمر شغل يجب تنفيذه والتوجه لمقر العميل الآن`
+        });
+      }
+    }
+
+    res.json({
+      success: true,
+      status: 'pending_start',
+      message: `تم تأكيد أمر الشغل #أمر-${tripId} وإرسال إشعار التنفيذ للمناديب بنجاح`
+    });
+  } catch (err) {
+    console.error('Error in approve-execution:', err);
+    res.status(err.status || 500).json({ success: false, message: err.message || 'فشل في تأكيد أمر الشغل' });
+  }
+});
+
+// POST /api/trips/:id/arrive (Rep confirms arrival at customer site before editing or delivering invoice)
+router.post('/:id/arrive', verifyToken, async (req, res) => {
+  const tripId = req.params.id;
+  const { customer_id, lat = null, lng = null } = req.body || {};
+
+  try {
+    const trip = await db.getAsync('SELECT * FROM trips WHERE id = ?', [tripId]);
+    if (!trip) {
+      return res.status(404).json({ success: false, message: 'أمر الشغل غير موجود' });
+    }
+
+    const assignedRep = await isUserAssignedToTrip(trip, req.user.id);
+    if (req.user.role !== 'admin' && !assignedRep) {
+      return res.status(403).json({ success: false, message: 'غير مصرح لك بتسجيل الوصول لهذا الأمر' });
+    }
+
+    if (trip.status !== 'in_progress') {
+      return res.status(400).json({ success: false, message: 'يجب بدء أمر الشغل والتوجه للعميل أولاً قبل تسجيل الوصول' });
+    }
+
+    const tcRow = customer_id
+      ? await db.getAsync(
+          `SELECT tc.*, COALESCE(cl.latitude, c.latitude) as target_lat, COALESCE(cl.longitude, c.longitude) as target_lng
+           FROM trip_customers tc
+           JOIN customers c ON c.id = tc.customer_id
+           LEFT JOIN customer_locations cl ON cl.id = tc.customer_location_id
+           WHERE tc.trip_id = ? AND tc.customer_id = ?`,
+          [tripId, Number(customer_id)]
+        )
+      : await db.getAsync(
+          `SELECT tc.*, COALESCE(cl.latitude, c.latitude) as target_lat, COALESCE(cl.longitude, c.longitude) as target_lng
+           FROM trip_customers tc
+           JOIN customers c ON c.id = tc.customer_id
+           LEFT JOIN customer_locations cl ON cl.id = tc.customer_location_id
+           WHERE tc.trip_id = ? ORDER BY tc.id ASC LIMIT 1`,
+          [tripId]
+        );
+
+    if (!tcRow) {
+      return res.status(404).json({ success: false, message: 'العميل غير مسند ضمن هذا الأمر' });
+    }
+
+    const repLat = lat !== null && lat !== undefined && !isNaN(Number(lat)) ? Number(lat) : null;
+    const repLng = lng !== null && lng !== undefined && !isNaN(Number(lng)) ? Number(lng) : null;
+    const targetLat = tcRow.target_lat !== null && tcRow.target_lat !== undefined && Number(tcRow.target_lat) !== 0 ? Number(tcRow.target_lat) : null;
+    const targetLng = tcRow.target_lng !== null && tcRow.target_lng !== undefined && Number(tcRow.target_lng) !== 0 ? Number(tcRow.target_lng) : null;
+
+    if (targetLat !== null && targetLng !== null && repLat !== null && repLng !== null) {
+      const distMeters = calcDistanceMeters(repLat, repLng, targetLat, targetLng);
+      if (distMeters > 1000) {
+        return res.status(400).json({
+          success: false,
+          too_far: true,
+          distance_meters: Math.round(distMeters),
+          message: `موقعك الحالي يبعد (${Math.round(distMeters)} متر) عن مقر العميل المسجل، يرجى الوصول لمقر العميل أولاً`
+        });
+      }
+    }
+
+    await db.runAsync(
+      `UPDATE trip_customers
+       SET arrived_at = COALESCE(arrived_at, CURRENT_TIMESTAMP),
+           arrived_lat = COALESCE(?, arrived_lat),
+           arrived_lng = COALESCE(?, arrived_lng)
+       WHERE id = ?`,
+      [repLat, repLng, tcRow.id]
+    );
+
+    const updatedTc = await db.getAsync('SELECT * FROM trip_customers WHERE id = ?', [tcRow.id]);
+
+    const io = req.app.get('io');
+    if (io) {
+      io.to('role:admin').to('perm:active-trips').to('perm:work-plan').emit('trip-customer-arrived', {
+        tripId: Number(tripId),
+        customer_id: tcRow.customer_id,
+        rep_id: req.user.id,
+        arrived_at: updatedTc.arrived_at
+      });
+    }
+
+    res.json({
+      success: true,
+      message: 'تم تأكيد الوصول إلى مقر العميل بنجاح، يمكنك الآن العمل على الفاتورة والتسليم',
+      arrived_at: updatedTc.arrived_at
+    });
+  } catch (err) {
+    console.error('Error recording customer arrival:', err);
+    res.status(500).json({ success: false, message: 'فشل في تأكيد الوصول لمقر العميل' });
+  }
+});
+
+// GET /api/trips/active (Admin or Ops deputy gets all active & preparing trips)
+router.get('/active', verifyToken, requireAdminOrPermission('work-plan', 'active-trips', 'dispatch'), async (req, res) => {
   try {
     const trips = await db.allAsync(`
       SELECT t.*, u.name as rep_name, u.username as rep_username, u.phone as rep_phone,
@@ -824,7 +1051,7 @@ router.get('/active', verifyToken, requireAdmin, async (req, res) => {
           GROUP BY COALESCE(user_id, employee_id)
         ) latest_el ON el_in.id = latest_el.max_id
       ) el ON (el.user_id = u.id OR (u.employee_id IS NOT NULL AND el.employee_id = u.employee_id))
-      WHERE t.status IN ('pending_start', 'in_progress', 'paused', 'returned', 'prepared', 'confirmed')
+      WHERE t.status IN ('preparing', 'ready_to_confirm', 'pending_start', 'in_progress', 'paused', 'returned', 'prepared', 'confirmed')
       ORDER BY COALESCE(t.start_time, t.created_at) DESC
     `);
 
@@ -851,6 +1078,14 @@ router.get('/active', verifyToken, requireAdmin, async (req, res) => {
       }
 
       trip.vehicle_items = trip.vehicle_id ? await getVehicleCustodyItemsForTrip(trip) : [];
+      trip.stock_requests = await db.allAsync(`
+        SELECT sr.*, p.name as product_name, p.code as product_code, u1.name as requester_name
+        FROM stock_requests sr
+        JOIN products p ON p.id = sr.product_id
+        LEFT JOIN users u1 ON u1.id = sr.requested_by_user_id
+        WHERE sr.trip_id = ?
+        ORDER BY sr.id DESC
+      `, [trip.id]);
 
       trip.invoices = await db.allAsync(`
         SELECT inv.*, c.name as customer_name, c.business_name
@@ -888,6 +1123,7 @@ router.get('/active', verifyToken, requireAdmin, async (req, res) => {
 
       trip.assigned_customers = await db.allAsync(`
         SELECT tc.id as trip_customer_id, tc.status as delivery_status, tc.invoice_id,
+               tc.arrived_at, tc.arrived_lat, tc.arrived_lng,
                tc.customer_location_id,
                COALESCE(tc.customer_location_name, cl.name, 'المقر الرئيسي') as customer_location_name,
                COALESCE(tc.customer_location_address, cl.address, c.address) as customer_location_address,
@@ -944,15 +1180,17 @@ router.get('/my-active', verifyToken, async (req, res) => {
         SELECT DISTINCT t2.id FROM trips t2
         LEFT JOIN trip_reps tr ON tr.trip_id = t2.id AND tr.rep_id = ?
         WHERE (t2.rep_id = ? OR tr.rep_id = ?)
-          AND t2.status IN ('pending_start', 'in_progress', 'paused', 'returned', 'prepared')
+          AND t2.status IN ('preparing', 'ready_to_confirm', 'pending_start', 'in_progress', 'paused', 'returned', 'prepared')
       )
       ORDER BY CASE t.status
         WHEN 'in_progress' THEN 1
         WHEN 'pending_start' THEN 2
-        WHEN 'paused' THEN 3
-        WHEN 'returned' THEN 4
-        WHEN 'prepared' THEN 5
-        ELSE 6
+        WHEN 'preparing' THEN 3
+        WHEN 'ready_to_confirm' THEN 4
+        WHEN 'paused' THEN 5
+        WHEN 'returned' THEN 6
+        WHEN 'prepared' THEN 7
+        ELSE 8
       END ASC, t.id DESC
     `, [req.user.id, req.user.id, req.user.id]);
 
@@ -1040,6 +1278,7 @@ router.get('/my-active', verifyToken, async (req, res) => {
     // Get assigned customers/orders for this trip (Locations sent by Admin)
     const assignedCustomers = await db.allAsync(`
       SELECT tc.id as trip_customer_id, tc.status as delivery_status, tc.invoice_id,
+             tc.arrived_at, tc.arrived_lat, tc.arrived_lng,
              tc.customer_location_id,
              COALESCE(tc.customer_location_name, cl.name, 'المقر الرئيسي') as customer_location_name,
              COALESCE(tc.customer_location_address, cl.address, c.address) as customer_location_address,
@@ -1098,11 +1337,22 @@ router.get('/my-active', verifyToken, async (req, res) => {
       ORDER BY inv.created_at DESC
     `, [trip.id]);
 
+    // Stock requests linked to this trip (for Rep & Admin visibility during preparation)
+    const tripStockRequests = await db.allAsync(`
+      SELECT sr.*, p.name as product_name, p.code as product_code, p.unit, sw2.name as to_side_vehicle_name
+      FROM stock_requests sr
+      JOIN products p ON p.id = sr.product_id
+      LEFT JOIN side_warehouses sw2 ON sw2.id = sr.to_side_warehouse_id
+      WHERE sr.trip_id = ?
+      ORDER BY sr.id DESC
+    `, [trip.id]);
+
     res.json({
       success: true,
       trip,
       my_trips: myTripsSummary,
       custody: items,
+      stock_requests: tripStockRequests,
       assigned_customers: resolvedAssignedCustomers,
       invoices
     });
@@ -1368,6 +1618,7 @@ router.get('/history', verifyToken, requireAdmin, async (req, res) => {
 
       trip.assigned_customers = await db.allAsync(`
         SELECT tc.id as trip_customer_id, tc.status as delivery_status, tc.invoice_id,
+               tc.arrived_at, tc.arrived_lat, tc.arrived_lng,
                tc.customer_location_id,
                COALESCE(tc.customer_location_name, cl.name, 'المقر الرئيسي') as customer_location_name,
                COALESCE(tc.customer_location_address, cl.address, c.address) as customer_location_address,
@@ -2097,6 +2348,32 @@ router.put('/:id/maintenance', verifyToken, async (req, res) => {
       return res.status(403).json({ success: false, message: 'غير مصرح لك بتعديل هذا الأمر' });
     }
 
+    if (req.user.role === 'rep') {
+      if (trip.category === 'maintenance') {
+        const invCheck = await db.getAsync('SELECT COUNT(*) as c FROM invoices WHERE trip_id = ?', [id]);
+        if (trip.maintenance_status === 'delivered' || ['confirmed', 'settled'].includes(trip.status) || Number(invCheck?.c || 0) > 0) {
+          return res.status(403).json({
+            success: false,
+            message: 'محظور: لا يمكن للمندوب تعديل بيانات أمر الصيانة بعد إتمام الفاتورة والتسليم للعميل'
+          });
+        }
+      }
+      if (trip.status === 'in_progress') {
+        const arrivedCustomer = await db.getAsync(
+          'SELECT 1 FROM trip_customers WHERE trip_id = ? AND arrived_at IS NOT NULL LIMIT 1',
+          [id]
+        );
+        const anyCustomers = await db.getAsync('SELECT 1 FROM trip_customers WHERE trip_id = ? LIMIT 1', [id]);
+        if (anyCustomers && !arrivedCustomer) {
+          return res.status(403).json({
+            success: false,
+            requires_arrival: true,
+            message: 'لا يمكن التعديل قبل الوصول إلى مقر العميل وتأكيد الوصول أولاً'
+          });
+        }
+      }
+    }
+
     await db.runAsync(`
       UPDATE trips
       SET device_model = ?,
@@ -2152,6 +2429,13 @@ router.post('/:id/request-fee-change', verifyToken, async (req, res) => {
     const assignedRep = await isUserAssignedToTrip(trip, req.user.id);
     if (req.user.role !== 'admin' && !hasOpsPerm && !assignedRep) {
       return res.status(403).json({ success: false, message: 'غير مصرح لك بتعديل هذا الأمر' });
+    }
+
+    if (req.user.role === 'rep' && trip.category === 'maintenance') {
+      return res.status(403).json({
+        success: false,
+        message: 'محظور: الأسعار محددة من الإدارة ولا يمكن للمندوب طلب تعديل سعر الصيانة'
+      });
     }
 
     // Get customer info
@@ -2222,6 +2506,169 @@ router.post('/:id/request-fee-change', verifyToken, async (req, res) => {
   } catch (err) {
     console.error('Error requesting fee change:', err);
     res.status(500).json({ success: false, message: 'فشل في إرسال طلب تعديل السعر' });
+  }
+});
+
+// POST /api/trips/:id/promote - Promote completed inspection -> setup, or setup -> installation on the SAME work order
+router.post('/:id/promote', verifyToken, requireAdmin, async (req, res) => {
+  const tripId = req.params.id;
+  const {
+    target_category,
+    service_fee = 0,
+    maintenance_notes = '',
+    device_model,
+    order_type,
+    vehicle_id,
+    initial_status = 'preparing'
+  } = req.body || {};
+
+  try {
+    const trip = await db.getAsync('SELECT * FROM trips WHERE id = ?', [tripId]);
+    if (!trip) {
+      return res.status(404).json({ success: false, message: 'أمر الشغل غير موجود' });
+    }
+
+    const allowedNext = trip.category === 'inspection'
+      ? 'setup'
+      : trip.category === 'setup'
+      ? 'installation'
+      : null;
+
+    if (!allowedNext || target_category !== allowedNext) {
+      return res.status(400).json({
+        success: false,
+        message: trip.category === 'inspection'
+          ? 'يمكن تحويل أمر المعاينة إلى أمر (تجهيزات) فقط، ثم بعد إتمامه يمكن تحويله إلى (تركيب)'
+          : trip.category === 'setup'
+          ? 'يمكن تحويل أمر التجهيزات إلى أمر (تركيب) فقط بعد إتمامه'
+          : 'التحويل متاح فقط من المعاينة إلى التجهيزات، ومن التجهيزات إلى التركيب'
+      });
+    }
+
+    const invCountRow = await db.getAsync('SELECT COUNT(*) as c FROM invoices WHERE trip_id = ?', [tripId]);
+    const isCurrentStageCompleted =
+      ['confirmed', 'settled', 'returned', 'prepared'].includes(trip.status) ||
+      trip.maintenance_status === 'delivered' ||
+      Number(invCountRow?.c || 0) > 0;
+
+    if (!isCurrentStageCompleted) {
+      return res.status(400).json({
+        success: false,
+        message: 'لا يمكن تحويل أمر الشغل للمرحلة التالية قبل إتمام المرحلة الحالية أولاً'
+      });
+    }
+
+    const feeNum = Math.max(0, Number(service_fee || 0) || 0);
+    const nextStatus = initial_status === 'pending_start' ? 'pending_start' : 'preparing';
+
+    let existingHistory = [];
+    try {
+      existingHistory = trip.stage_history_json ? JSON.parse(trip.stage_history_json) : [];
+      if (!Array.isArray(existingHistory)) existingHistory = [];
+    } catch (_) {
+      existingHistory = [];
+    }
+
+    existingHistory.push({
+      from_category: trip.category,
+      to_category: target_category,
+      previous_status: trip.status,
+      previous_service_fee: Number(trip.service_fee || 0),
+      previous_notes: trip.maintenance_notes || '',
+      previous_technician_notes: trip.technician_notes || '',
+      promoted_at: new Date().toISOString(),
+      promoted_by: req.user.name
+    });
+
+    let resolvedVehicleId = vehicle_id !== undefined ? (vehicle_id ? Number(vehicle_id) : null) : (trip.vehicle_id || null);
+    let resolvedVehicleName = trip.vehicle_name || '';
+    if (resolvedVehicleId) {
+      const vRow = await db.getAsync('SELECT id, name, plate_number FROM side_warehouses WHERE id = ?', [resolvedVehicleId]);
+      if (vRow) {
+        resolvedVehicleName = `${vRow.name}${vRow.plate_number ? ` (${vRow.plate_number})` : ''}`;
+      }
+    } else {
+      resolvedVehicleName = '';
+    }
+
+    const nextOrderType = order_type || (resolvedVehicleId ? 'both' : 'service');
+
+    const assignedRepIds = await db.runInTransaction(async (tx) => {
+      await tx.runAsync(`
+        UPDATE trips
+        SET category = ?,
+            order_type = ?,
+            status = ?,
+            work_order_status = ?,
+            maintenance_status = 'received',
+            service_fee = ?,
+            total_amount = ?,
+            device_model = ?,
+            maintenance_notes = ?,
+            technician_notes = '',
+            vehicle_id = ?,
+            vehicle_name = ?,
+            stage_history_json = ?,
+            end_time = NULL
+        WHERE id = ?
+      `, [
+        target_category,
+        nextOrderType,
+        nextStatus,
+        nextStatus,
+        feeNum,
+        feeNum,
+        device_model !== undefined ? String(device_model).trim() : (trip.device_model || ''),
+        maintenance_notes !== undefined ? String(maintenance_notes).trim() : (trip.maintenance_notes || ''),
+        resolvedVehicleId,
+        resolvedVehicleName,
+        JSON.stringify(existingHistory),
+        tripId
+      ]);
+
+      await tx.runAsync(
+        `UPDATE trip_customers SET status = 'pending', arrived_at = NULL, arrived_lat = NULL, arrived_lng = NULL WHERE trip_id = ?`,
+        [tripId]
+      );
+
+      const repsRows = await tx.allAsync('SELECT rep_id FROM trip_reps WHERE trip_id = ?', [tripId]);
+      const allIds = [...new Set([trip.rep_id, ...repsRows.map(r => r.rep_id)].filter(Boolean))];
+      await syncRepIsOnTrip(tx, allIds);
+      return allIds;
+    });
+
+    const stageLabel = target_category === 'setup' ? 'تجهيزات' : 'تركيب';
+    const io = req.app.get('io');
+    if (io) {
+      let target = io.to('role:admin').to('perm:work-plan').to('perm:active-trips').to('perm:dispatch');
+      for (const rId of assignedRepIds) {
+        target = target.to(`user:${rId}`);
+      }
+      target.emit('trip-promoted', {
+        tripId: Number(tripId),
+        from_category: trip.category,
+        target_category,
+        status: nextStatus
+      });
+      for (const rId of assignedRepIds) {
+        io.to(`user:${rId}`).emit(`rep-notification-${rId}`, {
+          type: 'work_order_promoted',
+          tripId: Number(tripId),
+          category: target_category,
+          message: `تمت ترقية أمر الشغل #أمر-${tripId} إلى مرحلة (${stageLabel}) — يجب تجهيزه الآن`
+        });
+      }
+    }
+
+    const updatedTrip = await db.getAsync('SELECT * FROM trips WHERE id = ?', [tripId]);
+    res.json({
+      success: true,
+      message: `تم تحويل نفس أمر الشغل (#أمر-${tripId}) إلى مرحلة (${stageLabel}) بنجاح!`,
+      trip: updatedTrip
+    });
+  } catch (err) {
+    console.error('Error promoting work order:', err);
+    res.status(500).json({ success: false, message: 'فشل في تحويل مرحلة أمر الشغل' });
   }
 });
 

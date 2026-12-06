@@ -60,6 +60,7 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
   const [hasDrawnSignature, setHasDrawnSignature] = useState(false);
   const [savingSignature, setSavingSignature] = useState(false);
   const [signatureError, setSignatureError] = useState('');
+  const [confirmingArrival, setConfirmingArrival] = useState(false);
 
   // Service Fee Change Request States
   const [feeRequestId, setFeeRequestId] = useState(null);
@@ -566,6 +567,42 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
   const finalTotalAmount = Math.max(0, subtotal - effectiveDiscount);
 
   const activeCustomer = assignedCustomers.find(c => c.customer_id === Number(selectedCustomerId));
+  const requiresArrivalFirst = Boolean(
+    activeCustomer &&
+    trip?.status === 'in_progress' &&
+    !activeCustomer.arrived_at
+  );
+
+  const handleConfirmCustomerArrival = async () => {
+    if (!trip?.id || !activeCustomer?.customer_id) return;
+    setConfirmingArrival(true);
+    setError('');
+    let lat = null;
+    let lng = null;
+    if (navigator.geolocation) {
+      try {
+        const pos = await new Promise((resolve, reject) => {
+          navigator.geolocation.getCurrentPosition(resolve, reject, { timeout: 5000 });
+        });
+        lat = pos.coords.latitude;
+        lng = pos.coords.longitude;
+      } catch (_) {}
+    }
+    try {
+      const res = await api.arriveAtCustomer(trip.id, {
+        customer_id: activeCustomer.customer_id,
+        lat,
+        lng
+      });
+      if (res.success) {
+        await loadData();
+      }
+    } catch (err) {
+      setError(err.message || 'تعذر تأكيد الوصول لمقر العميل');
+    } finally {
+      setConfirmingArrival(false);
+    }
+  };
 
   // Request Service Fee change approval from Admin
   const handleRequestFeeChange = async (e) => {
@@ -651,6 +688,11 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
     e.preventDefault();
     if (!selectedCustomerId) {
       setError('يرجى اختيار العميل المسند إليك');
+      return;
+    }
+
+    if (requiresArrivalFirst) {
+      setError('لا يمكن التعديل أو تسليم الفاتورة قبل الوصول إلى مقر العميل وتأكيد الوصول أولاً');
       return;
     }
 
@@ -1105,6 +1147,26 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
             className="px-3 py-1.5 bg-orange-600 hover:bg-orange-700 text-white rounded-xl text-xs font-bold shrink-0 cursor-pointer"
           >
             العودة لشاشة العهدة والأوامر
+          </button>
+        </div>
+      )}
+
+      {requiresArrivalFirst && (
+        <div className="p-4 bg-amber-50 border-2 border-amber-300 text-amber-950 rounded-2xl text-xs space-y-2.5 shadow-sm">
+          <div className="font-black flex items-center gap-1.5">
+            <MapPin className="w-4 h-4 text-amber-600 shrink-0" />
+            <span>لا يمكن التعديل أو تسليم الفاتورة إلا بعد الوصول إلى مقر العميل</span>
+          </div>
+          <p className="text-[11px] text-amber-800">
+            اضغط على الزر أدناه لتأكيد وصولك الفعلي إلى موقع العميل ({activeCustomer?.business_name || activeCustomer?.customer_name}) قبل العمل على الفاتورة.
+          </p>
+          <button
+            type="button"
+            disabled={confirmingArrival}
+            onClick={handleConfirmCustomerArrival}
+            className="w-full py-2.5 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-xl text-xs shadow-xs cursor-pointer disabled:opacity-50"
+          >
+            {confirmingArrival ? 'جاري تأكيد الموقع...' : '📍 تأكيد الوصول إلى مقر العميل الآن'}
           </button>
         </div>
       )}
@@ -1990,6 +2052,7 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
             type="submit"
             disabled={
               submitting ||
+              requiresArrivalFirst ||
               completionStatus === 'pending' ||
               (!hasService && totalItemsCount === 0) ||
               (hasService && totalItemsCount === 0 && currentServiceFee === 0 && !trip?.pending_invoice_payload) ||

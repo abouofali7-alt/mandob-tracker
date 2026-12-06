@@ -407,6 +407,23 @@ export default function ProductsPage() {
     resetFormForNew(true, products);
   };
 
+  // Helper: auto-calculate bundle selling prices = sum(components) + installation_fee
+  const computeBundleAutoPrices = (itemsList, installFeeValue) => {
+    const itemsRetail = (itemsList || []).reduce((acc, bi) => {
+      const prod = products.find(p => String(p.id) === String(bi.product_id)) || bi;
+      return acc + ((Number(bi.quantity) || 1) * (Number(prod.unit_price) || 0));
+    }, 0);
+    const itemsWholesale = (itemsList || []).reduce((acc, bi) => {
+      const prod = products.find(p => String(p.id) === String(bi.product_id)) || bi;
+      return acc + ((Number(bi.quantity) || 1) * (Number(prod.wholesale_price || prod.unit_price) || 0));
+    }, 0);
+    const fee = Math.max(0, Number(installFeeValue || 0) || 0);
+    return {
+      unit_price: String(Math.round((itemsRetail + fee) * 100) / 100),
+      wholesale_price: String(Math.round((itemsWholesale + fee) * 100) / 100)
+    };
+  };
+
   // Bundle Items Builder Handlers
   const handleAddProductToBundle = () => {
     if (!selectedBundleProductToAdd) return;
@@ -434,45 +451,40 @@ export default function ProductsPage() {
           quantity: Number(bundleProductAddQty || 1)
         });
       }
-      return { ...prev, bundle_items: updatedItems };
+      const autoTotals = computeBundleAutoPrices(updatedItems, prev.installation_fee);
+      return { ...prev, bundle_items: updatedItems, ...autoTotals };
     });
     setSelectedBundleProductToAdd('');
     setBundleProductAddQty(1);
   };
 
   const handleRemoveProductFromBundle = (productId) => {
-    setFormData(prev => ({
-      ...prev,
-      bundle_items: (prev.bundle_items || []).filter(bi => String(bi.product_id) !== String(productId))
-    }));
+    setFormData(prev => {
+      const updatedItems = (prev.bundle_items || []).filter(bi => String(bi.product_id) !== String(productId));
+      const autoTotals = computeBundleAutoPrices(updatedItems, prev.installation_fee);
+      return { ...prev, bundle_items: updatedItems, ...autoTotals };
+    });
   };
 
   const handleUpdateBundleItemQty = (productId, newQty) => {
     const q = Math.max(1, Number(newQty) || 1);
-    setFormData(prev => ({
-      ...prev,
-      bundle_items: (prev.bundle_items || []).map(bi => {
+    setFormData(prev => {
+      const updatedItems = (prev.bundle_items || []).map(bi => {
         if (String(bi.product_id) === String(productId)) {
           return { ...bi, quantity: q };
         }
         return bi;
-      })
-    }));
+      });
+      const autoTotals = computeBundleAutoPrices(updatedItems, prev.installation_fee);
+      return { ...prev, bundle_items: updatedItems, ...autoTotals };
+    });
   };
 
   const handleAutoPriceBundle = () => {
-    const sum = (formData.bundle_items || []).reduce((acc, bi) => {
-      const prod = products.find(p => String(p.id) === String(bi.product_id)) || bi;
-      return acc + ((Number(bi.quantity) || 1) * (Number(prod.unit_price) || 0));
-    }, 0);
-    const sumWholesale = (formData.bundle_items || []).reduce((acc, bi) => {
-      const prod = products.find(p => String(p.id) === String(bi.product_id)) || bi;
-      return acc + ((Number(bi.quantity) || 1) * (Number(prod.wholesale_price || prod.unit_price) || 0));
-    }, 0);
+    const autoTotals = computeBundleAutoPrices(formData.bundle_items, formData.installation_fee);
     setFormData(prev => ({
       ...prev,
-      unit_price: String(sum),
-      wholesale_price: String(sumWholesale)
+      ...autoTotals
     }));
   };
 
@@ -632,6 +644,7 @@ export default function ProductsPage() {
       commission_base: commBase,
       installation_fee: formData.item_type === 'bundle' ? Math.max(0, Number(formData.installation_fee || 0)) : 0,
       installation_rep_commission: formData.item_type === 'bundle' ? Math.max(0, Number(formData.installation_rep_commission || 0)) : 0,
+      auto_calculate_price: formData.item_type === 'bundle',
       service_type: formData.item_type === 'service' ? (formData.service_type || 'general') : 'general',
       price_change_reason: formData.price_change_reason || (currentProduct ? 'تعديل بيانات المنتج' : 'إضافة منتج جديد')
     };
@@ -2067,7 +2080,14 @@ export default function ProductsPage() {
                         step="any"
                         min="0"
                         value={formData.installation_fee}
-                        onChange={(e) => setFormData({ ...formData, installation_fee: e.target.value })}
+                        onChange={(e) => {
+                          const newFee = e.target.value;
+                          setFormData(prev => ({
+                            ...prev,
+                            installation_fee: newFee,
+                            ...computeBundleAutoPrices(prev.bundle_items, newFee)
+                          }));
+                        }}
                         placeholder="0.00 (مثال: 250)"
                         className="w-full p-2 pl-12 bg-white border border-emerald-300 rounded-xl font-bold font-mono text-emerald-700 text-xs outline-none focus:ring-2 focus:ring-emerald-500"
                       />
@@ -2093,7 +2113,7 @@ export default function ProductsPage() {
                   </div>
                 </div>
                 <div className="text-[10px] text-emerald-900 leading-relaxed bg-white/70 p-2 rounded-xl border border-emerald-100">
-                  💡 عند وجود قيمة تركيب في السلة واختيارها في أمر الشغل (أو تحويل الفاتورة لأمر شغل)، يختار النظام عملية <strong>«تركيب»</strong> تلقائياً، وعند إضافة المندوب تُضاف عمولة التركيب المسجلة هنا لحسابه أوتوماتيكياً.
+                  💡 تُحسب قيمة السلة تلقائياً = <strong>قيمة الأصناف المضافة + قيمة التركيب المضافة للسلة</strong>، وعند اختيارها في أمر الشغل يختار النظام عملية <strong>«تركيب»</strong> وتُضاف عمولة المندوب تلقائياً.
                 </div>
               </div>
             </div>

@@ -8,7 +8,7 @@ const bcrypt = require('bcryptjs');
 
 let db;
 
-const SCHEMA_VERSION = '2026.12.06.2';
+const SCHEMA_VERSION = '2026.12.06.3';
 
 const rawTursoUrl = process.env.TURSO_DATABASE_URL ? process.env.TURSO_DATABASE_URL.trim() : '';
 const rawTursoAuthToken = process.env.TURSO_AUTH_TOKEN ? process.env.TURSO_AUTH_TOKEN.trim() : '';
@@ -2205,6 +2205,29 @@ async function initDB() {
   } catch (e) {}
   try {
     await db.runAsync("ALTER TABLE trips ADD COLUMN pending_invoice_payload TEXT DEFAULT '';");
+  } catch (e) {}
+
+  // 12. Full Work Order Workflow: Preparation -> Confirmation -> Arrival Lock -> Stage Promotion
+  try {
+    await db.runAsync("ALTER TABLE trips ADD COLUMN stage_history_json TEXT DEFAULT '[]';");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE trips ADD COLUMN dispatch_confirmed_at DATETIME;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE trips ADD COLUMN dispatch_confirmed_by INTEGER;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE trip_customers ADD COLUMN arrived_at DATETIME;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE trip_customers ADD COLUMN arrived_lat REAL;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE trip_customers ADD COLUMN arrived_lng REAL;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE stock_requests ADD COLUMN trip_id INTEGER;");
   } catch (e) {}
 
   await db.runAsync(`
