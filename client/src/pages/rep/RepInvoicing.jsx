@@ -3,6 +3,7 @@ import { printDeviceSticker } from '../../utils/stickerPrinter';
 import { printInvoiceDocument } from '../../utils/invoicePrinter';
 import React, { useState, useEffect, useRef } from 'react';
 import { api, socket } from '../../services/api';
+import SearchableSelect from '../../components/SearchableSelect';
 import { 
   ReceiptText, Users, Plus, Minus, CheckCircle2, AlertCircle, 
   MapPin, ShoppingCart, DollarSign, ArrowLeft, Building2, Printer, 
