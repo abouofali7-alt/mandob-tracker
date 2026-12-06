@@ -130,7 +130,7 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
 
   const primaryRepId = Number(repList.find(r => r.is_primary)?.rep_id || repList[0].rep_id);
 
-  if (order_type !== 'service' && !linked_invoice_id && !pending_invoice_payload && !vehicle_id && (!items || !items.length)) {
+  if (order_type !== 'service' && category !== 'maintenance' && !linked_invoice_id && !pending_invoice_payload && !vehicle_id && (!items || !items.length)) {
     return res.status(400).json({ success: false, message: 'يرجى تحديد العربية أو تفاصيل الخدمة / الفاتورة لأمر الشغل' });
   }
 

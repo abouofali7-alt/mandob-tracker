@@ -14,6 +14,22 @@ const requireProductsManage = requireAdminOrPermission('products');
 const requireProductAction = requireScopedActionToken({ actionTypes: ['edit', 'delete'], resourceNames: ['منتج / صنف', 'product'] });
 const requireBulkPriceAction = requireScopedActionToken({ actionTypes: ['edit'], resourceNames: ['منتج / صنف', 'product'], idParam: null });
 
+// GET /api/products/services - Any authenticated user (incl. Reps) can list active services catalog
+router.get('/services', verifyToken, async (req, res) => {
+  try {
+    const services = await db.allAsync(`
+      SELECT id, code, name, unit, unit_price, wholesale_price, service_type, category, COALESCE(status, 'active') as status
+      FROM products
+      WHERE item_type = 'service' AND COALESCE(status, 'active') = 'active'
+      ORDER BY CASE service_type WHEN 'maintenance' THEN 1 WHEN 'setup' THEN 2 WHEN 'installation' THEN 3 ELSE 4 END ASC, id ASC
+    `);
+    res.json({ success: true, services });
+  } catch (err) {
+    console.error('Error in GET /api/products/services:', err);
+    res.status(500).json({ success: false, message: 'خطأ في جلب جدول الخدمات' });
+  }
+});
+
 // GET /api/products (Authorized staff roles, filtered by department & sensitive fields)
 router.get('/', verifyToken, requireProductsRead, async (req, res) => {
   try {

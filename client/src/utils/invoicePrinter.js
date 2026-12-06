@@ -186,6 +186,10 @@ export function printInvoiceDocument({
   const safeRepName = escapeHtml(invoice.rep_name || '');
   const safeFooter = escapeHtml(footerText);
   const safeNotes = escapeHtml(invoice.notes || '');
+  const safeDeviceModel = escapeHtml(invoice.device_model || '');
+  const safeSerialNumber = escapeHtml(invoice.serial_number || '');
+  const safeMaintenanceNotes = escapeHtml(invoice.maintenance_notes || invoice.technician_notes || '');
+  const hasCustomerSignature = typeof invoice.customer_signature === 'string' && invoice.customer_signature.startsWith('data:image/');
 
   const html = `
     <!DOCTYPE html>
@@ -248,6 +252,12 @@ export function printInvoiceDocument({
               <span><strong>نوع البيع:</strong> ${invoice.sale_type === 'wholesale' ? 'جملة' : 'قطاعي'}</span>
             </div>
           ` : ''}
+          ${(safeDeviceModel || safeSerialNumber) ? `
+            <div class="meta-row" style="margin-top: 2px;">
+              ${safeDeviceModel ? `<span><strong>الجهاز:</strong> ${safeDeviceModel}</span>` : ''}
+              ${safeSerialNumber ? `<span dir="ltr"><strong>S/N:</strong> ${safeSerialNumber}</span>` : ''}
+            </div>
+          ` : ''}
         </div>
 
         <table>
@@ -302,9 +312,22 @@ export function printInvoiceDocument({
           ` : ''}
         </div>
 
+        ${safeMaintenanceNotes ? `
+          <div style="font-size: 9.5px; margin-top: 6px; padding: 4px; background: #eef2ff; border: 1px solid #c7d2fe; border-radius: 4px; color: #1e1b4b;">
+            <strong>تقرير الصيانة / الفني:</strong> ${safeMaintenanceNotes}
+          </div>
+        ` : ''}
+
         ${safeNotes ? `
           <div style="font-size: 10px; margin-top: 6px; padding: 4px; background: #f8fafc; border-radius: 4px;">
             <strong>ملاحظات:</strong> ${safeNotes}
+          </div>
+        ` : ''}
+
+        ${hasCustomerSignature ? `
+          <div style="margin-top: 8px; padding-top: 6px; border-top: 1px dashed #cbd5e1; text-align: center;">
+            <div style="font-size: 9.5px; font-weight: bold; color: #334155; margin-bottom: 3px;">توقيع العميل على الاستلام:</div>
+            <img src="${escapeHtml(invoice.customer_signature)}" alt="توقيع العميل" style="max-width: 150px; max-height: 64px; object-fit: contain; border: 1px solid #cbd5e1; border-radius: 4px; padding: 2px; background: #fff;" />
           </div>
         ` : ''}
 

@@ -475,6 +475,11 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
     } else if (catId === 'maintenance' || catId === 'setup') {
       setServiceTypeFilter('matching');
       setServiceSearchQuery('');
+      if (catId === 'maintenance') {
+        setDeviceModel('');
+        setSerialNumber('');
+        setDeviceSerialHistoryInfo(null);
+      }
     }
   };
 
@@ -1043,12 +1048,7 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
     const hasVehicleCustody = Boolean(selectedVehicleId);
     const hasServiceDetails = Boolean(maintenanceNotes.trim()) || Number(serviceFee || 0) > 0;
 
-    if (workOrderCategory === 'maintenance' && !maintenanceNotes.trim() && !hasPhysicalItems && !hasVehicleCustody) {
-      setPlanError('يرجى كتابة تفاصيل الصيانة المطلوبة أو اختيار العربية المرافقة لأمر الشغل');
-      return;
-    }
-
-    if (!hasServiceDetails && !hasPhysicalItems && !hasVehicleCustody) {
+    if (workOrderCategory !== 'maintenance' && !hasServiceDetails && !hasPhysicalItems && !hasVehicleCustody) {
       setPlanError('يرجى إدخال تفاصيل التنفيذ أو اختيار العربية الخارجة مع المندوب');
       return;
     }
@@ -1102,7 +1102,9 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
       }));
       const itemsPayload = [...invoiceItemsPayload, ...extraItemsPayload];
 
-      const computedOrderType = (hasServiceDetails && itemsPayload.length > 0)
+      const computedOrderType = workOrderCategory === 'maintenance'
+        ? ((itemsPayload.length > 0 || hasVehicleCustody) ? 'both' : 'service')
+        : (hasServiceDetails && itemsPayload.length > 0)
         ? 'both'
         : itemsPayload.length > 0
         ? 'products'
@@ -1134,8 +1136,8 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
         order_type: computedOrderType,
         maintenance_notes: maintenanceNotes,
         service_fee: Number(serviceFee || 0),
-        device_model: deviceModel.trim(),
-        serial_number: serialNumber.trim(),
+        device_model: workOrderCategory === 'maintenance' ? '' : deviceModel.trim(),
+        serial_number: workOrderCategory === 'maintenance' ? '' : serialNumber.trim(),
         maintenance_status: maintenanceStatus,
         customer_location_id: locId,
         customer_location_name: locName,
@@ -2634,8 +2636,21 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
                     )
                   )}
 
-                  {/* Device & Serial Inputs (shown prominently for Maintenance & Installation) */}
-                  {(workOrderCategory === 'maintenance' || workOrderCategory === 'installation') && (
+                  {/* Field Maintenance Notice (no device model or serial upfront for external site visits) */}
+                  {workOrderCategory === 'maintenance' && (
+                    <div className="p-3 bg-indigo-50 border border-indigo-200 rounded-2xl text-xs text-indigo-900 space-y-1">
+                      <div className="font-bold flex items-center gap-1.5">
+                        <Wrench className="w-4 h-4 text-indigo-600 shrink-0" />
+                        <span>صيانة ميدانية خارجية بمقر العميل</span>
+                      </div>
+                      <p className="text-[11px] text-indigo-700 leading-relaxed">
+                        لا يتم تسجيل نوع الجهاز أو السيريال الآن. يقوم المندوب/الفني بفتح أمر الشغل عند العميل وإدخال مواصفات الجهاز وإضافة قطع الغيار من العهدة وتسعير الخدمة من جدول خدمات الصيانة، ثم يرسل لك إشعار تأكيد بالاتصال بالعميل قبل التوقيع والطباعة.
+                      </p>
+                    </div>
+                  )}
+
+                  {/* Device & Serial Inputs (shown for Installation only; Maintenance collects specs in the field) */}
+                  {workOrderCategory === 'installation' && (
                     <>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                         <div>

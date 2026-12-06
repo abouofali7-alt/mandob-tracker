@@ -3,471 +3,179 @@ const router = express.Router();
 const { db } = require('../config/db');
 const { verifyToken, requireAdminOrPermission, requireScopedActionToken } = require('../middleware/auth');
 const requireInvoiceEditAction = requireScopedActionToken({ actionTypes: ['edit'], resourceNames: ['فاتورة / حركة مالية', 'invoice'] });
-const { checkAndTriggerCustomerMilestone } = require('../utils/milestoneHelper');
-const { getVehicleProductQty, adjustVehicleProductStock } = require('../utils/vehicleStock');
+const { isValidRasterImageDataUrl } = require('../utils/securityHelpers');
+const { validateAndPrepareRepInvoice, commitRepInvoice } = require('../utils/repInvoiceHelper');
 const {
-  calculateAndRecordEmployeeCommission,
   validateAndPrepareDirectInvoice,
   commitDirectInvoiceInTx,
   finalizeDirectInvoicePostCommit
 } = require('../utils/directInvoiceHelper');
 
-// POST /api/invoices (Rep creates an invoice)
+// POST /api/invoices (Rep creates an invoice directly)
 router.post('/', verifyToken, async (req, res) => {
-  const { customer_id, items, payment_status, notes, lat, lng, sale_type = 'retail', customer_location_id, customer_location_name, customer_location_address, trip_id } = req.body;
-  // items: [{ product_id, quantity }]
-
-  if (!customer_id) {
-    return res.status(400).json({ success: false, message: 'يرجى اختيار العميل المسند إليك' });
-  }
-
   try {
-    // 1. Get targeted or active in-progress trip for this rep (supports multi-rep & paused orders)
-    const trip = trip_id
-      ? await db.getAsync(
-          `SELECT t.* FROM trips t
-           LEFT JOIN trip_reps tr ON tr.trip_id = t.id AND tr.rep_id = ?
-           WHERE t.id = ? AND (t.rep_id = ? OR tr.rep_id = ?) AND t.status = 'in_progress'
-           LIMIT 1`,
-          [req.user.id, Number(trip_id), req.user.id, req.user.id]
-        )
-      : await db.getAsync(
-          `SELECT t.* FROM trips t
-           LEFT JOIN trip_reps tr ON tr.trip_id = t.id AND tr.rep_id = ?
-           WHERE (t.rep_id = ? OR tr.rep_id = ?) AND t.status = 'in_progress'
-           ORDER BY t.id DESC LIMIT 1`,
-          [req.user.id, req.user.id, req.user.id]
-        );
-
-    if (!trip) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'لا يمكنك إصدار فاتورة بدون وجود رحلة وعهدة نشطة جارية' 
-      });
-    }
-
-    const hasService = trip.order_type === 'service' || trip.order_type === 'both';
-    const serviceFee = hasService ? (Number(trip.service_fee) || 0) : 0;
-
-    if (!customer_id) {
-      return res.status(400).json({ success: false, message: 'يرجى اختيار العميل المسند إليك' });
-    }
-
-    if ((!items || !items.length) && !hasService) {
-      return res.status(400).json({ success: false, message: 'يرجى تحديد كميات المنتجات المباعة' });
-    }
-
-    // 2. Validate custody & fetch official fixed prices (PRICES ARE READ-ONLY & BACKEND CONTROLLED!)
-    let itemsTotal = 0;
-    let itemsDiscountSum = 0;
-    const validatedItems = [];
-
-    if (items && Array.isArray(items)) {
-      for (const item of items) {
-        const pId = Number(item.product_id);
-        const qty = Number(item.quantity);
-
-        if (!Number.isInteger(qty) || qty <= 0) {
-          return res.status(400).json({ success: false, message: 'الكمية المباعة يجب أن تكون عدداً صحيحاً أكبر من الصفر' });
-        }
-
-        // Check official product price from database (PREVENTS ANY PRICE TAMPERING!)
-        const product = await db.getAsync('SELECT id, name, unit_price, wholesale_price, has_serial FROM products WHERE id = ?', [pId]);
-        if (!product) {
-          return res.status(400).json({ success: false, message: `المنتج رقم ${pId} غير صالح` });
-        }
-
-        // Check custody remaining for this rep in this trip (manual trip_items OR assigned vehicle contents)
-        const custodyItem = await db.getAsync(
-          'SELECT quantity_given, quantity_sold, from_invoice FROM trip_items WHERE trip_id = ? AND product_id = ?',
-          [trip.id, pId]
-        );
-
-        let fromVehicleCustody = false;
-        if (custodyItem && !custodyItem.from_invoice) {
-          const remainingInCustody = custodyItem.quantity_given - custodyItem.quantity_sold;
-          if (qty > remainingInCustody) {
-            return res.status(400).json({
-              success: false,
-              message: `الكمية المطلوبة من (${product.name}) هي ${qty}، بينما المتبقي معك في العهدة هو ${remainingInCustody} فقط`
-            });
-          }
-        } else if (trip.vehicle_id) {
-          const vehQty = await getVehicleProductQty(trip.vehicle_id, pId);
-          if (vehQty <= 0) {
-            return res.status(400).json({ success: false, message: `المنتج (${product.name}) غير متوفر في عهدة العربية المسندة (${trip.vehicle_name || ''})` });
-          }
-          if (qty > vehQty) {
-            return res.status(400).json({
-              success: false,
-              message: `الكمية المطلوبة من (${product.name}) هي ${qty}، بينما المتبقي في عهدة العربية هو ${vehQty} فقط`
-            });
-          }
-          fromVehicleCustody = true;
-        } else {
-          return res.status(400).json({ success: false, message: `المنتج (${product.name}) غير موجود في عهدتك المسلمة` });
-        }
-
-        // If product has serial tracking, validate rep's custody serials (trip or vehicle)
-        let cleanSerials = null;
-        if (product.has_serial === 1) {
-          if (!item.serial_numbers || !Array.isArray(item.serial_numbers) || item.serial_numbers.length !== qty) {
-            return res.status(400).json({
-              success: false,
-              message: `يجب تحديد ${qty} أرقام تسلسلية (سيريالات) لتسليم الصنف (${product.name})`
-            });
-          }
-
-          cleanSerials = item.serial_numbers.map(s => String(s).trim());
-          const sSet = new Set();
-          for (const sn of cleanSerials) {
-            if (sSet.has(sn)) {
-              return res.status(400).json({
-                success: false,
-                message: `السيريال (${sn}) مكرر في فاتورة الصنف (${product.name})`
-              });
-            }
-            sSet.add(sn);
-
-            const serialRecord = fromVehicleCustody
-              ? await db.getAsync(
-                  "SELECT * FROM product_serials WHERE product_id = ? AND serial_number = ? AND status = 'in_stock' AND warehouse = 'side' AND (side_warehouse_id = ? OR side_warehouse_id IS NULL)",
-                  [pId, sn, trip.vehicle_id]
-                )
-              : await db.getAsync(
-                  "SELECT * FROM product_serials WHERE product_id = ? AND serial_number = ? AND used_trip_id = ? AND status = 'with_rep'",
-                  [pId, sn, trip.id]
-                );
-
-            if (!serialRecord) {
-              return res.status(400).json({
-                success: false,
-                message: `السيريال (${sn}) غير موجود في ${fromVehicleCustody ? 'عهدة العربية' : 'عهدتك الحالية'} للصنف (${product.name}) أو تم تسليمه مسبقاً`
-              });
-            }
-          }
-        }
-
-        const effectivePrice = sale_type === 'wholesale'
-          ? (product.wholesale_price && product.wholesale_price > 0 ? Number(product.wholesale_price) : Number(product.unit_price))
-          : Number(product.unit_price);
-
-        const rawPrice = qty * effectivePrice;
-        const dType = item.discount_type === 'percent' ? 'percent' : 'fixed';
-        let dAmount = 0;
-        let dPercent = 0;
-        if (dType === 'percent') {
-          dPercent = Math.max(0, Math.min(100, Number(item.discount_percent || item.discount || 0) || 0));
-          dAmount = Math.round(((rawPrice * dPercent) / 100) * 100) / 100;
-        } else {
-          dAmount = Math.max(0, Number(item.discount_amount !== undefined ? item.discount_amount : (item.discount || 0)) || 0);
-          dPercent = rawPrice > 0 ? Math.round(((dAmount / rawPrice) * 100) * 100) / 100 : 0;
-        }
-        dAmount = Math.min(rawPrice, Math.max(0, dAmount));
-        itemsDiscountSum += dAmount;
-        const itemTotal = Math.max(0, rawPrice - dAmount);
-        itemsTotal += itemTotal;
-
-        validatedItems.push({
-          product_id: pId,
-          product_name: product.name,
-          quantity: qty,
-          unit_price: effectivePrice,
-          total_price: itemTotal,
-          serial_numbers: cleanSerials,
-          discount_type: dType,
-          discount_percent: dPercent,
-          discount_amount: dAmount,
-          from_vehicle: fromVehicleCustody
-        });
-      }
-    }
-
-    if (validatedItems.length === 0 && !hasService) {
-      return res.status(400).json({ success: false, message: 'يرجى تحديد كميات صالحة للمنتجات أو إتمام الصيانة' });
-    }
-
-    // Gross subtotal = items total + maintenance service fee
-    const safeServiceFee = Math.max(0, Number(serviceFee) || 0);
-    const grossSubtotal = itemsTotal + safeServiceFee;
-
-    // 3. Handle Discount & Admin Approval Verification (covers top-level AND per-item discounts)
-    const requestedDiscount = Math.max(0, Number(req.body.discount_amount) || 0);
-    const totalRequestedDiscount = requestedDiscount + itemsDiscountSum;
-    const discountRequestId = req.body.discount_request_id ? Number(req.body.discount_request_id) : null;
-    let appliedDiscount = 0;
-    let discountNotes = '';
-    let consumeDiscountReqId = null;
-
-    if (totalRequestedDiscount > 0) {
-      if (req.user.role === 'rep') {
-        if (!discountRequestId) {
-          return res.status(400).json({ 
-            success: false, 
-            message: 'لا يمكن تطبيق خصم بدون إذن وموافقة مسبقة من الإدارة' 
-          });
-        }
-
-        const discReq = await db.getAsync(
-          `SELECT * FROM discount_requests 
-           WHERE id = ? AND rep_id = ? AND customer_id = ? AND status IN ('approved', 'modified')`,
-          [discountRequestId, req.user.id, customer_id]
-        );
-
-        if (!discReq) {
-          return res.status(400).json({ 
-            success: false, 
-            message: 'طلب الخصم غير موجود أو لم يتم اعتماده من الإدارة' 
-          });
-        }
-
-        const approvedCap = Number(discReq.approved_discount !== null ? discReq.approved_discount : discReq.requested_discount) || 0;
-        if (totalRequestedDiscount > approvedCap + 0.01) {
-          return res.status(400).json({ 
-            success: false, 
-            message: `قيمة الخصم المطلوبة (${totalRequestedDiscount} ج.م) تتجاوز الحد المعتمد من الإدارة وهو (${approvedCap} ج.م)` 
-          });
-        }
-
-        appliedDiscount = Math.min(requestedDiscount, grossSubtotal);
-        discountNotes = discReq.admin_notes || '';
-        consumeDiscountReqId = discountRequestId;
-      } else {
-        appliedDiscount = Math.min(requestedDiscount, grossSubtotal);
-      }
-    }
-
-    const netTotal = Math.max(0, grossSubtotal - appliedDiscount);
-
-    // 4. Payment calculations & method (strict bounds)
-    const paymentMethod = req.body.payment_method || 'cash';
-    const normalizedPaymentStatus = ['paid', 'partial', 'credit'].includes(payment_status || 'paid')
-      ? (payment_status || 'paid')
-      : 'paid';
-    let paidAmt = netTotal;
-    let remainingAmt = 0;
-
-    if (normalizedPaymentStatus === 'credit') {
-      paidAmt = 0;
-      remainingAmt = netTotal;
-    } else if (normalizedPaymentStatus === 'partial') {
-      paidAmt = Math.max(0, Math.min(netTotal, Number(req.body.paid_amount) || 0));
-      remainingAmt = Math.max(0, netTotal - paidAmt);
-    }
-
-    // 5. Generate unique invoice number: INV-TIMESTAMP-RANDOM
-    const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-    const rand = Math.floor(1000 + Math.random() * 9000);
-    const invoiceNumber = `INV-${dateStr}-${rand}`;
-
-    // Resolve customer location
-    let resolvedLocId = customer_location_id ? Number(customer_location_id) : null;
-    let resolvedLocName = customer_location_name || null;
-    let resolvedLocAddress = customer_location_address || null;
-
-    if (resolvedLocId) {
-      const loc = await db.getAsync('SELECT * FROM customer_locations WHERE id = ?', [resolvedLocId]);
-      if (loc) {
-        resolvedLocName = resolvedLocName || loc.name;
-        resolvedLocAddress = resolvedLocAddress || loc.address;
-      }
-    } else if (customer_id) {
-      const defLoc = await db.getAsync('SELECT * FROM customer_locations WHERE customer_id = ? AND is_default = 1', [customer_id]);
-      if (defLoc) {
-        resolvedLocId = defLoc.id;
-        resolvedLocName = defLoc.name;
-        resolvedLocAddress = defLoc.address;
-      }
-    }
-
-    // 6-9. Execute atomically in a database transaction
-    const invoiceId = await db.runInTransaction(async (tx) => {
-      if (consumeDiscountReqId) {
-        const dRes = await tx.runAsync(
-          "UPDATE discount_requests SET status = 'used' WHERE id = ? AND status IN ('approved', 'modified')",
-          [consumeDiscountReqId]
-        );
-        if ((dRes?.changes || 0) !== 1) {
-          throw new Error('تم استخدام طلب الخصم المعتمد مسبقاً');
-        }
-      }
-
-      const anyFromVehicle = validatedItems.some(v => v.from_vehicle);
-      const invoiceResult = await tx.runAsync(
-        `INSERT INTO invoices 
-         (invoice_number, trip_id, rep_id, customer_id, total_amount, subtotal, discount_amount, discount_request_id, discount_notes, payment_status, paid_amount, remaining_amount, payment_method, due_date, lat_at_sale, lng_at_sale, notes, service_fee, device_model, serial_number, maintenance_notes, sale_type, customer_location_id, customer_location_name, customer_location_address, stock_source, vehicle_id, vehicle_name)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          invoiceNumber,
-          trip.id,
-          req.user.id,
-          customer_id,
-          netTotal,
-          grossSubtotal,
-          appliedDiscount,
-          discountRequestId,
-          discountNotes,
-          normalizedPaymentStatus,
-          paidAmt,
-          remainingAmt,
-          paymentMethod,
-          req.body.due_date || null,
-          lat ? Number(lat) : null,
-          lng ? Number(lng) : null,
-          notes || '',
-          safeServiceFee,
-          trip.device_model || '',
-          trip.serial_number || '',
-          trip.technician_notes || trip.maintenance_notes || '',
-          sale_type || 'retail',
-          resolvedLocId,
-          resolvedLocName,
-          resolvedLocAddress,
-          anyFromVehicle ? 'vehicle' : 'main',
-          anyFromVehicle ? trip.vehicle_id : null,
-          anyFromVehicle ? (trip.vehicle_name || '') : ''
-        ]
-      );
-
-      const newInvoiceId = invoiceResult.lastID;
-
-      if (remainingAmt > 0) {
-        await tx.runAsync(
-          'UPDATE customers SET balance = balance + ? WHERE id = ?',
-          [remainingAmt, customer_id]
-        );
-      }
-
-      if (hasService) {
-        await tx.runAsync(
-          "UPDATE trips SET maintenance_status = 'delivered' WHERE id = ?",
-          [trip.id]
-        );
-      }
-
-      for (const vItem of validatedItems) {
-        const serialsJson = (vItem.serial_numbers && vItem.serial_numbers.length > 0)
-          ? JSON.stringify(vItem.serial_numbers)
-          : null;
-
-        await tx.runAsync(
-          `INSERT INTO invoice_items (invoice_id, product_id, quantity, unit_price, total_price, serial_numbers, discount_type, discount_percent, discount_amount)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [newInvoiceId, vItem.product_id, vItem.quantity, vItem.unit_price, vItem.total_price, serialsJson, vItem.discount_type || 'fixed', vItem.discount_percent || 0, vItem.discount_amount || 0]
-        );
-
-        if (vItem.serial_numbers && vItem.serial_numbers.length > 0) {
-          for (const sNum of vItem.serial_numbers) {
-            const sUpd = vItem.from_vehicle
-              ? await tx.runAsync(
-                  `UPDATE product_serials
-                   SET status = 'sold', sold_invoice_id = ?, used_trip_id = ?, notes = COALESCE(notes || ' ', '') || ?
-                   WHERE serial_number = ? AND product_id = ? AND status = 'in_stock' AND warehouse = 'side' AND (side_warehouse_id = ? OR side_warehouse_id IS NULL)`,
-                  [newInvoiceId, trip.id, `تم البيع بفاتورة ${invoiceNumber}`, sNum.trim(), vItem.product_id, trip.vehicle_id]
-                )
-              : await tx.runAsync(
-                  `UPDATE product_serials 
-                   SET status = 'sold', sold_invoice_id = ?, notes = COALESCE(notes || ' ', '') || ?
-                   WHERE serial_number = ? AND product_id = ? AND status = 'with_rep' AND used_trip_id = ?`,
-                  [newInvoiceId, `تم البيع بفاتورة ${invoiceNumber}`, sNum.trim(), vItem.product_id, trip.id]
-                );
-            if ((sUpd?.changes || 0) !== 1) {
-              throw new Error(`عفواً، السيريال (${sNum}) لم يعد متاحاً بعهدة هذه الرحلة`);
-            }
-          }
-        }
-
-        if (vItem.from_vehicle) {
-          await adjustVehicleProductStock(trip.vehicle_id, vItem.product_id, -vItem.quantity, tx);
-        } else {
-          const custodyUpd = await tx.runAsync(
-            `UPDATE trip_items 
-             SET quantity_sold = quantity_sold + ? 
-             WHERE trip_id = ? AND product_id = ? AND (quantity_given - quantity_sold) >= ?`,
-            [vItem.quantity, trip.id, vItem.product_id, vItem.quantity]
-          );
-          if ((custodyUpd?.changes || 0) !== 1) {
-            throw new Error(`عفواً، الكمية المتبقية في العهدة للصنف "${vItem.product_name}" غير كافية لإتمام الفاتورة`);
-          }
-        }
-      }
-
-      await tx.runAsync(
-        `UPDATE trips SET total_sales_amount = total_sales_amount + ? WHERE id = ?`,
-        [netTotal, trip.id]
-      );
-
-      await tx.runAsync(
-        `UPDATE trip_customers 
-         SET status = 'delivered', invoice_id = ?
-         WHERE trip_id = ? AND customer_id = ?`,
-        [newInvoiceId, trip.id, customer_id]
-      );
-
-      return newInvoiceId;
+    const { earlyResponse, prepared } = await validateAndPrepareRepInvoice({
+      reqUser: req.user,
+      body: req.body
     });
 
-    // 10. Fetch full invoice details for response & real-time socket emit to admin
-    const customer = await db.getAsync('SELECT name, business_name, phone, address FROM customers WHERE id = ?', [customer_id]);
-    const rep = await db.getAsync('SELECT name, phone FROM users WHERE id = ?', [req.user.id]);
+    if (earlyResponse) {
+      return res.status(earlyResponse.status).json(earlyResponse.body);
+    }
 
-    const completeInvoice = {
-      id: invoiceId,
-      invoice_number: invoiceNumber,
-      trip_id: trip.id,
-      rep_id: req.user.id,
-      rep_name: rep.name,
-      customer_id,
-      customer_name: customer.name,
-      business_name: customer.business_name,
-      customer_address: customer.address,
-      subtotal: grossSubtotal,
-      discount_amount: appliedDiscount,
-      total_amount: netTotal,
-      paid_amount: paidAmt,
-      remaining_amount: remainingAmt,
-      payment_method: paymentMethod,
-      payment_status: payment_status || 'paid',
-      service_fee: serviceFee,
-      device_model: trip.device_model || '',
-      serial_number: trip.serial_number || '',
-      maintenance_notes: trip.technician_notes || trip.maintenance_notes || '',
-      lat_at_sale: lat,
-      lng_at_sale: lng,
-      created_at: new Date().toISOString(),
-      items: validatedItems
-    };
-
-    // Calculate employee commission if rep account is linked to an employee
-    await calculateAndRecordEmployeeCommission({
-      userId: req.user.id,
-      invoiceId,
-      invoiceNumber,
-      customerName: customer?.name || customer?.business_name,
-      items: validatedItems,
-      totalAmount: netTotal,
-      serviceFee: serviceFee,
-      isServiceOrder: hasService
-    });
-
-    // Emit live notification to Admin dashboard via WebSocket
     const io = req.app.get('io');
-    if (io) {
-      io.to('role:admin').to('perm:all-invoices').to('perm:sales').to(`user:${req.user.id}`).emit('new-invoice', completeInvoice);
-    }
-
-    // Check if customer hit their target invoices milestone
-    await checkAndTriggerCustomerMilestone(customer_id, io);
+    const completeInvoice = await commitRepInvoice({ prepared, io });
 
     res.status(201).json({
       success: true,
       message: 'تم إتمام الفاتورة وتحديث العهدة وإرسال البيانات للإدارة بنجاح',
       invoice: completeInvoice
     });
-
   } catch (err) {
     console.error('Invoice creation error:', err);
-    res.status(500).json({ success: false, message: 'خطأ في إنشاء الفاتورة' });
+    res.status(err.status || 500).json({ success: false, message: err.message || 'خطأ في إنشاء الفاتورة' });
+  }
+});
+
+// POST /api/invoices/request-completion (Rep submits Maintenance/Work-Order completion to Admin before signature & print)
+router.post('/request-completion', verifyToken, async (req, res) => {
+  try {
+    const { earlyResponse, prepared } = await validateAndPrepareRepInvoice({
+      reqUser: req.user,
+      body: req.body
+    });
+
+    if (earlyResponse) {
+      return res.status(earlyResponse.status).json(earlyResponse.body);
+    }
+
+    const { trip, customer, rep } = prepared;
+    const custDisplay = customer?.business_name || customer?.name || 'عميل';
+    const summaryPayload = {
+      trip_id: trip.id,
+      trip_category: trip.category || 'maintenance',
+      customer_id: prepared.customer_id,
+      customer_name: customer?.name || '',
+      business_name: customer?.business_name || '',
+      customer_phone: customer?.phone || '',
+      customer_address: prepared.resolvedLocAddress || customer?.address || '',
+      rep_id: req.user.id,
+      rep_name: rep?.name || req.user.username || 'مندوب',
+      device_model: prepared.deviceModel,
+      serial_number: prepared.serialNumber,
+      technician_notes: prepared.technicianNotes,
+      service_fee: prepared.serviceFee,
+      selected_services: prepared.serviceDetails,
+      items: prepared.validatedItems,
+      subtotal: prepared.grossSubtotal,
+      discount_amount: prepared.appliedDiscount,
+      total_amount: prepared.netTotal,
+      payment_method: prepared.paymentMethod,
+      payment_status: prepared.normalizedPaymentStatus,
+      sale_type: prepared.saleType,
+      notes: prepared.notes
+    };
+
+    const requestPayloadJson = JSON.stringify({
+      summary: summaryPayload,
+      rep_invoice_body: {
+        ...req.body,
+        trip_id: trip.id,
+        customer_id: prepared.customer_id
+      }
+    });
+
+    const reqTitle = `تأكيد إتمام ${prepared.hasService ? 'صيانة / عملية' : 'أوردر'} #أمر-${trip.id} (${custDisplay})`;
+
+    const insRes = await db.runAsync(
+      `INSERT INTO manager_action_requests
+       (user_id, user_name, user_role, action_type, resource_name, resource_id, resource_title, reason, status, new_values)
+       VALUES (?, ?, ?, 'invoice_completion', 'rep_work_order_completion', ?, ?, ?, 'pending', ?)`,
+      [
+        req.user.id,
+        rep?.name || req.user.username || 'مندوب',
+        req.user.role || 'rep',
+        String(trip.id),
+        reqTitle,
+        prepared.technicianNotes || prepared.notes || `إتمام عملية بقيمة ${prepared.netTotal} ج.م لأمر شغل #${trip.id}`,
+        requestPayloadJson
+      ]
+    );
+
+    const requestId = insRes.lastID;
+    const io = req.app.get('io');
+    if (io) {
+      const socketPayload = {
+        id: requestId,
+        user_id: req.user.id,
+        user_name: rep?.name || req.user.username || 'مندوب',
+        user_role: req.user.role || 'rep',
+        action_type: 'invoice_completion',
+        resource_name: 'rep_work_order_completion',
+        resource_id: String(trip.id),
+        resource_title: reqTitle,
+        reason: prepared.technicianNotes || prepared.notes || '',
+        status: 'pending',
+        new_values: requestPayloadJson,
+        created_at: new Date().toISOString()
+      };
+      io.to('role:admin').emit('manager-action-request', socketPayload);
+      io.to('role:admin').emit('action-request-new', socketPayload);
+    }
+
+    res.status(201).json({
+      success: true,
+      pending_approval: true,
+      request_id: requestId,
+      message: 'تم إرسال تفاصيل العملية والجهاز وأسعار الصيانة للمدير العام للمراجعة والتأكيد.',
+      summary: summaryPayload
+    });
+  } catch (err) {
+    console.error('Error requesting completion approval:', err);
+    res.status(err.status || 500).json({ success: false, message: err.message || 'فشل في إرسال طلب تأكيد العملية للمدير' });
+  }
+});
+
+// POST /api/invoices/:id/signature - Save Customer Receipt Signature onto Invoice
+router.post('/:id/signature', verifyToken, async (req, res) => {
+  try {
+    const invoiceId = Number(req.params.id);
+    const { signature_data_url } = req.body || {};
+
+    if (!isValidRasterImageDataUrl(signature_data_url, { allowEmpty: false })) {
+      return res.status(400).json({
+        success: false,
+        message: 'يرجى توقيع العميل داخل خانة التوقيع بصيغة صورة صالحة'
+      });
+    }
+
+    const invoice = await db.getAsync('SELECT * FROM invoices WHERE id = ?', [invoiceId]);
+    if (!invoice) {
+      return res.status(404).json({ success: false, message: 'الفاتورة غير موجودة' });
+    }
+
+    if (req.user.role !== 'admin' && Number(invoice.rep_id) !== Number(req.user.id)) {
+      const isCoRep = invoice.trip_id
+        ? await db.getAsync('SELECT 1 FROM trip_reps WHERE trip_id = ? AND rep_id = ?', [invoice.trip_id, req.user.id])
+        : null;
+      if (!isCoRep) {
+        return res.status(403).json({ success: false, message: 'غير مصرح لك بتوثيق توقيع هذه الفاتورة' });
+      }
+    }
+
+    await db.runAsync(
+      'UPDATE invoices SET customer_signature = ? WHERE id = ?',
+      [signature_data_url.trim(), invoiceId]
+    );
+
+    res.json({
+      success: true,
+      message: 'تم حفظ توقيع العميل على الفاتورة بنجاح',
+      customer_signature: signature_data_url.trim()
+    });
+  } catch (err) {
+    console.error('Error saving customer signature:', err);
+    res.status(500).json({ success: false, message: 'خطأ في حفظ توقيع العميل' });
   }
 });
 

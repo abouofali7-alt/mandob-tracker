@@ -1,13 +1,13 @@
 import QRCode from 'qrcode';
 import { printDeviceSticker } from '../../utils/stickerPrinter';
 import { printInvoiceDocument } from '../../utils/invoicePrinter';
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { api, socket } from '../../services/api';
 import { 
   ReceiptText, Users, Plus, Minus, CheckCircle2, AlertCircle, 
   MapPin, ShoppingCart, DollarSign, ArrowLeft, Building2, Printer, 
   Share2, Send, Percent, Sparkles, Clock, Check, X, ShieldAlert, Wrench, Edit3,
-  Navigation, ExternalLink
+  Navigation, ExternalLink, PenTool, RotateCcw, QrCode
 } from 'lucide-react';
 
 export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
@@ -41,6 +41,22 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
   const [serialNumber, setSerialNumber] = useState('');
   const [technicianNotes, setTechnicianNotes] = useState('');
   const [serviceFee, setServiceFee] = useState(0);
+  const [servicesList, setServicesList] = useState([]);
+  const [selectedServices, setSelectedServices] = useState([]);
+  const [serviceSearch, setServiceSearch] = useState('');
+  const [serviceFilter, setServiceFilter] = useState('maintenance'); // 'maintenance' | 'all'
+
+  // Admin Completion Approval States (for field maintenance / service completion)
+  const [completionRequestId, setCompletionRequestId] = useState(null);
+  const [completionStatus, setCompletionStatus] = useState('none'); // 'none' | 'pending' | 'rejected'
+  const [completionSummary, setCompletionSummary] = useState(null);
+
+  // Customer Delivery Signature Pad States (after Admin approval)
+  const sigCanvasRef = useRef(null);
+  const isDrawingRef = useRef(false);
+  const [hasDrawnSignature, setHasDrawnSignature] = useState(false);
+  const [savingSignature, setSavingSignature] = useState(false);
+  const [signatureError, setSignatureError] = useState('');
 
   // Service Fee Change Request States
   const [feeRequestId, setFeeRequestId] = useState(null);
@@ -64,7 +80,18 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
 
   const [completedQrUrl, setCompletedQrUrl] = useState('');
 
-  // Generate QR code automatically when invoice is completed
+  const clearSignatureCanvas = () => {
+    const canvas = sigCanvasRef.current;
+    if (canvas) {
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
+    setHasDrawnSignature(false);
+    setSignatureError('');
+  };
+
+  // Generate QR code automatically & reset signature canvas when invoice is completed
   useEffect(() => {
     if (completedInvoice) {
       const serial = completedInvoice.serial_number ? completedInvoice.serial_number.trim() : '';
@@ -77,10 +104,95 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
       })
         .then(url => setCompletedQrUrl(url))
         .catch(err => console.error('Error generating completed invoice QR:', err));
+      setTimeout(() => clearSignatureCanvas(), 50);
     } else {
       setCompletedQrUrl('');
+      setHasDrawnSignature(false);
+      setSignatureError('');
     }
   }, [completedInvoice]);
+
+  const getCanvasPoint = (e) => {
+    const canvas = sigCanvasRef.current;
+    if (!canvas) return { x: 0, y: 0 };
+    const rect = canvas.getBoundingClientRect();
+    const clientX = e.touches && e.touches[0] ? e.touches[0].clientX : e.clientX;
+    const clientY = e.touches && e.touches[0] ? e.touches[0].clientY : e.clientY;
+    return {
+      x: ((clientX - rect.left) / rect.width) * canvas.width,
+      y: ((clientY - rect.top) / rect.height) * canvas.height
+    };
+  };
+
+  const handleSigStart = (e) => {
+    const canvas = sigCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    const pt = getCanvasPoint(e);
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 2.6;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(pt.x, pt.y);
+    isDrawingRef.current = true;
+    setHasDrawnSignature(true);
+    setSignatureError('');
+  };
+
+  const handleSigMove = (e) => {
+    if (!isDrawingRef.current) return;
+    if (e.cancelable) e.preventDefault();
+    const canvas = sigCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    const pt = getCanvasPoint(e);
+    ctx.lineTo(pt.x, pt.y);
+    ctx.stroke();
+  };
+
+  const handleSigEnd = () => {
+    isDrawingRef.current = false;
+  };
+
+  const handleSaveSignatureAndPrint = async () => {
+    if (!completedInvoice) return;
+    setSignatureError('');
+
+    let updatedInvoice = completedInvoice;
+    if (!completedInvoice.customer_signature) {
+      if (!hasDrawnSignature) {
+        setSignatureError('يرجى توقيع العميل في خانة الاستلام أولاً قبل الطباعة');
+        return;
+      }
+      const canvas = sigCanvasRef.current;
+      if (!canvas) return;
+      const dataUrl = canvas.toDataURL('image/png');
+      setSavingSignature(true);
+      try {
+        const res = await api.saveInvoiceSignature(completedInvoice.id, dataUrl);
+        if (res && res.success) {
+          updatedInvoice = {
+            ...completedInvoice,
+            customer_signature: res.customer_signature || dataUrl
+          };
+          setCompletedInvoice(updatedInvoice);
+        } else {
+          setSignatureError(res?.message || 'تعذر حفظ توقيع العميل');
+          setSavingSignature(false);
+          return;
+        }
+      } catch (err) {
+        setSignatureError(err.message || 'تعذر حفظ توقيع العميل');
+        setSavingSignature(false);
+        return;
+      } finally {
+        setSavingSignature(false);
+      }
+    }
+
+    handlePrintPDF(updatedInvoice);
+  };
 
   const handlePrintCompletedSticker = () => {
     if (!completedInvoice) return;
@@ -100,10 +212,15 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
   const loadData = async () => {
     try {
       const savedTripId = sessionStorage.getItem('rep_selected_trip_id');
-      const [tripRes, storeRes] = await Promise.all([
+      const [tripRes, storeRes, servicesRes] = await Promise.all([
         api.getMyActiveTrip(savedTripId ? Number(savedTripId) : null),
-        api.getStoreSettings().catch(() => null)
+        api.getStoreSettings().catch(() => null),
+        api.getServices().catch(() => null)
       ]);
+
+      if (servicesRes && servicesRes.success && Array.isArray(servicesRes.services)) {
+        setServicesList(servicesRes.services);
+      }
 
       if (storeRes && storeRes.success) {
         setStoreSettings(storeRes.store || storeRes.settings);
@@ -182,11 +299,43 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
       }
     }
 
+    function onCompletionResponse(data) {
+      if (completionRequestId && Number(data.request_id) === Number(completionRequestId)) {
+        if (data.status === 'approved' && data.invoice) {
+          setCompletionRequestId(null);
+          setCompletionStatus('none');
+          setCompletionSummary(null);
+          setCompletedInvoice(data.invoice);
+          setQuantities({});
+          setSelectedSerials({});
+          setSelectedServices([]);
+          setNotes('');
+          setRequestedDiscount('');
+          setDiscountReason('');
+          setDiscountRequestId(null);
+          setDiscountStatus('none');
+          setApprovedDiscountAmount(0);
+          setFeeRequestId(null);
+          setFeeStatus('none');
+          setError('');
+        } else if (data.status === 'rejected') {
+          setCompletionRequestId(null);
+          setCompletionStatus('rejected');
+          setError(`رفض المدير تأكيد العملية${data.admin_notes ? `: ${data.admin_notes}` : ' — يرجى مراجعة البيانات والمحاولة مجدداً'}`);
+        }
+      }
+    }
+
     socket.on('discount-response', onDiscountResponse);
     socket.on('fee-change-response', onFeeResponse);
+    socket.on('rep-invoice-completion-responded', onCompletionResponse);
 
     let pollInterval = null;
-    if ((discountRequestId && discountStatus === 'pending') || (feeRequestId && feeStatus === 'pending')) {
+    if (
+      (discountRequestId && discountStatus === 'pending') ||
+      (feeRequestId && feeStatus === 'pending') ||
+      (completionRequestId && completionStatus === 'pending')
+    ) {
       pollInterval = setInterval(async () => {
         try {
           if (discountRequestId && discountStatus === 'pending') {
@@ -207,16 +356,53 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
               setAdminFeeNotes(res.request.admin_notes || '');
             }
           }
+          if (completionRequestId && completionStatus === 'pending') {
+            const res = await api.getActionRequestStatus(completionRequestId);
+            if (res.success && res.request && res.request.status !== 'pending') {
+              if (res.request.status === 'approved' || res.request.status === 'modified') {
+                let committedInv = null;
+                try {
+                  const mod = typeof res.request.modifications === 'string'
+                    ? JSON.parse(res.request.modifications)
+                    : res.request.modifications;
+                  committedInv = mod?.invoice || null;
+                } catch (e) {}
+                if (committedInv) {
+                  setCompletionRequestId(null);
+                  setCompletionStatus('none');
+                  setCompletionSummary(null);
+                  setCompletedInvoice(committedInv);
+                  setQuantities({});
+                  setSelectedSerials({});
+                  setSelectedServices([]);
+                  setNotes('');
+                  setRequestedDiscount('');
+                  setDiscountReason('');
+                  setDiscountRequestId(null);
+                  setDiscountStatus('none');
+                  setApprovedDiscountAmount(0);
+                  setFeeRequestId(null);
+                  setFeeStatus('none');
+                  setError('');
+                }
+              } else if (res.request.status === 'rejected') {
+                setCompletionRequestId(null);
+                setCompletionStatus('rejected');
+                setError(`رفض المدير تأكيد العملية${res.request.admin_notes ? `: ${res.request.admin_notes}` : ''}`);
+              }
+            }
+          }
         } catch (e) {}
-      }, 3000);
+      }, 2500);
     }
 
     return () => {
       socket.off('discount-response', onDiscountResponse);
       socket.off('fee-change-response', onFeeResponse);
+      socket.off('rep-invoice-completion-responded', onCompletionResponse);
       if (pollInterval) clearInterval(pollInterval);
     };
-  }, [discountRequestId, discountStatus, feeRequestId, feeStatus]);
+  }, [discountRequestId, discountStatus, feeRequestId, feeStatus, completionRequestId, completionStatus]);
 
   const handleIncrement = (productId, maxAvailable) => {
     const current = quantities[productId] || 0;
@@ -278,8 +464,43 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
     handleToggleRepSerial(item.product_id, clean);
   };
 
-  const hasService = trip?.order_type === 'service' || trip?.order_type === 'both';
-  const isServiceOnly = trip?.order_type === 'service';
+  const hasService = trip?.category === 'maintenance' || trip?.order_type === 'service' || trip?.order_type === 'both';
+  const isServiceOnly = (trip?.order_type === 'service' || trip?.category === 'maintenance') && custody.length === 0;
+
+  const filteredServices = servicesList.filter((s) => {
+    const sType = s.service_type || 'general';
+    if (serviceFilter === 'maintenance' && sType !== 'maintenance' && sType !== 'general') return false;
+    if (serviceSearch.trim()) {
+      const q = serviceSearch.trim().toLowerCase();
+      return (
+        (s.name && s.name.toLowerCase().includes(q)) ||
+        (s.code && s.code.toLowerCase().includes(q)) ||
+        (s.category && s.category.toLowerCase().includes(q))
+      );
+    }
+    return true;
+  });
+
+  const handleToggleService = (srv) => {
+    if (!srv) return;
+    const exists = selectedServices.some(item => Number(item.id) === Number(srv.id));
+    const nextList = exists
+      ? selectedServices.filter(item => Number(item.id) !== Number(srv.id))
+      : [...selectedServices, srv];
+    setSelectedServices(nextList);
+
+    const nextFee = nextList.reduce((sum, item) => sum + Number(item.unit_price || 0), 0);
+    setServiceFee(Math.round(nextFee * 100) / 100);
+
+    // Sync service names neatly into technicianNotes without erasing custom diagnosis
+    const serviceNamesText = nextList.map(item => item.name).join(' + ');
+    setTechnicianNotes(prev => {
+      const clean = (prev || '').trim();
+      const stripped = clean.replace(/^خدمات الصيانة:\s*[^|\n]*(\s*\|\s*)?/, '').trim();
+      if (!serviceNamesText) return stripped;
+      return stripped ? `خدمات الصيانة: ${serviceNamesText} | ${stripped}` : `خدمات الصيانة: ${serviceNamesText}`;
+    });
+  };
 
   // Calculate gross total: spare parts items + service fee
   const itemsSubtotal = custody.reduce((sum, item) => {
@@ -418,7 +639,12 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
     }
 
     if (hasService && itemsToSubmit.length === 0 && currentServiceFee <= 0) {
-      setError('يرجى تحديد قطع غيار مستهلكة أو إثبات مصنعية خدمة الصيانة');
+      setError('يرجى تحديد قطع غيار مستهلكة من العهدة أو اختيار خدمة من جدول خدمات الصيانة');
+      return;
+    }
+
+    if (hasService && !deviceModel.trim()) {
+      setError('يرجى إدخال نوع ومواصفات الجهاز الذي تم فحصه / صيانته');
       return;
     }
 
@@ -455,19 +681,37 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
     }
 
     try {
-      // If service is involved, ensure updated maintenance report and specs are saved
-      if (hasService && trip?.id) {
-        try {
-          await api.updateTripMaintenance(trip.id, {
-            device_model: deviceModel,
-            serial_number: serialNumber,
-            maintenance_status: 'delivered',
-            technician_notes: technicianNotes
-          });
-        } catch (e) {}
-      }
-
       const chosenLoc = customerLocations.find(l => String(l.id) === String(selectedLocationId));
+
+      // For Maintenance / Service Work Orders: send confirmation to Admin FIRST (device specs + service pricing + customer phone call)
+      if (hasService) {
+        const res = await api.requestInvoiceCompletion({
+          trip_id: trip?.id ? Number(trip.id) : null,
+          customer_id: Number(selectedCustomerId),
+          sale_type: saleType,
+          items: itemsToSubmit,
+          notes,
+          lat,
+          lng,
+          discount_amount: effectiveDiscount,
+          discount_request_id: discountRequestId,
+          device_model: deviceModel.trim(),
+          serial_number: serialNumber.trim(),
+          technician_notes: technicianNotes.trim(),
+          service_fee: currentServiceFee,
+          selected_services: selectedServices.map(s => ({ id: s.id })),
+          customer_location_id: chosenLoc?.id ? Number(chosenLoc.id) : null,
+          customer_location_name: chosenLoc?.name || 'المقر الرئيسي',
+          customer_location_address: chosenLoc?.address || activeCustomer?.address || ''
+        });
+
+        if (res.success && res.pending_approval) {
+          setCompletionRequestId(res.request_id);
+          setCompletionStatus('pending');
+          setCompletionSummary(res.summary || null);
+        }
+        return;
+      }
 
       const res = await api.createInvoice({
         trip_id: trip?.id ? Number(trip.id) : null,
@@ -488,6 +732,7 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
         setCompletedInvoice(res.invoice);
         setQuantities({});
         setSelectedSerials({});
+        setSelectedServices([]);
         setNotes('');
         setRequestedDiscount('');
         setDiscountReason('');
@@ -512,7 +757,7 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
         invoice_number: inv.invoice_number,
         created_at: inv.created_at,
         customer_name: inv.business_name || inv.customer_name || 'عميل نقدي',
-        customer_phone: inv.customer_phone || '',
+        customer_phone: inv.customer_phone || activeCustomer?.phone || '',
         rep_name: inv.rep_name,
         items: inv.items || [],
         service_fee: Number(inv.service_fee || 0),
@@ -522,6 +767,10 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
         paid_amount: Number(inv.paid_amount || inv.total_amount || 0),
         remaining_amount: Number(inv.remaining_amount || 0),
         payment_method: inv.payment_status === 'credit' ? 'آجل' : 'نقدي',
+        device_model: inv.device_model || '',
+        serial_number: inv.serial_number || '',
+        maintenance_notes: inv.maintenance_notes || inv.technician_notes || '',
+        customer_signature: inv.customer_signature || '',
         notes: inv.notes || inv.maintenance_notes
       }
     });
@@ -671,13 +920,93 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
             </button>
           )}
 
+          {/* Customer Delivery Signature Pad (توقيع العميل على الاستلام قبل الطباعة) */}
+          <div className="bg-slate-50 border-2 border-indigo-200 rounded-2xl p-4 text-right space-y-2.5">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-1.5 text-xs font-black text-indigo-950">
+                <PenTool className="w-4 h-4 text-indigo-600" />
+                <span>توقيع العميل على الاستلام والموافقة:</span>
+              </div>
+              {completedInvoice.customer_signature ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCompletedInvoice({ ...completedInvoice, customer_signature: '' });
+                    setTimeout(() => clearSignatureCanvas(), 30);
+                  }}
+                  className="text-[11px] font-bold text-indigo-600 hover:underline flex items-center gap-1 cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>إعادة التوقيع</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={clearSignatureCanvas}
+                  className="text-[11px] font-bold text-rose-600 hover:underline flex items-center gap-1 cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>مسح</span>
+                </button>
+              )}
+            </div>
+
+            {completedInvoice.customer_signature ? (
+              <div className="bg-white border border-emerald-300 rounded-xl p-2 text-center space-y-1">
+                <img
+                  src={completedInvoice.customer_signature}
+                  alt="توقيع العميل"
+                  className="max-h-28 mx-auto object-contain"
+                />
+                <div className="text-[11px] font-bold text-emerald-700">
+                  ✓ تم اعتماد وحفظ توقيع العميل على الفاتورة
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="bg-white border border-dashed border-slate-300 rounded-xl overflow-hidden">
+                  <canvas
+                    ref={sigCanvasRef}
+                    width={360}
+                    height={140}
+                    style={{ touchAction: 'none' }}
+                    onMouseDown={handleSigStart}
+                    onMouseMove={handleSigMove}
+                    onMouseUp={handleSigEnd}
+                    onMouseLeave={handleSigEnd}
+                    onTouchStart={handleSigStart}
+                    onTouchMove={handleSigMove}
+                    onTouchEnd={handleSigEnd}
+                    className="w-full h-32 cursor-crosshair block"
+                  />
+                </div>
+                <div className="text-[10px] text-slate-500 text-center">
+                  يمرر العميل إصبعه أو الماوس داخل المربع لتوقيع استلام الجهاز / البضاعة
+                </div>
+              </>
+            )}
+
+            {signatureError && (
+              <div className="text-[11px] font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-2.5 py-1.5">
+                {signatureError}
+              </div>
+            )}
+          </div>
+
           <button
             type="button"
-            onClick={() => handlePrintPDF(completedInvoice)}
-            className="w-full py-3 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-2xl text-xs shadow-md shadow-blue-500/20 flex items-center justify-center gap-2 transition-all cursor-pointer"
+            disabled={savingSignature}
+            onClick={handleSaveSignatureAndPrint}
+            className="w-full py-3 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-2xl text-xs shadow-md shadow-blue-500/20 flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-50"
           >
             <Printer className="w-4 h-4" />
-            <span>طباعة أو تحميل الفاتورة (PDF)</span>
+            <span>
+              {savingSignature
+                ? 'جاري حفظ التوقيع...'
+                : completedInvoice.customer_signature
+                ? 'طباعة أو تحميل الفاتورة الموقعة (PDF)'
+                : 'حفظ توقيع العميل وطباعة الفاتورة (PDF)'}
+            </span>
           </button>
 
           <button
@@ -747,6 +1076,57 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
         <div className="p-3.5 bg-rose-50 border border-rose-200 text-rose-800 rounded-2xl text-xs font-semibold flex items-center gap-2">
           <AlertCircle className="w-4 h-4 shrink-0" />
           <span>{error}</span>
+        </div>
+      )}
+
+      {/* Waiting Card while Admin reviews Customer details + Device Specs + Maintenance Pricing */}
+      {completionStatus === 'pending' && (
+        <div className="bg-gradient-to-br from-indigo-900 via-slate-900 to-blue-950 text-white p-5 rounded-3xl border border-indigo-400/40 shadow-2xl space-y-3 animate-fade-in">
+          <div className="flex items-center gap-3">
+            <div className="w-11 h-11 rounded-2xl bg-amber-400/20 border border-amber-300/40 flex items-center justify-center shrink-0">
+              <Clock className="w-6 h-6 text-amber-300 animate-spin" />
+            </div>
+            <div>
+              <h3 className="font-black text-sm text-white">بانتظار تأكيد وموافقة المدير العام...</h3>
+              <p className="text-[11px] text-indigo-200 mt-0.5">
+                تم إرسال بيانات العميل ورقم أمر الشغل ومواصفات الجهاز وأسعار الصيانة للمدير للمراجعة والاتصال بالعميل.
+              </p>
+            </div>
+          </div>
+
+          {completionSummary && (
+            <div className="bg-white/10 rounded-2xl p-3 text-xs space-y-1.5 border border-white/10">
+              <div className="flex justify-between">
+                <span className="text-indigo-200">أمر الشغل / العميل:</span>
+                <span className="font-bold">#أمر-{completionSummary.trip_id} • {completionSummary.business_name || completionSummary.customer_name}</span>
+              </div>
+              {completionSummary.device_model && (
+                <div className="flex justify-between">
+                  <span className="text-indigo-200">الجهاز:</span>
+                  <span className="font-bold">{completionSummary.device_model} {completionSummary.serial_number ? `(${completionSummary.serial_number})` : ''}</span>
+                </div>
+              )}
+              <div className="flex justify-between">
+                <span className="text-indigo-200">إجمالي الفاتورة المطلوب:</span>
+                <span className="font-mono font-black text-emerald-300">{Number(completionSummary.total_amount || 0).toFixed(2)} ج.م</span>
+              </div>
+            </div>
+          )}
+
+          <div className="text-[11px] text-amber-200 text-center font-bold">
+            ستفتح نافذة الفاتورة وتوقيع العميل تلقائياً فور موافقة المدير ⚡
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              setCompletionStatus('none');
+              setCompletionRequestId(null);
+            }}
+            className="w-full py-2 bg-white/10 hover:bg-white/20 text-white rounded-xl text-xs font-bold transition cursor-pointer"
+          >
+            إلغاء الانتظار وتعديل البيانات
+          </button>
         </div>
       )}
 
@@ -917,6 +1297,110 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
                 placeholder="اكتب تقرير الصيانة، الأعطال التي تم إصلاحها، والقطع المستبدلة..."
                 className="w-full px-3 py-2 bg-white/10 border border-white/20 rounded-xl text-xs text-white placeholder:text-white/40 focus:bg-white/15"
               ></textarea>
+            </div>
+
+            {/* Maintenance Services Table Picker (جدول خدمات الصيانة لتحديد التسعير من قاعدة البيانات) */}
+            <div className="bg-black/30 rounded-2xl p-3.5 border border-white/15 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-black text-white flex items-center gap-1.5">
+                    <Wrench className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>اختيار خدمات وتسعير الصيانة (جدول الخدمات)</span>
+                  </div>
+                  <div className="text-[10px] text-indigo-200">اختر خدمة صيانة أو أكثر لحساب التسعير تلقائياً</div>
+                </div>
+                <div className="flex gap-1 text-[10px] font-bold">
+                  <button
+                    type="button"
+                    onClick={() => setServiceFilter('maintenance')}
+                    className={`px-2 py-1 rounded-lg border cursor-pointer transition ${
+                      serviceFilter === 'maintenance'
+                        ? 'bg-emerald-500 border-emerald-400 text-white'
+                        : 'bg-white/10 border-white/15 text-indigo-100'
+                    }`}
+                  >
+                    صيانة فقط
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setServiceFilter('all')}
+                    className={`px-2 py-1 rounded-lg border cursor-pointer transition ${
+                      serviceFilter === 'all'
+                        ? 'bg-emerald-500 border-emerald-400 text-white'
+                        : 'bg-white/10 border-white/15 text-indigo-100'
+                    }`}
+                  >
+                    كل الخدمات ({servicesList.length})
+                  </button>
+                </div>
+              </div>
+
+              <input
+                type="text"
+                value={serviceSearch}
+                onChange={(e) => setServiceSearch(e.target.value)}
+                placeholder="ابحث في جدول خدمات الصيانة..."
+                className="w-full px-3 py-1.5 bg-white/10 border border-white/20 rounded-xl text-xs text-white placeholder:text-white/40"
+              />
+
+              {filteredServices.length > 0 ? (
+                <div className="max-h-44 overflow-y-auto rounded-xl border border-white/15 divide-y divide-white/10 bg-slate-950/50">
+                  {filteredServices.map(srv => {
+                    const isPicked = selectedServices.some(item => Number(item.id) === Number(srv.id));
+                    return (
+                      <div
+                        key={srv.id}
+                        className={`flex items-center justify-between gap-2 px-3 py-2 text-xs transition ${
+                          isPicked ? 'bg-emerald-500/20' : 'hover:bg-white/5'
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="font-bold text-white truncate">{srv.name}</div>
+                          {srv.code && <div className="text-[9px] text-indigo-300 font-mono">{srv.code}</div>}
+                        </div>
+                        <div className="font-mono font-black text-emerald-300 shrink-0">
+                          {Number(srv.unit_price || 0).toLocaleString()} ج.م
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleToggleService(srv)}
+                          className={`px-2.5 py-1 rounded-lg text-[10px] font-bold cursor-pointer transition shrink-0 ${
+                            isPicked
+                              ? 'bg-emerald-500 text-white'
+                              : 'bg-white/15 hover:bg-white/25 text-white'
+                          }`}
+                        >
+                          {isPicked ? '✓ محددة' : '+ اختيار'}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="p-2.5 text-center text-[11px] text-indigo-200 bg-white/5 rounded-xl">
+                  لا توجد خدمات مطابقة في هذا التصنيف حالياً
+                </div>
+              )}
+
+              {selectedServices.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 pt-1">
+                  {selectedServices.map(s => (
+                    <span
+                      key={s.id}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 bg-emerald-500/25 border border-emerald-400/40 rounded-lg text-[10px] font-bold text-emerald-100"
+                    >
+                      <span>{s.name} ({Number(s.unit_price || 0)} ج.م)</span>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleService(s)}
+                        className="text-rose-300 hover:text-white cursor-pointer"
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
 
             {/* Service Fee Box inside Maintenance Card */}
@@ -1340,10 +1824,11 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
           <button
             type="submit"
             disabled={
-              submitting || 
-              (!hasService && totalItemsCount === 0) || 
-              (hasService && totalItemsCount === 0 && currentServiceFee === 0) || 
-              !selectedCustomerId || 
+              submitting ||
+              completionStatus === 'pending' ||
+              (!hasService && totalItemsCount === 0) ||
+              (hasService && totalItemsCount === 0 && currentServiceFee === 0) ||
+              !selectedCustomerId ||
               discountStatus === 'pending' ||
               feeStatus === 'pending'
             }
@@ -1351,11 +1836,17 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
           >
             <CheckCircle2 className="w-5 h-5" />
             <span>
-              {submitting 
-                ? 'جاري إرسال الفاتورة...' 
-                : (discountStatus === 'pending' 
-                    ? 'بانتظار رد المدير على الخصم...' 
-                    : (feeStatus === 'pending' ? 'بانتظار رد المدير على سعر الصيانة...' : 'إتمام الفاتورة وتأكيد تسليم الأوردر للآدمن'))}
+              {submitting
+                ? 'جاري الإرسال...'
+                : completionStatus === 'pending'
+                ? 'بانتظار موافقة وتأكيد المدير...'
+                : discountStatus === 'pending'
+                ? 'بانتظار رد المدير على الخصم...'
+                : feeStatus === 'pending'
+                ? 'بانتظار رد المدير على سعر الصيانة...'
+                : hasService
+                ? 'إتمام العملية وطباعة الفاتورة (إرسال للتأكيد)'
+                : 'إتمام الفاتورة وتأكيد تسليم الأوردر للآدمن'}
             </span>
           </button>
         </div>

@@ -1,5 +1,6 @@
 const { db } = require('../config/db');
 const { executeApprovedSafeTransfer } = require('./cashDrawerHelper');
+const { validateAndPrepareRepInvoice, commitRepInvoice } = require('./repInvoiceHelper');
 
 /**
  * Synchronizes all historical and existing user requests from disparate tables
@@ -614,6 +615,55 @@ async function processManagerDecision({ request, action, admin_id, admin_name, a
         request_id: request.id,
         invoice_id: invId,
         status: nextInvStatus,
+        admin_name: admin_name || 'المدير العام',
+        admin_notes: admin_notes || ''
+      });
+    }
+  }
+
+  // 8. REP MAINTENANCE / WORK-ORDER COMPLETION APPROVAL (opens Rep signature & print screen after Admin confirms)
+  else if (request.action_type === 'invoice_completion' || request.resource_name === 'rep_work_order_completion') {
+    const nextStatus = action === 'reject' ? 'rejected' : 'approved';
+    let committedInvoice = null;
+
+    if (nextStatus === 'approved') {
+      let parsedNew = {};
+      try {
+        parsedNew = request.new_values
+          ? (typeof request.new_values === 'string' ? JSON.parse(request.new_values) : request.new_values)
+          : {};
+      } catch (e) {}
+
+      const repBody = parsedNew.rep_invoice_body || parsedNew;
+      const reqUserObj = { id: request.user_id, role: request.user_role || 'rep' };
+
+      const { earlyResponse, prepared } = await validateAndPrepareRepInvoice({
+        reqUser: reqUserObj,
+        body: repBody
+      });
+
+      if (earlyResponse) {
+        const err = new Error(earlyResponse.body?.message || 'تعذر اعتماد إتمام العملية لعدم توافر الرصيد أو البيانات');
+        err.status = earlyResponse.status || 400;
+        throw err;
+      }
+
+      committedInvoice = await commitRepInvoice({ prepared, io });
+
+      await db.runAsync(
+        `UPDATE manager_action_requests
+         SET consumed_at = CURRENT_TIMESTAMP,
+             modifications = ?
+         WHERE id = ?`,
+        [JSON.stringify({ invoice: committedInvoice }), request.id]
+      );
+    }
+
+    if (io && request.user_id) {
+      io.to(`user:${request.user_id}`).emit('rep-invoice-completion-responded', {
+        request_id: request.id,
+        status: nextStatus,
+        invoice: committedInvoice,
         admin_name: admin_name || 'المدير العام',
         admin_notes: admin_notes || ''
       });

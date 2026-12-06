@@ -528,6 +528,15 @@ export const api = {
     method: 'POST',
     body: JSON.stringify(data)
   }),
+  requestInvoiceCompletion: (data) => apiFetch('/api/invoices/request-completion', {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  saveInvoiceSignature: (invoiceId, signature_data_url) => apiFetch(`/api/invoices/${invoiceId}/signature`, {
+    method: 'POST',
+    body: JSON.stringify({ signature_data_url })
+  }),
+  getServices: () => apiFetch('/api/products/services'),
   createDirectInvoice: (data) => apiFetch('/api/invoices/direct', {
     method: 'POST',
     body: JSON.stringify(data)

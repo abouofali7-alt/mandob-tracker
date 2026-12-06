@@ -296,16 +296,30 @@ router.post('/:id/respond', verifyToken, requireAdmin, async (req, res) => {
 
     const io = req.app.get('io');
 
-    // Execute corresponding business logic for ANY request type (discount, expense, leave, overtime, cash transfer, etc.)
-    await processManagerDecision({
-      request,
-      action,
-      admin_id: req.user.id,
-      admin_name: adminName,
-      admin_notes,
-      modifications: modStr,
-      io
-    });
+    // Execute corresponding business logic for ANY request type (discount, expense, leave, overtime, cash transfer, invoice completion, etc.)
+    try {
+      await processManagerDecision({
+        request,
+        action,
+        admin_id: req.user.id,
+        admin_name: adminName,
+        admin_notes,
+        modifications: modStr,
+        io
+      });
+    } catch (decisionErr) {
+      // Roll back to pending so the request isn't stuck if commit/validation fails
+      await db.runAsync(
+        `UPDATE manager_action_requests
+         SET status = 'pending', token = NULL, admin_id = NULL, admin_name = NULL, admin_notes = NULL, modifications = NULL, resolved_at = NULL
+         WHERE id = ?`,
+        [id]
+      );
+      return res.status(decisionErr.status || 400).json({
+        success: false,
+        message: decisionErr.message || 'تعذر تنفيذ القرار المالي على الطلب'
+      });
+    }
 
     if (io) {
       const publicPayload = {
