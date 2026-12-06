@@ -537,6 +537,7 @@ export const api = {
     body: JSON.stringify({ signature_data_url })
   }),
   getServices: () => apiFetch('/api/products/services'),
+  getCatalogProducts: () => apiFetch('/api/products/catalog'),
   createDirectInvoice: (data) => apiFetch('/api/invoices/direct', {
     method: 'POST',
     body: JSON.stringify(data)

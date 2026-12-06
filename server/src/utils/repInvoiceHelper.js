@@ -1,13 +1,19 @@
 const { db } = require('../config/db');
 const { getVehicleProductQty, adjustVehicleProductStock } = require('./vehicleStock');
-const { calculateAndRecordEmployeeCommission } = require('./directInvoiceHelper');
+const {
+  calculateAndRecordEmployeeCommission,
+  preparePendingTripInvoice,
+  commitPendingTripInvoiceInTx,
+  finalizeDirectInvoicePostCommit
+} = require('./directInvoiceHelper');
 const { checkAndTriggerCustomerMilestone } = require('./milestoneHelper');
+const { isValidRasterImageDataUrl } = require('./securityHelpers');
 
 /**
  * Validates and prepares a Representative invoice (either direct or pending admin confirmation)
  * without performing any database mutations.
  */
-async function validateAndPrepareRepInvoice({ reqUser, body }) {
+async function validateAndPrepareRepInvoice({ reqUser, body, requireCustomerSignature = false }) {
   const {
     customer_id,
     items,
@@ -59,6 +65,27 @@ async function validateAndPrepareRepInvoice({ reqUser, body }) {
     };
   }
 
+  const rawSignature = typeof body?.customer_signature === 'string' ? body.customer_signature.trim() : '';
+  if (requireCustomerSignature && !isValidRasterImageDataUrl(rawSignature, { allowEmpty: false })) {
+    return {
+      earlyResponse: {
+        status: 400,
+        body: { success: false, message: 'لا يمكن إرسال إتمام أمر الشغل للمدير بدون توقيع العميل على الاستلام' }
+      }
+    };
+  }
+  if (rawSignature && !isValidRasterImageDataUrl(rawSignature, { allowEmpty: false })) {
+    return {
+      earlyResponse: {
+        status: 400,
+        body: { success: false, message: 'صيغة توقيع العميل غير صالحة' }
+      }
+    };
+  }
+
+  const pendingTripInvoicePrepared = await preparePendingTripInvoice(trip, reqUser);
+  const hasPendingConvertedInvoice = Boolean(pendingTripInvoicePrepared);
+
   const hasService =
     trip.category === 'maintenance' ||
     trip.order_type === 'service' ||
@@ -101,13 +128,13 @@ async function validateAndPrepareRepInvoice({ reqUser, body }) {
     serviceFee = Math.round(computedServiceSum * 100) / 100;
   }
 
-  if ((!items || !items.length) && !hasService) {
+  if ((!items || !items.length) && !hasService && !hasPendingConvertedInvoice) {
     return {
       earlyResponse: { status: 400, body: { success: false, message: 'يرجى تحديد كميات المنتجات المباعة' } }
     };
   }
 
-  // 2. Validate custody (trip_items OR assigned vehicle contents) & official DB prices
+  // 2. Validate custody (trip_items OR assigned vehicle contents OR Main Warehouse catalog) & official Admin DB prices
   let itemsTotal = 0;
   let itemsDiscountSum = 0;
   const validatedItems = [];
@@ -123,8 +150,11 @@ async function validateAndPrepareRepInvoice({ reqUser, body }) {
         };
       }
 
-      const product = await db.getAsync('SELECT id, name, unit_price, wholesale_price, has_serial FROM products WHERE id = ?', [pId]);
-      if (!product) {
+      const product = await db.getAsync(
+        'SELECT id, name, unit_price, wholesale_price, stock_quantity, has_serial, item_type FROM products WHERE id = ?',
+        [pId]
+      );
+      if (!product || product.item_type === 'service' || product.item_type === 'bundle') {
         return {
           earlyResponse: { status: 400, body: { success: false, message: `المنتج رقم ${pId} غير صالح` } }
         };
@@ -136,6 +166,7 @@ async function validateAndPrepareRepInvoice({ reqUser, body }) {
       );
 
       let fromVehicleCustody = false;
+      let fromMainWarehouse = false;
       if (custodyItem && !custodyItem.from_invoice) {
         const remainingInCustody = custodyItem.quantity_given - custodyItem.quantity_sold;
         if (qty > remainingInCustody) {
@@ -149,32 +180,23 @@ async function validateAndPrepareRepInvoice({ reqUser, body }) {
             }
           };
         }
-      } else if (trip.vehicle_id) {
-        const vehQty = await getVehicleProductQty(trip.vehicle_id, pId);
-        if (vehQty <= 0) {
-          return {
-            earlyResponse: {
-              status: 400,
-              body: { success: false, message: `المنتج (${product.name}) غير متوفر في عهدة العربية المسندة (${trip.vehicle_name || ''})` }
-            }
-          };
-        }
-        if (qty > vehQty) {
+      } else if (trip.vehicle_id && (await getVehicleProductQty(trip.vehicle_id, pId)) >= qty) {
+        fromVehicleCustody = true;
+      } else {
+        const mainAvail = Number(product.stock_quantity || 0);
+        if (mainAvail < qty) {
+          const vehAvail = trip.vehicle_id ? await getVehicleProductQty(trip.vehicle_id, pId) : 0;
           return {
             earlyResponse: {
               status: 400,
               body: {
                 success: false,
-                message: `الكمية المطلوبة من (${product.name}) هي ${qty}، بينما المتبقي في عهدة العربية هو ${vehQty} فقط`
+                message: `الكمية المطلوبة من (${product.name}) هي ${qty}، بينما المتاح بالمخزن هو ${mainAvail}${trip.vehicle_id ? ` وبالعربية هو ${vehAvail}` : ''}`
               }
             }
           };
         }
-        fromVehicleCustody = true;
-      } else {
-        return {
-          earlyResponse: { status: 400, body: { success: false, message: `المنتج (${product.name}) غير موجود في عهدتك المسلمة` } }
-        };
+        fromMainWarehouse = true;
       }
 
       let cleanSerials = null;
@@ -198,7 +220,12 @@ async function validateAndPrepareRepInvoice({ reqUser, body }) {
           }
           sSet.add(sn);
 
-          const serialRecord = fromVehicleCustody
+          const serialRecord = fromMainWarehouse
+            ? await db.getAsync(
+                "SELECT * FROM product_serials WHERE product_id = ? AND serial_number = ? AND status = 'in_stock' AND (warehouse = 'main' OR warehouse IS NULL)",
+                [pId, sn]
+              )
+            : fromVehicleCustody
             ? await db.getAsync(
                 "SELECT * FROM product_serials WHERE product_id = ? AND serial_number = ? AND status = 'in_stock' AND warehouse = 'side' AND (side_warehouse_id = ? OR side_warehouse_id IS NULL)",
                 [pId, sn, trip.vehicle_id]
@@ -214,7 +241,7 @@ async function validateAndPrepareRepInvoice({ reqUser, body }) {
                 status: 400,
                 body: {
                   success: false,
-                  message: `السيريال (${sn}) غير موجود في ${fromVehicleCustody ? 'عهدة العربية' : 'عهدتك الحالية'} للصنف (${product.name}) أو تم تسليمه مسبقاً`
+                  message: `السيريال (${sn}) غير موجود في ${fromMainWarehouse ? 'المخزن الرئيسي' : fromVehicleCustody ? 'عهدة العربية' : 'عهدتك الحالية'} للصنف (${product.name}) أو تم تسليمه مسبقاً`
                 }
               }
             };
@@ -252,18 +279,19 @@ async function validateAndPrepareRepInvoice({ reqUser, body }) {
         discount_type: dType,
         discount_percent: dPercent,
         discount_amount: dAmount,
-        from_vehicle: fromVehicleCustody
+        from_vehicle: fromVehicleCustody,
+        from_main_warehouse: fromMainWarehouse
       });
     }
   }
 
-  if (validatedItems.length === 0 && !hasService) {
+  if (validatedItems.length === 0 && !hasService && !hasPendingConvertedInvoice) {
     return {
       earlyResponse: { status: 400, body: { success: false, message: 'يرجى تحديد كميات صالحة للمنتجات أو إتمام الصيانة' } }
     };
   }
 
-  if (hasService && validatedItems.length === 0 && serviceFee <= 0) {
+  if (hasService && validatedItems.length === 0 && serviceFee <= 0 && !hasPendingConvertedInvoice) {
     return {
       earlyResponse: { status: 400, body: { success: false, message: 'يرجى تحديد قطع غيار مستهلكة أو اختيار خدمة صيانة وتسعيرها' } }
     };
@@ -397,7 +425,9 @@ async function validateAndPrepareRepInvoice({ reqUser, body }) {
       resolvedLocAddress,
       deviceModel: finalDeviceModel,
       serialNumber: finalSerialNumber,
-      technicianNotes: finalTechNotes
+      technicianNotes: finalTechNotes,
+      customerSignature: rawSignature,
+      pendingTripInvoicePrepared
     }
   };
 }
@@ -437,15 +467,26 @@ async function commitRepInvoice({ prepared, io = null }) {
     resolvedLocAddress,
     deviceModel,
     serialNumber,
-    technicianNotes
+    technicianNotes,
+    customerSignature = '',
+    pendingTripInvoicePrepared = null
   } = prepared;
 
   const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
   const rand = Math.floor(1000 + Math.random() * 9000);
   const invoiceNumber = `INV-${dateStr}-${rand}`;
   const anyFromVehicle = validatedItems.some(v => v.from_vehicle);
+  let committedPendingInv = null;
 
   const invoiceId = await db.runInTransaction(async (tx) => {
+    if (pendingTripInvoicePrepared) {
+      committedPendingInv = await commitPendingTripInvoiceInTx({
+        tx,
+        tripId: trip.id,
+        prepared: pendingTripInvoicePrepared
+      });
+    }
+
     if (consumeDiscountReqId) {
       const dRes = await tx.runAsync(
         "UPDATE discount_requests SET status = 'used' WHERE id = ? AND status IN ('approved', 'modified')",
@@ -458,8 +499,8 @@ async function commitRepInvoice({ prepared, io = null }) {
 
     const invoiceResult = await tx.runAsync(
       `INSERT INTO invoices 
-       (invoice_number, trip_id, rep_id, customer_id, total_amount, subtotal, discount_amount, discount_request_id, discount_notes, payment_status, paid_amount, remaining_amount, payment_method, due_date, lat_at_sale, lng_at_sale, notes, service_fee, device_model, serial_number, maintenance_notes, sale_type, customer_location_id, customer_location_name, customer_location_address, stock_source, vehicle_id, vehicle_name)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       (invoice_number, trip_id, rep_id, customer_id, total_amount, subtotal, discount_amount, discount_request_id, discount_notes, payment_status, paid_amount, remaining_amount, payment_method, due_date, lat_at_sale, lng_at_sale, notes, service_fee, device_model, serial_number, maintenance_notes, sale_type, customer_location_id, customer_location_name, customer_location_address, stock_source, vehicle_id, vehicle_name, customer_signature)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         invoiceNumber,
         trip.id,
@@ -488,7 +529,8 @@ async function commitRepInvoice({ prepared, io = null }) {
         resolvedLocAddress,
         anyFromVehicle ? 'vehicle' : 'main',
         anyFromVehicle ? trip.vehicle_id : null,
-        anyFromVehicle ? (trip.vehicle_name || '') : ''
+        anyFromVehicle ? (trip.vehicle_name || '') : '',
+        customerSignature || ''
       ]
     );
 
@@ -527,7 +569,14 @@ async function commitRepInvoice({ prepared, io = null }) {
 
       if (vItem.serial_numbers && vItem.serial_numbers.length > 0) {
         for (const sNum of vItem.serial_numbers) {
-          const sUpd = vItem.from_vehicle
+          const sUpd = vItem.from_main_warehouse
+            ? await tx.runAsync(
+                `UPDATE product_serials
+                 SET status = 'sold', sold_invoice_id = ?, used_trip_id = ?, notes = COALESCE(notes || ' ', '') || ?
+                 WHERE serial_number = ? AND product_id = ? AND status = 'in_stock' AND (warehouse = 'main' OR warehouse IS NULL)`,
+                [newInvoiceId, trip.id, `تم البيع بأمر شغل فاتورة ${invoiceNumber}`, sNum.trim(), vItem.product_id]
+              )
+            : vItem.from_vehicle
             ? await tx.runAsync(
                 `UPDATE product_serials
                  SET status = 'sold', sold_invoice_id = ?, used_trip_id = ?, notes = COALESCE(notes || ' ', '') || ?
@@ -541,14 +590,24 @@ async function commitRepInvoice({ prepared, io = null }) {
                 [newInvoiceId, `تم البيع بفاتورة ${invoiceNumber}`, sNum.trim(), vItem.product_id, trip.id]
               );
           if ((sUpd?.changes || 0) !== 1) {
-            const err = new Error(`عفواً، السيريال (${sNum}) لم يعد متاحاً بعهدة هذه الرحلة`);
+            const err = new Error(`عفواً، السيريال (${sNum}) لم يعد متاحاً بالرصيد المطلوب`);
             err.status = 409;
             throw err;
           }
         }
       }
 
-      if (vItem.from_vehicle) {
+      if (vItem.from_main_warehouse) {
+        const mainUpd = await tx.runAsync(
+          `UPDATE products SET stock_quantity = stock_quantity - ? WHERE id = ? AND (item_type = 'service' OR stock_quantity >= ?)`,
+          [vItem.quantity, vItem.product_id, vItem.quantity]
+        );
+        if (!mainUpd || mainUpd.changes !== 1) {
+          const err = new Error(`عفواً، الكمية المتاحة بالمخزن الرئيسي للصنف "${vItem.product_name}" غير كافية لإتمام الفاتورة`);
+          err.status = 400;
+          throw err;
+        }
+      } else if (vItem.from_vehicle) {
         await adjustVehicleProductStock(trip.vehicle_id, vItem.product_id, -vItem.quantity, tx);
       } else {
         const custodyUpd = await tx.runAsync(
@@ -603,12 +662,21 @@ async function commitRepInvoice({ prepared, io = null }) {
     device_model: deviceModel,
     serial_number: serialNumber,
     maintenance_notes: technicianNotes,
-    customer_signature: '',
+    customer_signature: customerSignature || '',
     lat_at_sale: lat,
     lng_at_sale: lng,
     created_at: new Date().toISOString(),
     items: validatedItems
   };
+
+  if (committedPendingInv && pendingTripInvoicePrepared) {
+    await finalizeDirectInvoicePostCommit({
+      invoiceId: committedPendingInv.invoiceId,
+      prepared: pendingTripInvoicePrepared,
+      completeInvoice: committedPendingInv.completeInvoice,
+      io
+    });
+  }
 
   await calculateAndRecordEmployeeCommission({
     userId: repUserId,

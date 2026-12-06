@@ -1145,9 +1145,76 @@ async function finalizeDirectInvoicePostCommit({ invoiceId, prepared, completeIn
   await checkAndTriggerCustomerMilestone(prepared.targetCustomerId, io);
 }
 
+async function preparePendingTripInvoice(trip, fallbackUser) {
+  if (!trip || !trip.pending_invoice_payload || trip.linked_invoice_id) {
+    return null;
+  }
+  let parsedPayload = null;
+  try {
+    parsedPayload = typeof trip.pending_invoice_payload === 'string'
+      ? JSON.parse(trip.pending_invoice_payload)
+      : trip.pending_invoice_payload;
+  } catch (e) {
+    return null;
+  }
+  if (!parsedPayload || !Array.isArray(parsedPayload.items) || parsedPayload.items.length === 0) {
+    return null;
+  }
+
+  const effectiveActor = {
+    id: Number(parsedPayload.issuer_user_id || fallbackUser?.id || trip.rep_id || 1),
+    role: 'admin'
+  };
+
+  const res = await validateAndPrepareDirectInvoice({
+    reqUser: effectiveActor,
+    headers: {},
+    body: {
+      ...parsedPayload,
+      confirmed_reserved_stock: true
+    }
+  });
+
+  if (res.earlyResponse) {
+    const err = new Error(res.earlyResponse.body?.message || 'تعذر اعتماد الفاتورة المعلقة لأمر الشغل');
+    err.status = res.earlyResponse.status || 400;
+    throw err;
+  }
+
+  return res.prepared;
+}
+
+async function commitPendingTripInvoiceInTx({ tx, tripId, prepared }) {
+  if (!prepared) return null;
+
+  const claim = await tx.runAsync(
+    `UPDATE trips
+     SET pending_invoice_payload = ''
+     WHERE id = ? AND COALESCE(pending_invoice_payload, '') != '' AND linked_invoice_id IS NULL`,
+    [tripId]
+  );
+  if (!claim || claim.changes !== 1) {
+    return null;
+  }
+
+  const invRes = await commitDirectInvoiceInTx({ tx, prepared });
+  await tx.runAsync(
+    `UPDATE invoices SET linked_work_order_id = ?, work_order_request_status = 'converted' WHERE id = ?`,
+    [tripId, invRes.invoiceId]
+  );
+  await tx.runAsync(
+    `UPDATE trips SET linked_invoice_id = ?, linked_invoice_number = ? WHERE id = ?`,
+    [invRes.invoiceId, invRes.completeInvoice.invoice_number, tripId]
+  );
+
+  return invRes;
+}
+
 module.exports = {
   calculateAndRecordEmployeeCommission,
   validateAndPrepareDirectInvoice,
   commitDirectInvoiceInTx,
-  finalizeDirectInvoicePostCommit
+  finalizeDirectInvoicePostCommit,
+  preparePendingTripInvoice,
+  commitPendingTripInvoiceInTx
 };

@@ -42,7 +42,8 @@ router.post('/request-completion', verifyToken, async (req, res) => {
   try {
     const { earlyResponse, prepared } = await validateAndPrepareRepInvoice({
       reqUser: req.user,
-      body: req.body
+      body: req.body,
+      requireCustomerSignature: true
     });
 
     if (earlyResponse) {
@@ -73,7 +74,9 @@ router.post('/request-completion', verifyToken, async (req, res) => {
       payment_method: prepared.paymentMethod,
       payment_status: prepared.normalizedPaymentStatus,
       sale_type: prepared.saleType,
-      notes: prepared.notes
+      notes: prepared.notes,
+      has_customer_signature: Boolean(prepared.customerSignature),
+      customer_signature: prepared.customerSignature
     };
 
     const requestPayloadJson = JSON.stringify({
@@ -81,7 +84,8 @@ router.post('/request-completion', verifyToken, async (req, res) => {
       rep_invoice_body: {
         ...req.body,
         trip_id: trip.id,
-        customer_id: prepared.customer_id
+        customer_id: prepared.customer_id,
+        customer_signature: prepared.customerSignature
       }
     });
 

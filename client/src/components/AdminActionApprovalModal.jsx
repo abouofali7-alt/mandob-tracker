@@ -285,6 +285,19 @@ export default function AdminActionApprovalModal({ onApproveWorkOrder }) {
                   <span>-{Number(completionSummary.discount_amount).toLocaleString()} ج.م</span>
                 </div>
               )}
+
+              {(completionSummary.customer_signature || completionSummary.has_customer_signature) && (
+                <div className="pt-2 border-t border-emerald-200/70 text-center space-y-1">
+                  <div className="text-[11px] font-bold text-emerald-800">✓ توقيع العميل على الاستلام مرفق ومؤكد</div>
+                  {completionSummary.customer_signature && (
+                    <img
+                      src={completionSummary.customer_signature}
+                      alt="توقيع العميل"
+                      className="max-h-16 mx-auto bg-white border border-emerald-200 rounded-lg p-1 object-contain"
+                    />
+                  )}
+                </div>
+              )}
             </div>
           </div>
         )}

@@ -30,6 +30,44 @@ router.get('/services', verifyToken, async (req, res) => {
   }
 });
 
+// GET /api/products/catalog - Authenticated reps & staff can list active products at official Admin prices
+router.get('/catalog', verifyToken, async (req, res) => {
+  try {
+    const products = await db.allAsync(`
+      SELECT id, code, name, unit, unit_price, wholesale_price, stock_quantity, has_serial,
+             COALESCE(item_type, 'product') as item_type, category, COALESCE(status, 'active') as status
+      FROM products
+      WHERE COALESCE(item_type, 'product') != 'service'
+        AND COALESCE(item_type, 'product') != 'bundle'
+        AND COALESCE(status, 'active') = 'active'
+      ORDER BY name ASC, id ASC
+    `);
+
+    const serialRows = await db.allAsync(`
+      SELECT product_id, serial_number
+      FROM product_serials
+      WHERE status = 'in_stock' AND (warehouse = 'main' OR warehouse IS NULL)
+      ORDER BY id ASC
+    `);
+    const serialMap = new Map();
+    for (const row of serialRows || []) {
+      const pid = Number(row.product_id);
+      if (!serialMap.has(pid)) serialMap.set(pid, []);
+      serialMap.get(pid).push(row.serial_number);
+    }
+
+    const catalog = (products || []).map(p => ({
+      ...p,
+      available_serials: Number(p.has_serial) === 1 ? (serialMap.get(Number(p.id)) || []) : []
+    }));
+
+    res.json({ success: true, products: catalog });
+  } catch (err) {
+    console.error('Error in GET /api/products/catalog:', err);
+    res.status(500).json({ success: false, message: 'خطأ في جلب قائمة المنتجات المعتمدة' });
+  }
+});
+
 // GET /api/products (Authorized staff roles, filtered by department & sensitive fields)
 router.get('/', verifyToken, requireProductsRead, async (req, res) => {
   try {

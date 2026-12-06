@@ -2,8 +2,8 @@ import QRCode from 'qrcode';
 import { escapeHtml, sanitizeImageSrc } from './htmlSanitizer';
 
 export const generateDeviceScanUrl = (serial, orderId, invoiceNum) => {
-  const target = (serial && String(serial).trim()) 
-    ? String(serial).trim() 
+  const target = (serial && String(serial).trim())
+    ? String(serial).trim()
     : (invoiceNum || (orderId ? `WO-${orderId}` : 'DEVICE'));
 
   if (typeof window !== 'undefined') {
@@ -13,29 +13,107 @@ export const generateDeviceScanUrl = (serial, orderId, invoiceNum) => {
 };
 
 /**
- * Print a clean, compact thermal sticker label (60mm x 40mm) containing ONLY
- * the QR code, device model, serial number, customer name and order/invoice info.
- * This opens in an isolated popup window so NO screen elements or tables are printed.
+ * Builds a complete, self-contained UTF-8 payload containing all order, device,
+ * customer, services, spare parts, and total details to be encoded inside the QR code itself.
+ */
+export const buildFullStickerQrPayload = ({
+  serialNumber = '',
+  deviceModel = '',
+  customerName = '',
+  customerPhone = '',
+  repName = '',
+  orderNumber = '',
+  invoiceNumber = '',
+  services = [],
+  items = [],
+  maintenanceNotes = '',
+  serviceFee = 0,
+  totalAmount = null,
+  date = ''
+} = {}) => {
+  const lines = [];
+  if (orderNumber) lines.push(`رقم الأمر: #أمر-${orderNumber}`);
+  if (invoiceNumber) lines.push(`رقم الفاتورة: ${String(invoiceNumber).trim()}`);
+  lines.push(`التاريخ: ${date || new Date().toLocaleDateString('ar-EG')}`);
+  if (customerName) lines.push(`العميل: ${String(customerName).trim()}`);
+  if (customerPhone) lines.push(`الهاتف: ${String(customerPhone).trim()}`);
+  if (repName) lines.push(`المندوب/الفني: ${String(repName).trim()}`);
+  if (deviceModel) lines.push(`الجهاز: ${String(deviceModel).trim()}`);
+  if (serialNumber && String(serialNumber).trim()) {
+    lines.push(`السيريال: ${String(serialNumber).trim()}`);
+  }
+
+  if (Array.isArray(services) && services.length > 0) {
+    const srvText = services
+      .map(s => `${s.name || s.product_name || 'خدمة'} (${Number(s.total_price ?? s.unit_price ?? 0)} ج.م)`)
+      .join(' | ');
+    lines.push(`الخدمات: ${srvText}`);
+  }
+
+  if (Array.isArray(items) && items.length > 0) {
+    const itemsText = items
+      .map(it => `${it.product_name || it.name || 'صنف'} ×${Number(it.quantity ?? it.quantity_sold ?? 1)}${it.serial_numbers?.length ? ` [${it.serial_numbers.join(',')}]` : ''}`)
+      .join(' | ');
+    lines.push(`الأصناف/القطع: ${itemsText}`);
+  }
+
+  if (Number(serviceFee || 0) > 0) {
+    lines.push(`سعر الصيانة: ${Number(serviceFee).toFixed(2)} ج.م`);
+  }
+  if (totalAmount !== null && totalAmount !== undefined && Number.isFinite(Number(totalAmount))) {
+    lines.push(`الإجمالي: ${Number(totalAmount).toFixed(2)} ج.م`);
+  }
+  if (maintenanceNotes && String(maintenanceNotes).trim()) {
+    lines.push(`التقرير/الملاحظات: ${String(maintenanceNotes).trim()}`);
+  }
+
+  return lines.join('\n');
+};
+
+/**
+ * Print ONLY the QR code (with all full details embedded inside the QR payload)
+ * without any surrounding text headers, labels, or customer details.
  */
 export const printDeviceSticker = async ({
   serialNumber = '',
   deviceModel = '',
   customerName = '',
   customerPhone = '',
+  repName = '',
   orderNumber = '',
   invoiceNumber = '',
+  services = [],
+  items = [],
+  maintenanceNotes = '',
+  serviceFee = 0,
+  totalAmount = null,
   date = '',
+  qrText = '',
   qrDataUrl = null
-}) => {
-  const safeSerial = serialNumber ? String(serialNumber).trim() : '';
-  const scanUrl = generateDeviceScanUrl(safeSerial, orderNumber, invoiceNumber);
+} = {}) => {
+  const payloadText = (qrText && String(qrText).trim()) || buildFullStickerQrPayload({
+    serialNumber,
+    deviceModel,
+    customerName,
+    customerPhone,
+    repName,
+    orderNumber,
+    invoiceNumber,
+    services,
+    items,
+    maintenanceNotes,
+    serviceFee,
+    totalAmount,
+    date
+  });
 
   let finalQrUrl = qrDataUrl;
-  if (!finalQrUrl) {
+  if (!finalQrUrl || payloadText) {
     try {
-      finalQrUrl = await QRCode.toDataURL(scanUrl, {
-        width: 220,
+      finalQrUrl = await QRCode.toDataURL(payloadText, {
+        width: 280,
         margin: 1,
+        errorCorrectionLevel: 'M',
         color: { dark: '#000000', light: '#ffffff' }
       });
     } catch (e) {
@@ -43,29 +121,24 @@ export const printDeviceSticker = async ({
     }
   }
 
-  const printWindow = window.open('', '_blank', 'width=450,height=550');
+  const printWindow = window.open('', '_blank', 'width=400,height=400');
   if (!printWindow) {
-    alert('يرجى السماح بالنوافذ المنبثقة (Popups) لطباعة ملصق الاستيكر');
+    alert('يرجى السماح بالنوافذ المنبثقة (Popups) لطباعة ملصق الـ QR');
     return;
   }
 
-  const formattedDate = escapeHtml(date || new Date().toLocaleDateString('ar-EG'));
-  const docRef = escapeHtml(orderNumber ? `#أمر-${orderNumber}` : (invoiceNumber || ''));
-  const safeEscSerial = escapeHtml(safeSerial);
-  const safeDeviceModel = escapeHtml(deviceModel || 'جهاز صيانة');
-  const safeCustomerName = escapeHtml(customerName || 'عميل مسجل');
-  const safeCustomerPhone = escapeHtml(customerPhone || '');
   const safeQrSrc = sanitizeImageSrc(finalQrUrl);
+  const titleRef = escapeHtml((serialNumber && String(serialNumber).trim()) || invoiceNumber || (orderNumber ? `#${orderNumber}` : 'QR'));
 
   const html = `
     <!DOCTYPE html>
     <html lang="ar" dir="rtl">
     <head>
       <meta charset="UTF-8">
-      <title>استيكر جهاز - ${safeEscSerial || escapeHtml(invoiceNumber) || escapeHtml(orderNumber) || 'جهاز'}</title>
+      <title>QR - ${titleRef}</title>
       <style>
         @page {
-          size: 60mm 40mm;
+          size: 50mm 50mm;
           margin: 0;
         }
         * {
@@ -74,123 +147,30 @@ export const printDeviceSticker = async ({
           padding: 0;
         }
         html, body {
-          width: 60mm;
-          height: 40mm;
-          margin: 0 auto;
+          width: 100%;
+          height: 100%;
+          min-height: 100vh;
           background: #ffffff;
-          color: #000000;
-          font-family: 'Segoe UI', Tahoma, -apple-system, BlinkMacSystemFont, sans-serif;
-          direction: rtl;
-          text-align: right;
+          display: flex;
+          align-items: center;
+          justify-content: center;
           overflow: hidden;
           -webkit-print-color-adjust: exact;
           print-color-adjust: exact;
         }
-        .sticker-card {
-          width: 58mm;
-          height: 38mm;
-          margin: 1mm auto;
-          padding: 1.5mm 2mm;
-          border: 1px dashed #000000;
-          border-radius: 2mm;
-          display: flex;
-          flex-direction: column;
-          justify-content: space-between;
-        }
-        .header {
-          display: flex;
-          justify-content: space-between;
-          align-items: center;
-          border-bottom: 0.8px solid #000000;
-          padding-bottom: 0.8mm;
-          font-size: 7.5pt;
-          font-weight: 900;
-        }
-        .body {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          gap: 1.5mm;
-          flex: 1;
-          padding: 1mm 0;
-        }
-        .info {
-          flex: 1;
-          font-size: 6.5pt;
-          line-height: 1.25;
-          overflow: hidden;
-        }
-        .model {
-          font-size: 7.5pt;
-          font-weight: 900;
-          white-space: nowrap;
-          overflow: hidden;
-          text-overflow: ellipsis;
-          max-width: 32mm;
-        }
-        .sn {
-          font-family: monospace;
-          font-weight: 900;
-          font-size: 7.5pt;
-          color: #000000;
-          margin-top: 0.5mm;
-        }
-        .cust {
-          font-size: 6.5pt;
-          color: #222222;
-          white-space: nowrap;
-          overflow: hidden;
-          text-overflow: ellipsis;
-          max-width: 32mm;
-          margin-top: 0.5mm;
-        }
-        .qr-wrap {
-          width: 22mm;
-          height: 22mm;
-          display: flex;
-          flex-direction: column;
-          align-items: center;
-          justify-content: center;
-          flex-shrink: 0;
-        }
-        .qr-wrap img {
-          width: 21mm;
-          height: 21mm;
+        img.qr-only {
+          width: 42mm;
+          height: 42mm;
+          max-width: 90vw;
+          max-height: 90vh;
           object-fit: contain;
           image-rendering: pixelated;
-        }
-        .footer {
-          border-top: 0.8px solid #000000;
-          padding-top: 0.6mm;
-          text-align: center;
-          font-size: 5.5pt;
-          font-weight: bold;
-          line-height: 1.1;
+          display: block;
         }
       </style>
     </head>
     <body>
-      <div class="sticker-card">
-        <div class="header">
-          <span>مركز الصيانة والدعم الفني</span>
-          <span style="font-family: monospace;">${docRef}</span>
-        </div>
-        <div class="body">
-          <div class="info">
-            <div class="model">${safeDeviceModel}</div>
-            <div class="sn">S/N: ${safeEscSerial || 'بدون سيريال'}</div>
-            <div class="cust">العميل: ${safeCustomerName}</div>
-            ${safeCustomerPhone ? `<div class="cust" style="direction: ltr; text-align: right; font-family: monospace;">${safeCustomerPhone}</div>` : ''}
-            <div class="cust" style="font-size: 5.5pt; color: #555555;">تاريخ: ${formattedDate}</div>
-          </div>
-          <div class="qr-wrap">
-            ${safeQrSrc ? `<img src="${safeQrSrc}" alt="QR" />` : '<div style="font-size:6pt;">QR</div>'}
-          </div>
-        </div>
-        <div class="footer">
-          امسح الـ QR بكاميرا الهاتف لعرض سجل صيانة وقطع غيار الجهاز 📱
-        </div>
-      </div>
+      ${safeQrSrc ? `<img class="qr-only" src="${safeQrSrc}" alt="QR Code" />` : ''}
       <script>
         window.onload = function() {
           window.print();
@@ -200,6 +180,7 @@ export const printDeviceSticker = async ({
     </html>
   `;
 
+  printWindow.document.open();
   printWindow.document.write(html);
   printWindow.document.close();
 };

@@ -16,6 +16,15 @@ export function extractSerialFromScan(text) {
     } else if (trimmed.includes('?scan=') || trimmed.includes('&scan=')) {
       const match = trimmed.match(/[?&]scan=([^&#]+)/);
       if (match) return decodeURIComponent(match[1]).trim();
+    } else if (trimmed.includes('\n')) {
+      const serialMatch = trimmed.match(/^السيريال:\s*(.+)$/m);
+      if (serialMatch && serialMatch[1].trim() && serialMatch[1].trim() !== 'بدون سيريال') {
+        return serialMatch[1].trim();
+      }
+      const orderMatch = trimmed.match(/^رقم الأمر:\s*#?(?:أمر-)?(\d+)/m);
+      if (orderMatch) return `WO-${orderMatch[1]}`;
+      const invMatch = trimmed.match(/^رقم الفاتورة:\s*(.+)$/m);
+      if (invMatch && invMatch[1].trim()) return invMatch[1].trim();
     }
   } catch (e) {
     console.warn('URL parsing fallback:', e);

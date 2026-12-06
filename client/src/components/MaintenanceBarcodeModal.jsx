@@ -1,4 +1,4 @@
-import { printDeviceSticker } from '../utils/stickerPrinter';
+import { printDeviceSticker, buildFullStickerQrPayload } from '../utils/stickerPrinter';
 import React, { useState, useEffect, useRef } from 'react';
 import QRCode from 'qrcode';
 import JsBarcode from 'jsbarcode';
@@ -43,10 +43,21 @@ export default function MaintenanceBarcodeModal({ trip, onClose }) {
   const customer = trip?.assigned_customers && trip?.assigned_customers[0] ? trip.assigned_customers[0] : (trip?.invoices && trip?.invoices[0] ? trip.invoices[0] : null);
   const statusInfo = STATUS_MAP[trip?.maintenance_status] || STATUS_MAP.received;
 
-  // Direct Mobile Scan URL (Opens Device History Card immediately on phone camera scan!)
-  const scanUrl = typeof window !== 'undefined' 
-    ? `${window.location.origin}/?scan=${encodeURIComponent(serial || ('WO-' + (trip?.id || '0')))}`
-    : '';
+  // Self-contained full-data QR payload containing all work order & device details
+  const fullQrPayload = trip ? buildFullStickerQrPayload({
+    serialNumber: serial,
+    deviceModel: trip?.device_model || '',
+    customerName: customer?.business_name || customer?.customer_name || customer?.name || '',
+    customerPhone: customer?.phone || '',
+    repName: trip?.rep_name || '',
+    orderNumber: trip?.id || '',
+    invoiceNumber: trip?.linked_invoice_number || (trip?.invoices?.[0]?.invoice_number || ''),
+    items: (trip?.items || []).concat(trip?.invoices?.[0]?.items || []),
+    maintenanceNotes: trip?.technician_notes || trip?.maintenance_notes || '',
+    serviceFee: Number(trip?.service_fee || 0),
+    totalAmount: Number(trip?.total_amount || trip?.service_fee || 0),
+    date: formatDateSafe(trip?.created_at)
+  }) : '';
 
   // 1. Generate QR Code & Barcode
   useEffect(() => {
@@ -79,11 +90,11 @@ export default function MaintenanceBarcodeModal({ trip, onClose }) {
     renderBarcode(barcodeSvgRef.current);
     renderBarcode(stickerBarcodeSvgRef.current);
 
-    // QR Code with direct Mobile Inspection URL
-    if (scanUrl) {
-      QRCode.toDataURL(scanUrl, {
-        width: 180,
+    if (fullQrPayload) {
+      QRCode.toDataURL(fullQrPayload, {
+        width: 260,
         margin: 1,
+        errorCorrectionLevel: 'M',
         color: {
           dark: '#0f172a',
           light: '#ffffff'
@@ -92,7 +103,7 @@ export default function MaintenanceBarcodeModal({ trip, onClose }) {
         .then(url => setQrCodeDataUrl(url))
         .catch(err => console.error('Error generating QR code:', err));
     }
-  }, [trip, serial, scanUrl]);
+  }, [trip, serial, fullQrPayload]);
 
   // 2. Fetch full device maintenance history
   useEffect(() => {
@@ -119,9 +130,16 @@ export default function MaintenanceBarcodeModal({ trip, onClose }) {
       deviceModel: trip?.device_model,
       customerName: customer?.business_name || customer?.customer_name || customer?.name,
       customerPhone: customer?.phone,
+      repName: trip?.rep_name || '',
       orderNumber: trip?.id,
+      invoiceNumber: trip?.linked_invoice_number || (trip?.invoices?.[0]?.invoice_number || ''),
+      items: (trip?.items || []).concat(trip?.invoices?.[0]?.items || []),
+      maintenanceNotes: trip?.technician_notes || trip?.maintenance_notes || '',
+      serviceFee: Number(trip?.service_fee || 0),
+      totalAmount: Number(trip?.total_amount || trip?.service_fee || 0),
       date: formatDateSafe(trip?.created_at),
-      qrDataUrl
+      qrText: fullQrPayload,
+      qrDataUrl: qrCodeDataUrl
     });
   };
 
@@ -204,60 +222,17 @@ export default function MaintenanceBarcodeModal({ trip, onClose }) {
       `}</style>
 
       {/* ------------------------------------------------------------- */}
-      {/* 1. DEDICATED THERMAL STICKER (HIDDEN ON SCREEN, SHOWN ON PRINT)*/}
+      {/* 1. DEDICATED THERMAL STICKER (QR ONLY - HIDDEN ON SCREEN)     */}
       {/* ------------------------------------------------------------- */}
       <div 
         id="printable-thermal-sticker"
-        className="hidden print:block bg-white text-black font-sans leading-tight text-right dir-rtl"
-        dir="rtl"
+        className="hidden print:flex items-center justify-center bg-white"
       >
-        {/* Sticker Header */}
-        <div className="flex items-center justify-between border-b pb-1 mb-1">
-          <span className="font-black text-[11px] text-gray-900">مركز الصيانة والدعم الفني</span>
-          <span className="font-mono font-bold text-[9px] text-gray-700">#أمر-{trip.id}</span>
-        </div>
-
-        {/* Sticker Body: QR on one side, Barcode & Details on other */}
-        <div className="flex items-center justify-between gap-1.5 my-1">
-          
-          {/* Details & Barcode */}
-          <div className="flex-1 space-y-0.5 text-[9px]">
-            <div className="font-black text-[10px] text-gray-900 truncate">
-              {trip.device_model || 'جهاز صيانة'}
-            </div>
-            <div className="font-mono font-bold text-[9px] text-gray-800">
-              S/N: {serial || 'بدون سيريال'}
-            </div>
-            <div className="truncate text-[8.5px] text-gray-700">
-              العميل: {customer?.business_name || customer?.customer_name || customer?.name || 'مسجل'}
-            </div>
-            {customer?.phone && (
-              <div className="font-mono text-[8.5px] text-gray-600" dir="ltr">
-                {customer.phone}
-              </div>
-            )}
-            <div className="text-[7.5px] text-gray-500">
-              تاريخ: {formatDateSafe(trip.created_at)}
-            </div>
-          </div>
-
-          {/* QR Code */}
-          <div className="flex flex-col items-center justify-center shrink-0">
-            {qrCodeDataUrl ? (
-              <img src={qrCodeDataUrl} alt="QR" className="w-16 h-16 object-contain" />
-            ) : (
-              <div className="w-16 h-16 border flex items-center justify-center text-[7px]">QR</div>
-            )}
-          </div>
-        </div>
-
-        {/* Barcode SVG */}
-        <div className="flex flex-col items-center justify-center mt-0.5 pt-0.5 border-t">
-          <svg ref={stickerBarcodeSvgRef} className="max-w-[70mm] h-7"></svg>
-          <span className="text-[7px] text-gray-600 mt-0.5">
-            امسح الـ QR بكاميرا الهاتف لعرض سجل صيانة الجهاز وقطع الغيار
-          </span>
-        </div>
+        {qrCodeDataUrl ? (
+          <img src={qrCodeDataUrl} alt="QR Code" className="w-36 h-36 object-contain" />
+        ) : (
+          <div className="w-24 h-24 border flex items-center justify-center text-[7px]">QR</div>
+        )}
       </div>
 
       {/* ------------------------------------------------------------- */}

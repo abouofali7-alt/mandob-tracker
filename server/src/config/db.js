@@ -8,7 +8,7 @@ const bcrypt = require('bcryptjs');
 
 let db;
 
-const SCHEMA_VERSION = '2026.12.06.1';
+const SCHEMA_VERSION = '2026.12.06.2';
 
 const rawTursoUrl = process.env.TURSO_DATABASE_URL ? process.env.TURSO_DATABASE_URL.trim() : '';
 const rawTursoAuthToken = process.env.TURSO_AUTH_TOKEN ? process.env.TURSO_AUTH_TOKEN.trim() : '';
@@ -2199,9 +2199,12 @@ async function initDB() {
     console.error('Owner partner seeding warning:', e);
   }
 
-  // 11. Customer Signature on Delivery Column for Invoices
+  // 11. Customer Signature on Delivery & Deferred Work-Order Invoice Payload
   try {
     await db.runAsync("ALTER TABLE invoices ADD COLUMN customer_signature TEXT DEFAULT '';");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE trips ADD COLUMN pending_invoice_payload TEXT DEFAULT '';");
   } catch (e) {}
 
   await db.runAsync(`

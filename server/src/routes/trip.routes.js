@@ -14,7 +14,9 @@ const { computeProductLineCommission } = require('../utils/productCommission');
 const {
   validateAndPrepareDirectInvoice,
   commitDirectInvoiceInTx,
-  finalizeDirectInvoicePostCommit
+  finalizeDirectInvoicePostCommit,
+  preparePendingTripInvoice,
+  commitPendingTripInvoiceInTx
 } = require('../utils/directInvoiceHelper');
 
 // Helper: recompute users.is_on_trip (1 if rep has any 'in_progress' trip, else 0)
@@ -197,8 +199,9 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
     }
     const effectiveStockSource = (stock_source === 'vehicle' && resolvedVehicleId) ? 'vehicle' : 'main';
 
-    // If a deferred POS invoice payload was sent (not yet saved in DB), validate it before opening the transaction
+    // Validate deferred invoice payload without committing or deducting warehouse stock until Work Order completion!
     let preparedInvoiceData = null;
+    let normalizedPendingPayloadJson = '';
     if (pending_invoice_payload && !linked_invoice_id) {
       const effectivePendingPayload = {
         ...pending_invoice_payload,
@@ -214,6 +217,7 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
         return res.status(invCheck.earlyResponse.status).json(invCheck.earlyResponse.body);
       }
       preparedInvoiceData = invCheck.prepared;
+      normalizedPendingPayloadJson = JSON.stringify(effectivePendingPayload);
     }
 
     // Verify stock availability & serial numbers for non-invoice custody items
@@ -312,26 +316,21 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
       ? category 
       : 'maintenance';
 
-    // Begin atomic transactional dispatch creation (including deferred invoice commit if provided)
-    const { tripId, committedInvoiceResult } = await db.runInTransaction(async (tx) => {
-      let effectiveLinkedInvoiceId = linked_invoice_id ? Number(linked_invoice_id) : null;
-      let effectiveLinkedInvoiceNumber = linked_invoice_number ? String(linked_invoice_number).trim() : '';
-      let committedInv = null;
-
-      if (preparedInvoiceData && !effectiveLinkedInvoiceId) {
-        committedInv = await commitDirectInvoiceInTx({ tx, prepared: preparedInvoiceData });
-        effectiveLinkedInvoiceId = committedInv.invoiceId;
-        effectiveLinkedInvoiceNumber = committedInv.completeInvoice.invoice_number;
-      }
+    // Begin atomic transactional work-order creation (DO NOT deduct stock for converted invoices until completion)
+    const { tripId } = await db.runInTransaction(async (tx) => {
+      const effectiveLinkedInvoiceId = linked_invoice_id ? Number(linked_invoice_id) : null;
+      const effectiveLinkedInvoiceNumber = preparedInvoiceData
+        ? (preparedInvoiceData.invoiceNumber || (linked_invoice_number ? String(linked_invoice_number).trim() : ''))
+        : (linked_invoice_number ? String(linked_invoice_number).trim() : '');
 
       const tripResult = await tx.runAsync(
         `INSERT INTO trips (
           rep_id, status, work_order_status, category, notes, order_type, 
           maintenance_notes, service_fee, total_amount, device_model, serial_number, 
           maintenance_status, customer_location_id, customer_location_name, customer_location_address,
-          assigned_reps_json, vehicle_id, vehicle_name, stock_source, linked_invoice_id, linked_invoice_number
+          assigned_reps_json, vehicle_id, vehicle_name, stock_source, linked_invoice_id, linked_invoice_number, pending_invoice_payload
         ) 
-        VALUES (?, 'pending_start', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        VALUES (?, 'pending_start', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           primaryRepId, 
           validCategory,
@@ -351,7 +350,8 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
           resolvedVehicleName,
           effectiveStockSource,
           effectiveLinkedInvoiceId,
-          effectiveLinkedInvoiceNumber
+          effectiveLinkedInvoiceNumber,
+          normalizedPendingPayloadJson
         ]
       );
       const newTripId = tripResult.lastID;
@@ -370,7 +370,7 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
                consumed_at = CURRENT_TIMESTAMP,
                resource_id = CASE WHEN resource_id = 'deferred' OR resource_id = '' OR resource_id IS NULL THEN COALESCE(?, resource_id) ELSE resource_id END
            WHERE id = ? AND consumed_at IS NULL`,
-          [effectiveLinkedInvoiceId ? String(effectiveLinkedInvoiceId) : null, Number(action_request_id)]
+          [effectiveLinkedInvoiceId ? String(effectiveLinkedInvoiceId) : `WO-${newTripId}`, Number(action_request_id)]
         );
       }
 
@@ -450,20 +450,10 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
 
       await syncRepIsOnTrip(tx, repList.map(r => r.rep_id));
 
-      return { tripId: newTripId, committedInvoiceResult: committedInv };
+      return { tripId: newTripId };
     });
 
     const io = req.app.get('io');
-
-    // Post-commit finalization for deferred invoice (commissions + live socket + customer milestone)
-    if (committedInvoiceResult && preparedInvoiceData) {
-      await finalizeDirectInvoicePostCommit({
-        invoiceId: committedInvoiceResult.invoiceId,
-        prepared: preparedInvoiceData,
-        completeInvoice: committedInvoiceResult.completeInvoice,
-        io
-      });
-    }
 
     // Real-time notifications scoped to admins, ops staff, and assigned reps
     if (io) {
@@ -492,12 +482,13 @@ router.post('/dispatch', verifyToken, requireAdmin, async (req, res) => {
 
     res.status(201).json({ 
       success: true, 
-      message: committedInvoiceResult
-        ? `تم حفظ الفاتورة (#${committedInvoiceResult.completeInvoice.invoice_number}) واعتماد أمر الشغل (#${tripId}) وإشعار المناديب بنجاح`
+      message: preparedInvoiceData
+        ? `تم اعتماد أمر الشغل (#${tripId}) وربط مسودة الفاتورة (#${preparedInvoiceData.invoiceNumber}) — لن يتأثر رصيد المخزن حتى إتمام أمر الشغل`
         : 'تم تسليم العهدة واعتماد أمر الشغل وإشعار كافة المناديب بنجاح',
       tripId,
       assigned_reps_count: repList.length,
-      invoice: committedInvoiceResult ? committedInvoiceResult.completeInvoice : null
+      pending_invoice_deferred: Boolean(preparedInvoiceData),
+      invoice: null
     });
   } catch (err) {
     console.error('Dispatch error:', err);
@@ -1217,7 +1208,18 @@ router.post('/:id/settle', verifyToken, requireAdmin, async (req, res) => {
       }
     }
 
+    const pendingSettlePrepared = await preparePendingTripInvoice(trip, req.user);
+    let committedPendingSettleInv = null;
+
     await db.runInTransaction(async (tx) => {
+      if (pendingSettlePrepared) {
+        committedPendingSettleInv = await commitPendingTripInvoiceInTx({
+          tx,
+          tripId: trip.id,
+          prepared: pendingSettlePrepared
+        });
+      }
+
       // Claim settlement atomically
       const claim = await tx.runAsync(
         `UPDATE trips 
@@ -1313,6 +1315,15 @@ router.post('/:id/settle', verifyToken, requireAdmin, async (req, res) => {
     });
 
     const io = req.app.get('io');
+    if (committedPendingSettleInv && pendingSettlePrepared) {
+      await finalizeDirectInvoicePostCommit({
+        invoiceId: committedPendingSettleInv.invoiceId,
+        prepared: pendingSettlePrepared,
+        completeInvoice: committedPendingSettleInv.completeInvoice,
+        io
+      });
+    }
+
     if (io) {
       io.to('role:admin').to('perm:settlement').to('perm:active-trips').to('perm:work-plan').to(`user:${trip.rep_id}`).emit('trip-settled', { tripId, rep_id: trip.rep_id });
     }
@@ -1888,11 +1899,25 @@ router.post('/:id/confirm', verifyToken, requireAdmin, async (req, res) => {
       return res.status(409).json({ success: false, message: 'تم اعتماد أمر الشغل هذا بالفعل ولا يمكن تكرار الاعتماد' });
     }
 
-    // Calculate total order amount
+    const pendingConfirmPrepared = await preparePendingTripInvoice(trip, req.user);
+    let committedConfirmInv = null;
+
+    // Calculate total order amount (including any pending converted invoice about to commit)
     const invTotalRow = await db.getAsync('SELECT COALESCE(SUM(total_amount), 0) as total FROM invoices WHERE trip_id = ?', [tripId]);
-    const finalTotal = (invTotalRow && Number(invTotalRow.total) > 0) ? Number(invTotalRow.total) : Number(trip.service_fee || 0);
+    const pendingInvTotal = pendingConfirmPrepared ? Number(pendingConfirmPrepared.netTotal || 0) : 0;
+    const finalTotal = (invTotalRow && Number(invTotalRow.total) > 0)
+      ? (Number(invTotalRow.total) + pendingInvTotal)
+      : (pendingInvTotal > 0 ? pendingInvTotal : Number(trip.service_fee || 0));
 
     const settledReps = await db.runInTransaction(async (tx) => {
+      if (pendingConfirmPrepared) {
+        committedConfirmInv = await commitPendingTripInvoiceInTx({
+          tx,
+          tripId: trip.id,
+          prepared: pendingConfirmPrepared
+        });
+      }
+
       const claim = await tx.runAsync(`
         UPDATE trips 
         SET status = 'confirmed',
@@ -2008,6 +2033,15 @@ router.post('/:id/confirm', verifyToken, requireAdmin, async (req, res) => {
     });
 
     const io = req.app.get('io');
+    if (committedConfirmInv && pendingConfirmPrepared) {
+      await finalizeDirectInvoicePostCommit({
+        invoiceId: committedConfirmInv.invoiceId,
+        prepared: pendingConfirmPrepared,
+        completeInvoice: committedConfirmInv.completeInvoice,
+        io
+      });
+    }
+
     if (io) {
       let target = io.to('role:admin').to('perm:active-trips').to('perm:work-plan').to('perm:settlement');
       for (const r of settledReps) {
