@@ -18,7 +18,7 @@ const {
   getAttendanceSettings,
   resolveEffectiveShift
 } = require('../utils/shiftTime');
-const { getVehicleProductQty, adjustVehicleProductStock } = require('../utils/vehicleStock');
+const { getVehicleProductQty, adjustVehicleProductStock, computeVehicleStockShortages } = require('../utils/vehicleStock');
 const { computeProductLineCommission } = require('../utils/productCommission');
 const {
   validateAndPrepareDirectInvoice,
@@ -216,7 +216,8 @@ router.post('/dispatch', verifyToken, requireAdminOrPermission('work-plan', 'dis
       const effectivePendingPayload = {
         ...pending_invoice_payload,
         stock_source: pending_invoice_payload.stock_source || effectiveStockSource,
-        vehicle_id: pending_invoice_payload.vehicle_id !== undefined ? pending_invoice_payload.vehicle_id : resolvedVehicleId
+        vehicle_id: pending_invoice_payload.vehicle_id !== undefined ? pending_invoice_payload.vehicle_id : resolvedVehicleId,
+        defer_stock_check: true
       };
       const invCheck = await validateAndPrepareDirectInvoice({
         reqUser: req.user,
@@ -467,6 +468,15 @@ router.post('/dispatch', verifyToken, requireAdminOrPermission('work-plan', 'dis
       return { tripId: newTripId };
     });
 
+    const vehicleShortages = (effectiveStockSource === 'vehicle' && resolvedVehicleId)
+      ? (await computeVehicleStockShortages({
+          vehicleId: resolvedVehicleId,
+          pendingInvoicePayload: normalizedPendingPayloadJson || null,
+          extraItems: items,
+          executor: db
+        })).shortages
+      : [];
+
     const io = req.app.get('io');
 
     // Real-time notifications scoped to admins, ops staff, and assigned reps
@@ -481,8 +491,13 @@ router.post('/dispatch', verifyToken, requireAdminOrPermission('work-plan', 'dis
         rep_id: primaryRepId, 
         rep_ids: repIds, 
         category: validCategory, 
-        status: resolvedInitialStatus 
+        status: resolvedInitialStatus,
+        vehicle_shortages: vehicleShortages
       });
+
+      const shortageItemsText = vehicleShortages.length > 0
+        ? vehicleShortages.map(s => `${s.product_name} × ${s.shortage_qty}${s.has_serial ? ' (بسيريال)' : ''}`).join('، ')
+        : '';
 
       for (const rId of repIds) {
         io.to(`user:${rId}`).emit(`rep-notification-${rId}`, {
@@ -490,16 +505,32 @@ router.post('/dispatch', verifyToken, requireAdminOrPermission('work-plan', 'dis
           tripId,
           category: validCategory,
           status: resolvedInitialStatus,
+          vehicle_shortages: vehicleShortages,
           message: resolvedInitialStatus === 'preparing'
-            ? `يوجد أمر شغل جديد (#أمر-${tripId}) يجب تجهيزه الآن وتأكيد قطع العربية`
+            ? (vehicleShortages.length > 0
+                ? `يوجد أمر شغل جديد (#أمر-${tripId}) يجب تجهيزه — نقص بالعربية (${resolvedVehicleName}) مطلوب تحويله من المقر: ${shortageItemsText}`
+                : `يوجد أمر شغل جديد (#أمر-${tripId}) يجب تجهيزه الآن وتأكيد قطع العربية`)
             : `تم إسناد أمر شغل جديد لك (#${tripId})`
         });
+
+        if (vehicleShortages.length > 0) {
+          io.to(`user:${rId}`).emit(`rep-notification-${rId}`, {
+            type: 'vehicle_stock_shortage_transfer',
+            tripId,
+            vehicle_id: resolvedVehicleId,
+            vehicle_name: resolvedVehicleName,
+            shortages: vehicleShortages,
+            message: `📦 إشعار تحويل بضاعة للعربية (${resolvedVehicleName || `#${resolvedVehicleId}`}) لأمر الشغل #أمر-${tripId}: يرجى طلب تحويل [${shortageItemsText}] من المقر الرئيسي مع السريالات المطلوبة.`
+          });
+        }
       }
     }
 
     res.status(201).json({ 
       success: true, 
-      message: resolvedInitialStatus === 'preparing'
+      message: vehicleShortages.length > 0
+        ? `تم إنشاء أمر الشغل (#${tripId}) وإرسال إشعار للمندوب بالبضاعة المطلوب تحويلها للعربية من المقر الرئيسي (${vehicleShortages.length} صنف)`
+        : resolvedInitialStatus === 'preparing'
         ? `تم إرسال أمر الشغل (#${tripId}) لمرحلة التجهيز وإشعار المناديب المختارة بتجهيزه`
         : preparedInvoiceData
         ? `تم اعتماد أمر الشغل (#${tripId}) وربط مسودة الفاتورة (#${preparedInvoiceData.invoiceNumber}) — لن يتأثر رصيد المخزن حتى إتمام أمر الشغل`
@@ -508,6 +539,7 @@ router.post('/dispatch', verifyToken, requireAdminOrPermission('work-plan', 'dis
       status: resolvedInitialStatus,
       assigned_reps_count: repList.length,
       pending_invoice_deferred: Boolean(preparedInvoiceData),
+      vehicle_shortages: vehicleShortages,
       invoice: null
     });
   } catch (err) {
@@ -839,6 +871,22 @@ router.post('/:id/mark-prepared', verifyToken, async (req, res) => {
       return res.status(400).json({ success: false, message: 'أمر الشغل ليس في مرحلة التجهيز المبدئي' });
     }
 
+    if (trip.stock_source === 'vehicle' && trip.vehicle_id && !trip.linked_invoice_id && trip.pending_invoice_payload) {
+      const { shortages } = await computeVehicleStockShortages({
+        vehicleId: Number(trip.vehicle_id),
+        pendingInvoicePayload: trip.pending_invoice_payload,
+        executor: db
+      });
+      if (shortages.length > 0) {
+        const missingText = shortages.map(s => `${s.product_name} (ناقص ${s.shortage_qty})`).join('، ');
+        return res.status(400).json({
+          success: false,
+          message: `لا يمكن إنهاء التجهيز لوجود نقص بالعربية في: ${missingText}. يرجى إرسال طلب التحويل من المقر وانتظار موافقة أمين المخازن أولاً.`,
+          vehicle_shortages: shortages
+        });
+      }
+    }
+
     await db.runAsync(
       `UPDATE trips SET status = 'ready_to_confirm', work_order_status = 'ready_to_confirm' WHERE id = ?`,
       [tripId]
@@ -875,6 +923,22 @@ router.post('/:id/approve-execution', verifyToken, requireAdmin, async (req, res
 
     if (!['preparing', 'ready_to_confirm'].includes(trip.status)) {
       return res.status(400).json({ success: false, message: 'أمر الشغل تم تأكيده للبدء بالفعل أو ليس في مرحلة التجهيز' });
+    }
+
+    if (trip.stock_source === 'vehicle' && trip.vehicle_id && !trip.linked_invoice_id && trip.pending_invoice_payload) {
+      const { shortages } = await computeVehicleStockShortages({
+        vehicleId: Number(trip.vehicle_id),
+        pendingInvoicePayload: trip.pending_invoice_payload,
+        executor: db
+      });
+      if (shortages.length > 0) {
+        const missingText = shortages.map(s => `${s.product_name} (ناقص ${s.shortage_qty})`).join('، ');
+        return res.status(400).json({
+          success: false,
+          message: `تعذر تأكيد بدء التنفيذ لوجود نقص بالعربية في: ${missingText}. يجب إتمام طلب التحويل للعربية واعتماده من أمين المخازن أولاً.`,
+          vehicle_shortages: shortages
+        });
+      }
     }
 
     const assignedRepIds = await db.runInTransaction(async (tx) => {
@@ -1338,8 +1402,8 @@ router.get('/my-active', verifyToken, async (req, res) => {
     `, [trip.id]);
 
     // Stock requests linked to this trip (for Rep & Admin visibility during preparation)
-    const tripStockRequests = await db.allAsync(`
-      SELECT sr.*, p.name as product_name, p.code as product_code, p.unit, sw2.name as to_side_vehicle_name
+    const rawTripStockRequests = await db.allAsync(`
+      SELECT sr.*, p.name as product_name, p.code as product_code, p.unit, p.has_serial, sw2.name as to_side_vehicle_name
       FROM stock_requests sr
       JOIN products p ON p.id = sr.product_id
       LEFT JOIN side_warehouses sw2 ON sw2.id = sr.to_side_warehouse_id
@@ -1347,12 +1411,36 @@ router.get('/my-active', verifyToken, async (req, res) => {
       ORDER BY sr.id DESC
     `, [trip.id]);
 
+    const tripStockRequests = (rawTripStockRequests || []).map(sr => {
+      let parsedSerials = [];
+      if (sr.serial_numbers) {
+        try {
+          parsedSerials = typeof sr.serial_numbers === 'string' ? JSON.parse(sr.serial_numbers) : sr.serial_numbers;
+        } catch (_) {
+          parsedSerials = [];
+        }
+      }
+      return {
+        ...sr,
+        serial_numbers: Array.isArray(parsedSerials) ? parsedSerials : []
+      };
+    });
+
+    const vehicleShortages = (trip.stock_source === 'vehicle' && trip.vehicle_id && !trip.linked_invoice_id && trip.pending_invoice_payload)
+      ? (await computeVehicleStockShortages({
+          vehicleId: Number(trip.vehicle_id),
+          pendingInvoicePayload: trip.pending_invoice_payload,
+          executor: db
+        })).shortages
+      : [];
+
     res.json({
       success: true,
       trip,
       my_trips: myTripsSummary,
       custody: items,
       stock_requests: tripStockRequests,
+      vehicle_shortages: vehicleShortages,
       assigned_customers: resolvedAssignedCustomers,
       invoices
     });

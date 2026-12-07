@@ -857,7 +857,7 @@ router.get('/serials/lookup/:serial', verifyToken, requireAdminOrPermission('pur
 });
 
 // GET /api/purchases/serials/in-stock/:productId - List available in-stock serials
-router.get('/serials/in-stock/:productId', verifyToken, requireAdminOrPermission('purchases', 'sales', 'work-plan', 'side-warehouse', 'purchase-returns', 'returns', 'products', 'inventory-audit'), async (req, res) => {
+router.get('/serials/in-stock/:productId', verifyToken, async (req, res) => {
   try {
     const { productId } = req.params;
     const { warehouse, side_warehouse_id } = req.query; // optional 'main' | 'side', optional vehicle id

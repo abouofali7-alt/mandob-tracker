@@ -1,7 +1,7 @@
 const { db } = require('../config/db');
 const { checkAndTriggerCustomerMilestone } = require('./milestoneHelper');
 const { computeProductLineCommission } = require('./productCommission');
-const { resolveSideVehicleId, getVehicleProductQty, adjustVehicleProductStock } = require('./vehicleStock');
+const { resolveSideVehicleId, getVehicleProductQty, adjustVehicleProductStock, computeVehicleStockShortages } = require('./vehicleStock');
 
 /**
  * Computes and records employee commission for a direct/POS invoice.
@@ -341,7 +341,9 @@ async function validateAndPrepareDirectInvoice({ reqUser, headers = {}, body = {
     stock_source = 'main',
     vehicle_id = null,
     discount_request_id = null,
-    issuer_user_id = null
+    issuer_user_id = null,
+    defer_until_work_order = false,
+    defer_stock_check = false
   } = body;
 
   if (!items || !items.length) {
@@ -376,6 +378,7 @@ async function validateAndPrepareDirectInvoice({ reqUser, headers = {}, body = {
   // 2. Resolve Stock Source (Main Warehouse vs Side Vehicle for Work Orders) & Validate items
   const isWorkOrderMode = invoice_mode === 'work_order';
   const requestedStockSource = (isWorkOrderMode && stock_source === 'vehicle') ? 'vehicle' : 'main';
+  const isDeferredVehiclePrep = Boolean(isWorkOrderMode && requestedStockSource === 'vehicle' && (defer_until_work_order === true || defer_stock_check === true));
   let resolvedVehId = null;
   let resolvedVehName = '';
 
@@ -449,15 +452,20 @@ async function validateAndPrepareDirectInvoice({ reqUser, headers = {}, body = {
       if (requestedStockSource === 'vehicle') {
         const vehQty = await getVehicleProductQty(resolvedVehId, pId, db);
         if (vehQty < qty) {
-          return {
-            earlyResponse: {
-              status: 400,
-              body: {
-                success: false,
-                message: `الكمية المتاحة من (${product.name}) في العربية (${resolvedVehName || 'المحددة'}) هي ${vehQty} فقط، والمطلوب ${qty}`
+          const mainQty = Number(product.stock_quantity || 0);
+          if (!isDeferredVehiclePrep || (vehQty + mainQty < qty)) {
+            return {
+              earlyResponse: {
+                status: 400,
+                body: {
+                  success: false,
+                  message: isDeferredVehiclePrep
+                    ? `إجمالي الكمية المتاحة من (${product.name}) في العربية (${vehQty}) والمقر الرئيسي (${mainQty}) غير كافٍ للمطلوب (${qty})`
+                    : `الكمية المتاحة من (${product.name}) في العربية (${resolvedVehName || 'المحددة'}) هي ${vehQty} فقط، والمطلوب ${qty}`
+                }
               }
-            }
-          };
+            };
+          }
         }
       } else if (product.stock_quantity < qty) {
         return {
@@ -612,15 +620,20 @@ async function validateAndPrepareDirectInvoice({ reqUser, headers = {}, body = {
           if (requestedStockSource === 'vehicle') {
             const compVehQty = await getVehicleProductQty(resolvedVehId, comp.product_id, db);
             if (compVehQty < reqCompQty) {
-              return {
-                earlyResponse: {
-                  status: 400,
-                  body: {
-                    success: false,
-                    message: `الكمية المتاحة من الصنف (${comp.name}) الموجود داخل سلة (${product.name}) في العربية (${resolvedVehName || 'المحددة'}) غير كافية (المتاح بالعربية: ${compVehQty}، والمطلوب: ${reqCompQty})`
+              const compMainQty = Number(comp.stock_quantity || 0);
+              if (!isDeferredVehiclePrep || (compVehQty + compMainQty < reqCompQty)) {
+                return {
+                  earlyResponse: {
+                    status: 400,
+                    body: {
+                      success: false,
+                      message: isDeferredVehiclePrep
+                        ? `إجمالي الكمية المتاحة من الصنف (${comp.name}) داخل سلة (${product.name}) بالعربية (${compVehQty}) والمقر (${compMainQty}) غير كافٍ للمطلوب (${reqCompQty})`
+                        : `الكمية المتاحة من الصنف (${comp.name}) الموجود داخل سلة (${product.name}) في العربية (${resolvedVehName || 'المحددة'}) غير كافية (المتاح بالعربية: ${compVehQty}، والمطلوب: ${reqCompQty})`
+                    }
                   }
-                }
-              };
+                };
+              }
             }
           } else if (comp.stock_quantity < reqCompQty) {
             return {
@@ -644,13 +657,24 @@ async function validateAndPrepareDirectInvoice({ reqUser, headers = {}, body = {
             .map(s => String(s).trim())
             .filter(Boolean);
 
-          if (cleanCompSerials.length !== reqCompQty) {
+          if (!isDeferredVehiclePrep && cleanCompSerials.length !== reqCompQty) {
             return {
               earlyResponse: {
                 status: 400,
                 body: {
                   success: false,
                   message: `الصنف (${comp.name}) الموجود داخل سلة (${product.name}) مفعل به نظام السيريال، ويجب تحديد ${reqCompQty} سريالات بدقة (المحدد: ${cleanCompSerials.length})`
+                }
+              }
+            };
+          }
+          if (isDeferredVehiclePrep && cleanCompSerials.length > reqCompQty) {
+            return {
+              earlyResponse: {
+                status: 400,
+                body: {
+                  success: false,
+                  message: `عدد السيريالات المحددة للصنف (${comp.name}) داخل سلة (${product.name}) يتجاوز الكمية المطلوبة (${reqCompQty})`
                 }
               }
             };
@@ -724,13 +748,24 @@ async function validateAndPrepareDirectInvoice({ reqUser, headers = {}, body = {
       : (item.serials_text ? item.serials_text.split(/[\n,]+/).map(s => s.trim()).filter(Boolean) : []);
     const cleanSerials = rawSerials.map(s => String(s).trim()).filter(Boolean);
 
-    if (!isBundle && Boolean(product.has_serial) && cleanSerials.length !== qty) {
+    if (!isBundle && Boolean(product.has_serial) && !isDeferredVehiclePrep && cleanSerials.length !== qty) {
       return {
         earlyResponse: {
           status: 400,
           body: {
             success: false,
             message: `الصنف (${product.name}) مفعل به نظام السيريال، ويجب تحديد ${qty} سيريال بدقة للبيع (المحدد: ${cleanSerials.length})`
+          }
+        }
+      };
+    }
+    if (!isBundle && Boolean(product.has_serial) && isDeferredVehiclePrep && cleanSerials.length > qty) {
+      return {
+        earlyResponse: {
+          status: 400,
+          body: {
+            success: false,
+            message: `عدد السيريالات المحددة للصنف (${product.name}) يتجاوز الكمية المطلوبة (${qty})`
           }
         }
       };
@@ -944,6 +979,16 @@ async function validateAndPrepareDirectInvoice({ reqUser, headers = {}, body = {
 
   const workOrderRequestStatus = isWorkOrderMode ? (isAdminCaller ? 'ready' : 'pending_approval') : null;
 
+  let vehicleShortages = [];
+  if (isWorkOrderMode && requestedStockSource === 'vehicle' && resolvedVehId) {
+    const shRes = await computeVehicleStockShortages({
+      vehicleId: resolvedVehId,
+      pendingInvoicePayload: { items },
+      executor: db
+    });
+    vehicleShortages = shRes.shortages || [];
+  }
+
   return {
     prepared: {
       effectiveIssuerId,
@@ -955,6 +1000,8 @@ async function validateAndPrepareDirectInvoice({ reqUser, headers = {}, body = {
       requestedStockSource,
       resolvedVehId,
       resolvedVehName,
+      vehicleShortages,
+      hasVehicleShortage: vehicleShortages.length > 0,
       safeServiceFeeDirect,
       grossSubtotal,
       appliedDiscount,
@@ -1263,6 +1310,119 @@ async function finalizeDirectInvoicePostCommit({ invoiceId, prepared, completeIn
   await checkAndTriggerCustomerMilestone(prepared.targetCustomerId, io);
 }
 
+async function resolveMissingVehicleSerialsForTrip(trip, parsedPayload) {
+  if (!parsedPayload || parsedPayload.stock_source !== 'vehicle' || !parsedPayload.vehicle_id) {
+    return parsedPayload;
+  }
+  const vehicleId = Number(parsedPayload.vehicle_id);
+  const approvedRequests = await db.allAsync(
+    `SELECT product_id, serial_numbers
+     FROM stock_requests
+     WHERE trip_id = ? AND status = 'approved' AND COALESCE(serial_numbers, '') != ''
+     ORDER BY id ASC`,
+    [trip.id]
+  );
+
+  const preferredByProd = new Map();
+  for (const sr of approvedRequests || []) {
+    const pid = Number(sr.product_id);
+    let sns = [];
+    try {
+      sns = typeof sr.serial_numbers === 'string' ? JSON.parse(sr.serial_numbers) : sr.serial_numbers;
+    } catch (_) {
+      sns = [];
+    }
+    if (!Array.isArray(sns)) continue;
+    const list = preferredByProd.get(pid) || [];
+    for (const s of sns) {
+      const clean = String(s || '').trim();
+      if (clean && !list.includes(clean)) list.push(clean);
+    }
+    preferredByProd.set(pid, list);
+  }
+
+  const usedGlobal = new Set();
+  for (const it of parsedPayload.items || []) {
+    if (Array.isArray(it.serial_numbers)) {
+      it.serial_numbers.forEach(s => usedGlobal.add(String(s).trim()));
+    }
+    if (it.component_serials && typeof it.component_serials === 'object') {
+      Object.values(it.component_serials).forEach(arr => {
+        if (Array.isArray(arr)) arr.forEach(s => usedGlobal.add(String(s).trim()));
+      });
+    }
+  }
+
+  const pickSerialsForProduct = async (productId, existingSerials, requiredQty) => {
+    const result = (Array.isArray(existingSerials) ? existingSerials : [])
+      .map(s => String(s || '').trim())
+      .filter(Boolean);
+    if (result.length >= requiredQty) return result.slice(0, requiredQty);
+
+    const vehicleRows = await db.allAsync(
+      `SELECT serial_number FROM product_serials
+       WHERE product_id = ? AND status = 'in_stock' AND warehouse = 'side'
+         AND (side_warehouse_id = ? OR side_warehouse_id IS NULL)
+       ORDER BY id ASC`,
+      [productId, vehicleId]
+    );
+    const inVehSet = new Set((vehicleRows || []).map(r => String(r.serial_number).trim()));
+
+    const preferred = preferredByProd.get(Number(productId)) || [];
+    for (const sn of preferred) {
+      if (result.length >= requiredQty) break;
+      if (inVehSet.has(sn) && !usedGlobal.has(sn) && !result.includes(sn)) {
+        result.push(sn);
+        usedGlobal.add(sn);
+      }
+    }
+    for (const r of vehicleRows || []) {
+      if (result.length >= requiredQty) break;
+      const sn = String(r.serial_number).trim();
+      if (!usedGlobal.has(sn) && !result.includes(sn)) {
+        result.push(sn);
+        usedGlobal.add(sn);
+      }
+    }
+    return result;
+  };
+
+  const enrichedItems = [];
+  for (const item of parsedPayload.items || []) {
+    const pId = Number(item.product_id);
+    const qty = Number(item.quantity) || 1;
+    const prod = await db.getAsync('SELECT id, item_type, has_serial FROM products WHERE id = ?', [pId]);
+    if (!prod) {
+      enrichedItems.push(item);
+      continue;
+    }
+    if (prod.item_type === 'bundle') {
+      const comps = await db.allAsync(
+        `SELECT bi.product_id, bi.quantity as bundle_qty, p.has_serial
+         FROM product_bundle_items bi
+         JOIN products p ON bi.product_id = p.id
+         WHERE bi.bundle_id = ?`,
+        [pId]
+      );
+      const nextCompSerials = { ...(item.component_serials || {}) };
+      for (const comp of comps || []) {
+        if (!comp.has_serial) continue;
+        const reqCompQty = (Number(comp.bundle_qty) || 1) * qty;
+        const curArr = nextCompSerials[comp.product_id] || (item.bundle_serials && item.bundle_serials[comp.product_id]) || [];
+        nextCompSerials[comp.product_id] = await pickSerialsForProduct(comp.product_id, curArr, reqCompQty);
+      }
+      enrichedItems.push({ ...item, component_serials: nextCompSerials });
+    } else if (prod.has_serial) {
+      const nextSerials = await pickSerialsForProduct(pId, item.serial_numbers, qty);
+      enrichedItems.push({ ...item, serial_numbers: nextSerials });
+    } else {
+      enrichedItems.push(item);
+    }
+  }
+
+  return { ...parsedPayload, items: enrichedItems };
+}
+
 async function preparePendingTripInvoice(trip, fallbackUser) {
   if (!trip || !trip.pending_invoice_payload || trip.linked_invoice_id) {
     return null;
@@ -1279,6 +1439,8 @@ async function preparePendingTripInvoice(trip, fallbackUser) {
     return null;
   }
 
+  parsedPayload = await resolveMissingVehicleSerialsForTrip(trip, parsedPayload);
+
   const effectiveActor = {
     id: Number(parsedPayload.issuer_user_id || fallbackUser?.id || trip.rep_id || 1),
     role: 'admin'
@@ -1289,7 +1451,9 @@ async function preparePendingTripInvoice(trip, fallbackUser) {
     headers: {},
     body: {
       ...parsedPayload,
-      confirmed_reserved_stock: true
+      confirmed_reserved_stock: true,
+      defer_until_work_order: false,
+      defer_stock_check: false
     }
   });
 

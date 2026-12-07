@@ -8,7 +8,7 @@ const bcrypt = require('bcryptjs');
 
 let db;
 
-const SCHEMA_VERSION = '2026.12.07.1';
+const SCHEMA_VERSION = '2026.12.07.2';
 
 const rawTursoUrl = process.env.TURSO_DATABASE_URL ? process.env.TURSO_DATABASE_URL.trim() : '';
 const rawTursoAuthToken = process.env.TURSO_AUTH_TOKEN ? process.env.TURSO_AUTH_TOKEN.trim() : '';
@@ -2228,6 +2228,9 @@ async function initDB() {
   } catch (e) {}
   try {
     await db.runAsync("ALTER TABLE stock_requests ADD COLUMN trip_id INTEGER;");
+  } catch (e) {}
+  try {
+    await db.runAsync("ALTER TABLE stock_requests ADD COLUMN serial_numbers TEXT DEFAULT NULL;");
   } catch (e) {}
 
   // 13. Multi-Method / Split Invoice Payments

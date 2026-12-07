@@ -233,6 +233,8 @@ router.post('/direct', verifyToken, requireAdminOrPermission('sales', 'work-plan
         stock_source: prepared.requestedStockSource,
         vehicle_id: prepared.resolvedVehId,
         vehicle_name: prepared.resolvedVehName,
+        vehicle_shortages: prepared.vehicleShortages || [],
+        has_vehicle_shortage: Boolean(prepared.hasVehicleShortage),
         items: prepared.validatedItems.map(vi => ({
           product_id: vi.product_id,
           product_name: vi.product_name,
@@ -326,6 +328,8 @@ router.post('/direct', verifyToken, requireAdminOrPermission('sales', 'work-plan
         stock_source: prepared.requestedStockSource,
         vehicle_id: prepared.resolvedVehId,
         vehicle_name: prepared.resolvedVehName,
+        vehicle_shortages: prepared.vehicleShortages || [],
+        has_vehicle_shortage: Boolean(prepared.hasVehicleShortage),
         items: prepared.validatedItems.map(vi => ({
           product_id: vi.product_id,
           product_name: vi.product_name,

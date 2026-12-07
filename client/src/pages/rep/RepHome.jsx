@@ -47,11 +47,18 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
   });
   const [custody, setCustody] = useState([]);
   const [stockRequests, setStockRequests] = useState([]);
+  const [vehicleShortages, setVehicleShortages] = useState([]);
+  const [shortageNotification, setShortageNotification] = useState(null);
   const [catalogProducts, setCatalogProducts] = useState([]);
   const [transferProductId, setTransferProductId] = useState('');
   const [transferQty, setTransferQty] = useState('1');
   const [transferNotes, setTransferNotes] = useState('');
+  const [transferSerials, setTransferSerials] = useState([]);
+  const [availableMainSerials, setAvailableMainSerials] = useState([]);
+  const [loadingMainSerials, setLoadingMainSerials] = useState(false);
+  const [serialSearchFilter, setSerialSearchFilter] = useState('');
   const [submittingTransfer, setSubmittingTransfer] = useState(false);
+  const transferFormRef = useRef(null);
   const [markingPrepared, setMarkingPrepared] = useState(false);
   const [confirmingArrivalId, setConfirmingArrivalId] = useState(null);
   const [assignedCustomers, setAssignedCustomers] = useState([]);
@@ -231,6 +238,7 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
         setTripData(res.trip);
         setCustody(res.custody || []);
         setStockRequests(res.stock_requests || []);
+        setVehicleShortages(res.vehicle_shortages || []);
         setAssignedCustomers(res.assigned_customers || []);
         if (res.trip?.status === 'preparing' || res.trip?.status === 'ready_to_confirm') {
           api.getCatalogProducts().then(cRes => {
@@ -270,10 +278,67 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
     await loadMyTrip(numId);
   };
 
+  const selectedTransferProduct = catalogProducts.find(p => Number(p.id) === Number(transferProductId)) || null;
+
+  useEffect(() => {
+    setTransferSerials([]);
+    setSerialSearchFilter('');
+    if (!transferProductId || !selectedTransferProduct?.has_serial) {
+      setAvailableMainSerials([]);
+      return;
+    }
+    let cancelled = false;
+    setLoadingMainSerials(true);
+    api.getInStockSerials(transferProductId, 'main')
+      .then(res => {
+        if (cancelled) return;
+        if (res?.success && Array.isArray(res.serials)) {
+          setAvailableMainSerials(res.serials.map(s => s.serial_number));
+        } else {
+          setAvailableMainSerials(selectedTransferProduct.available_serials || []);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setAvailableMainSerials(selectedTransferProduct.available_serials || []);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingMainSerials(false);
+      });
+    return () => { cancelled = true; };
+  }, [transferProductId]);
+
+  const handleToggleTransferSerial = (sn) => {
+    const maxQty = Math.max(1, Number(transferQty) || 1);
+    setTransferSerials(prev => {
+      if (prev.includes(sn)) return prev.filter(s => s !== sn);
+      if (prev.length >= maxQty) {
+        alert(`تم اختيار الحد الأقصى (${maxQty}) مطابق للكمية المطلوبة للتحويل.`);
+        return prev;
+      }
+      return [...prev, sn];
+    });
+  };
+
+  const handleQuickSelectShortage = (shortage) => {
+    setTransferProductId(String(shortage.product_id));
+    setTransferQty(String(shortage.shortage_qty || 1));
+    setTransferNotes(`تحويل بضاعة ناقصة لأمر الشغل #أمر-${tripData?.id || ''} (${shortage.product_name})`);
+    if (transferFormRef.current) {
+      transferFormRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  };
+
   const handleSubmitVehicleTransfer = async (e) => {
     e.preventDefault();
     if (!tripData?.id || !tripData?.vehicle_id || !transferProductId || Number(transferQty) <= 0) {
       alert('يرجى اختيار الصنف والكمية المطلوبة لتحويلها للعربية');
+      return;
+    }
+    const reqQtyNum = Number(transferQty);
+    if (selectedTransferProduct?.has_serial && transferSerials.length !== reqQtyNum) {
+      alert(`الصنف (${selectedTransferProduct.name}) مفعل به تتبع السيريال — يرجى تحديد ${reqQtyNum} سيريال من المخزن الرئيسي للتحويل (المحدد حالياً: ${transferSerials.length}).`);
       return;
     }
     setSubmittingTransfer(true);
@@ -284,14 +349,17 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
         to_warehouse: 'side',
         to_side_warehouse_id: Number(tripData.vehicle_id),
         trip_id: Number(tripData.id),
-        quantity: Number(transferQty),
+        quantity: reqQtyNum,
+        serial_numbers: selectedTransferProduct?.has_serial ? transferSerials : undefined,
         notes: transferNotes.trim() || `تجهيز قطع لأمر شغل #أمر-${tripData.id}`
       });
       if (res.success) {
-        setActionMsg('📤 تم إرسال طلب تحويل القطع من المخزن الرئيسي للعربية إلى المدير وأمين المخازن');
+        setActionMsg('📤 تم إرسال طلب تحويل القطع والسريالات من المخزن الرئيسي للعربية إلى المدير وأمين المخازن');
         setTransferProductId('');
         setTransferQty('1');
         setTransferNotes('');
+        setTransferSerials([]);
+        setAvailableMainSerials([]);
         loadMyTrip(tripData.id);
         setTimeout(() => setActionMsg(''), 5000);
       }
@@ -585,6 +653,18 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
       }
     }
 
+    function onRepNotification(data) {
+      if (!data) return;
+      if (data.type === 'vehicle_stock_shortage_transfer') {
+        setShortageNotification(data);
+      }
+      if (data.message) {
+        setActionMsg(data.message);
+        setTimeout(() => setActionMsg(''), 8000);
+      }
+      loadMyTrip(data.tripId || undefined);
+    }
+
     socket.on('trip-dispatched', onTripEvent);
     socket.on('trip-preparing', onTripEvent);
     socket.on('trip-preparation-ready', onTripEvent);
@@ -600,6 +680,9 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
     socket.on('new-invoice', onTripEvent);
     socket.on('trip-maintenance-updated', onMaintenanceEvent);
     socket.on('fee-change-response', onFeeResponse);
+    if (user?.id) {
+      socket.on(`rep-notification-${user.id}`, onRepNotification);
+    }
 
     return () => {
       socket.off('trip-dispatched', onTripEvent);
@@ -617,8 +700,11 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
       socket.off('new-invoice', onTripEvent);
       socket.off('trip-maintenance-updated', onMaintenanceEvent);
       socket.off('fee-change-response', onFeeResponse);
+      if (user?.id) {
+        socket.off(`rep-notification-${user.id}`, onRepNotification);
+      }
     };
-  }, [tripData?.id]);
+  }, [tripData?.id, user?.id]);
 
   // --------------------------------------------------------------------------
   // Real-Time Background GPS Tracking Engine with Accuracy & Stationary Filters
@@ -814,8 +900,25 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
       {/* Action Notification Banner */}
       {actionMsg && (
         <div className="p-4 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-2xl text-xs sm:text-sm font-semibold flex items-center gap-2">
-          <CheckCircle2 className="w-5 h-5" />
+          <CheckCircle2 className="w-5 h-5 shrink-0" />
           <span>{actionMsg}</span>
+        </div>
+      )}
+
+      {/* Real-time Vehicle Stock Shortage Notification Toast */}
+      {shortageNotification && (
+        <div className="p-4 bg-rose-50 border-2 border-rose-300 text-rose-900 rounded-2xl text-xs space-y-1.5 shadow-sm">
+          <div className="flex items-center justify-between gap-2 font-black">
+            <span>🔔 إشعار تحويل بضاعة مطلوب للعربية</span>
+            <button
+              type="button"
+              onClick={() => setShortageNotification(null)}
+              className="text-[10px] px-2 py-0.5 bg-white border border-rose-200 rounded-lg cursor-pointer"
+            >
+              إغلاق
+            </button>
+          </div>
+          <p className="font-bold text-rose-800 leading-relaxed">{shortageNotification.message}</p>
         </div>
       )}
 
@@ -1065,9 +1168,60 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
             </div>
           </div>
 
+          {/* Persistent Vehicle Shortages Alert List */}
+          {vehicleShortages.length > 0 && (
+            <div className="bg-rose-50/90 border-2 border-rose-300 rounded-2xl p-3.5 space-y-2.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-black text-rose-900 flex items-center gap-1.5">
+                  <span>🚨 بضاعة غير متوفرة بالكامل بالعربية — مطلوب تحويل من المقر:</span>
+                </span>
+                <span className="text-[10px] font-bold bg-rose-600 text-white px-2 py-0.5 rounded-full">
+                  {vehicleShortages.length} صنف ناقص
+                </span>
+              </div>
+              <div className="space-y-1.5">
+                {vehicleShortages.map((s) => {
+                  const hasPendingReq = stockRequests.some(
+                    sr => Number(sr.product_id) === Number(s.product_id) && sr.status === 'pending'
+                  );
+                  return (
+                    <div key={s.product_id} className="bg-white p-2.5 rounded-xl border border-rose-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="space-y-0.5">
+                        <div className="font-bold text-slate-900 flex items-center gap-1.5 flex-wrap">
+                          <span>{s.product_name}</span>
+                          {Boolean(s.has_serial) && (
+                            <span className="text-[9px] bg-indigo-100 text-indigo-800 px-1.5 py-0.2 rounded font-bold">
+                              🏷️ يتطلب تحديد السريالات
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[10px] text-slate-600 font-mono">
+                          المطلوب: <b>{s.required_qty}</b> | بالعربية: <b>{s.vehicle_qty}</b> | الناقص للتحويل: <b className="text-rose-700">{s.shortage_qty}</b> | بالمقر: <b>{s.main_stock_qty}</b>
+                        </div>
+                      </div>
+                      {hasPendingReq ? (
+                        <span className="text-[10px] font-bold px-2.5 py-1 bg-amber-100 text-amber-800 rounded-lg border border-amber-200 shrink-0 text-center">
+                          ⏳ طلب التحويل مرسل وبانتظار الموافقة
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => handleQuickSelectShortage(s)}
+                          className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-[11px] font-bold shrink-0 cursor-pointer shadow-xs"
+                        >
+                          طلب تحويل ({s.shortage_qty}) + السريالات 📤
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* Request Stock Transfer from Main Warehouse to Trip Vehicle */}
           {tripData.vehicle_id && (
-            <form onSubmit={handleSubmitVehicleTransfer} className="bg-amber-50/70 border border-amber-200 rounded-2xl p-3.5 space-y-2.5 text-xs">
+            <form ref={transferFormRef} onSubmit={handleSubmitVehicleTransfer} className="bg-amber-50/70 border border-amber-200 rounded-2xl p-3.5 space-y-2.5 text-xs">
               <div className="font-bold text-amber-950 flex items-center justify-between">
                 <span>📤 طلب تحويل من المخزن الرئيسي إلى العربية ({tripData.vehicle_name || `#${tripData.vehicle_id}`})</span>
               </div>
@@ -1080,7 +1234,7 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
                   <option value="">-- اختر القطعة أو المنتج المطلوب من المخزن الرئيسي --</option>
                   {catalogProducts.map(p => (
                     <option key={p.id} value={p.id}>
-                      {p.name} (متاح بالمخزن: {p.stock_quantity} {p.unit || ''})
+                      {p.name} {p.has_serial ? '🏷️' : ''} (متاح بالمخزن: {p.stock_quantity} {p.unit || ''})
                     </option>
                   ))}
                 </select>
@@ -1088,11 +1242,82 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
                   type="number"
                   min="1"
                   value={transferQty}
-                  onChange={(e) => setTransferQty(e.target.value)}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setTransferQty(nextVal);
+                    const n = Math.max(0, Number(nextVal) || 0);
+                    setTransferSerials(prev => prev.length > n ? prev.slice(0, n) : prev);
+                  }}
                   placeholder="الكمية"
                   className="p-2 bg-white border border-amber-300 rounded-xl font-mono font-bold text-center"
                 />
               </div>
+
+              {/* Serial Selector when Product is Serialized */}
+              {selectedTransferProduct?.has_serial === 1 && (
+                <div className="bg-white border border-indigo-200 rounded-xl p-2.5 space-y-2">
+                  <div className="flex items-center justify-between flex-wrap gap-1.5">
+                    <span className="font-bold text-indigo-950 text-[11px]">
+                      🏷️ تحديد السريالات المطلوب تحويلها من المقر ({transferSerials.length} من {Number(transferQty) || 1}):
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      {availableMainSerials.length >= (Number(transferQty) || 1) && (
+                        <button
+                          type="button"
+                          onClick={() => setTransferSerials(availableMainSerials.slice(0, Math.max(1, Number(transferQty) || 1)))}
+                          className="px-2 py-0.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg text-[10px] font-bold cursor-pointer"
+                        >
+                          تحديد أول {Number(transferQty) || 1}
+                        </button>
+                      )}
+                      {transferSerials.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setTransferSerials([])}
+                          className="px-2 py-0.5 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-lg text-[10px] font-bold cursor-pointer"
+                        >
+                          مسح
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <input
+                    type="text"
+                    value={serialSearchFilter}
+                    onChange={(e) => setSerialSearchFilter(e.target.value)}
+                    placeholder="ابحث برقم السيريال المتاح بالمقر الرئيسي..."
+                    className="w-full p-1.5 bg-slate-50 border border-slate-200 rounded-lg text-[11px] font-mono outline-none"
+                  />
+                  {loadingMainSerials ? (
+                    <div className="text-[11px] text-slate-400 text-center py-2">جاري تحميل السريالات المتاحة بالمقر...</div>
+                  ) : availableMainSerials.length === 0 ? (
+                    <div className="text-[11px] text-rose-600 font-bold text-center py-2">لا توجد سريالات متاحة بالمقر الرئيسي لهذا الصنف حالياً</div>
+                  ) : (
+                    <div className="flex flex-wrap gap-1.5 max-h-32 overflow-y-auto p-1">
+                      {availableMainSerials
+                        .filter(sn => !serialSearchFilter.trim() || sn.toLowerCase().includes(serialSearchFilter.trim().toLowerCase()))
+                        .map(sn => {
+                          const isChosen = transferSerials.includes(sn);
+                          return (
+                            <button
+                              key={sn}
+                              type="button"
+                              onClick={() => handleToggleTransferSerial(sn)}
+                              className={`px-2 py-1 rounded-lg font-mono text-[10px] font-bold border transition-all cursor-pointer ${
+                                isChosen
+                                  ? 'bg-indigo-600 text-white border-indigo-600 shadow-2xs'
+                                  : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-indigo-400'
+                              }`}
+                            >
+                              {isChosen ? '✓ ' : ''}{sn}
+                            </button>
+                          );
+                        })}
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="flex flex-col sm:flex-row gap-2">
                 <input
                   type="text"
@@ -1117,17 +1342,28 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
             <div className="space-y-1.5 text-xs">
               <div className="font-bold text-slate-700">طلبات التحويل المرتبطة بالأمر:</div>
               {stockRequests.map(sr => (
-                <div key={sr.id} className="flex items-center justify-between p-2.5 bg-slate-50 border border-slate-200 rounded-xl">
-                  <span className="font-bold text-slate-800">{sr.product_name} × {sr.quantity}</span>
-                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                    sr.status === 'approved'
-                      ? 'bg-emerald-100 text-emerald-800'
-                      : sr.status === 'rejected'
-                      ? 'bg-rose-100 text-rose-800'
-                      : 'bg-amber-100 text-amber-800'
-                  }`}>
-                    {sr.status === 'approved' ? '✅ تم الصرف للعربية' : sr.status === 'rejected' ? '❌ مرفوض' : '⏳ بانتظار موافقة أمين المخازن/المدير'}
-                  </span>
+                <div key={sr.id} className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-slate-800">{sr.product_name} × {sr.quantity}</span>
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                      sr.status === 'approved'
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : sr.status === 'rejected'
+                        ? 'bg-rose-100 text-rose-800'
+                        : 'bg-amber-100 text-amber-800'
+                    }`}>
+                      {sr.status === 'approved' ? '✅ تم الصرف للعربية' : sr.status === 'rejected' ? '❌ مرفوض' : '⏳ بانتظار موافقة أمين المخازن/المدير'}
+                    </span>
+                  </div>
+                  {Array.isArray(sr.serial_numbers) && sr.serial_numbers.length > 0 && (
+                    <div className="flex flex-wrap gap-1">
+                      {sr.serial_numbers.map((sn, idx) => (
+                        <span key={idx} className="px-1.5 py-0.5 bg-indigo-50 border border-indigo-200 text-indigo-800 rounded font-mono text-[10px] font-bold">
+                          #{sn}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
               ))}
             </div>

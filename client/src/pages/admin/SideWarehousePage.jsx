@@ -945,8 +945,18 @@ export default function SideWarehousePage() {
                       <td className="py-3 px-4">
                         <div className="font-bold text-slate-700">{r.requester_name || 'مسؤول المخزون'}</div>
                       </td>
-                      <td className="py-3 px-4 text-slate-600 text-[11px] max-w-xs">
-                        {r.notes || '-'}
+                      <td className="py-3 px-4 text-slate-600 text-[11px] max-w-xs space-y-1">
+                        <div>{r.notes || '-'}</div>
+                        {Array.isArray(r.serial_numbers) && r.serial_numbers.length > 0 && (
+                          <div className="flex flex-wrap gap-1 pt-0.5">
+                            <span className="text-[9px] font-bold text-indigo-800">السيريالات المطلوبة:</span>
+                            {r.serial_numbers.map((sn, idx) => (
+                              <span key={idx} className="px-1.5 py-0.5 bg-indigo-50 border border-indigo-200 text-indigo-800 rounded font-mono text-[10px] font-bold">
+                                #{sn}
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-4 text-center">
                         <span className={`px-2.5 py-1 rounded-full text-[10px] font-bold inline-flex items-center gap-1 ${

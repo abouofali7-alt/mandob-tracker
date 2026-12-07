@@ -5,7 +5,8 @@ const { verifyToken, requireAdmin, requireAdminOrPermission } = require('../midd
 const {
   resolveSideVehicleId,
   getVehicleProductQty,
-  adjustVehicleProductStock
+  adjustVehicleProductStock,
+  computeVehicleStockShortages
 } = require('../utils/vehicleStock');
 
 // Helper: Compute unmistakable direction & source/destination labels for transfer logs and stock requests
@@ -777,6 +778,7 @@ router.post('/request-stock', verifyToken, async (req, res) => {
     to_side_warehouse_id = null,
     trip_id = null,
     quantity,
+    serial_numbers = null,
     notes
   } = req.body;
 
@@ -830,11 +832,58 @@ router.post('/request-stock', verifyToken, async (req, res) => {
       }
     }
 
+    // Validate serial_numbers if provided or required for serialized product transfer
+    const cleanSerials = Array.isArray(serial_numbers)
+      ? serial_numbers.map(s => String(s || '').trim()).filter(Boolean)
+      : [];
+    const mustRequireSerials = Boolean(product.has_serial) && (
+      Array.isArray(serial_numbers) ||
+      req.user.role === 'rep' ||
+      Boolean(resolvedTripId)
+    );
+
+    if (mustRequireSerials && cleanSerials.length !== qty) {
+      return res.status(400).json({
+        success: false,
+        message: `الصنف (${product.name}) مفعل به تتبع السيريال — يجب تحديد ${qty} سيريال بدقة للتحويل (المحدد: ${cleanSerials.length})`
+      });
+    }
+
+    if (cleanSerials.length > 0) {
+      const snSet = new Set();
+      for (const sn of cleanSerials) {
+        if (snSet.has(sn)) {
+          return res.status(400).json({ success: false, message: `السيريال (${sn}) مكرر في طلب التحويل` });
+        }
+        snSet.add(sn);
+
+        const sRec = await db.getAsync(
+          'SELECT * FROM product_serials WHERE product_id = ? AND serial_number = ?',
+          [product_id, sn]
+        );
+        if (!sRec) {
+          return res.status(400).json({ success: false, message: `السيريال (${sn}) غير مسجل للصنف (${product.name})` });
+        }
+        if (sRec.status !== 'in_stock') {
+          return res.status(400).json({ success: false, message: `السيريال (${sn}) غير متاح للتحويل (حالته: ${sRec.status})` });
+        }
+        if (from_warehouse === 'main') {
+          if (sRec.warehouse === 'side') {
+            return res.status(400).json({ success: false, message: `السيريال (${sn}) ليس في المقر الرئيسي` });
+          }
+        } else if (sRec.warehouse !== 'side' || (sRec.side_warehouse_id && Number(sRec.side_warehouse_id) !== Number(fromVId))) {
+          return res.status(400).json({ success: false, message: `السيريال (${sn}) غير موجود في العربية المصدر المحددة` });
+        }
+      }
+    }
+
+    const serialsJson = cleanSerials.length > 0 ? JSON.stringify(cleanSerials) : null;
+
     const result = await db.runAsync(`
       INSERT INTO stock_requests 
-      (request_number, product_id, from_warehouse, to_warehouse, side_warehouse_id, to_side_warehouse_id, trip_id, quantity, notes, requested_by_user_id, status)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
-    `, [requestNumber, product_id, from_warehouse, to_warehouse, fromVId || toVId || null, toVId || null, resolvedTripId, qty, notes || '', req.user.id]);
+      (request_number, product_id, from_warehouse, to_warehouse, side_warehouse_id, to_side_warehouse_id, trip_id, quantity, serial_numbers, notes, requested_by_user_id, status)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+    `, [requestNumber, product_id, from_warehouse, to_warehouse, fromVId || toVId || null, toVId || null, resolvedTripId, qty, serialsJson, notes || '', req.user.id]);
 
     const requestId = result.lastID;
 
@@ -855,6 +904,7 @@ router.post('/request-stock', verifyToken, async (req, res) => {
       to_vehicle_name: toVehicleObj?.name || null,
       trip_id: resolvedTripId,
       quantity: qty,
+      serial_numbers: cleanSerials,
       notes: notes || '',
       requested_by_user_id: req.user.id,
       requester_name: user?.name || req.user.username,
@@ -911,7 +961,21 @@ router.get('/stock-requests', verifyToken, async (req, res) => {
     query += ' ORDER BY sr.id DESC';
 
     const requests = await db.allAsync(query, params);
-    res.json({ success: true, requests: (requests || []).map(enrichTransferRoute) });
+    const enriched = (requests || []).map(r => {
+      let parsedSerials = [];
+      if (r.serial_numbers) {
+        try {
+          parsedSerials = typeof r.serial_numbers === 'string' ? JSON.parse(r.serial_numbers) : r.serial_numbers;
+        } catch (_) {
+          parsedSerials = [];
+        }
+      }
+      return enrichTransferRoute({
+        ...r,
+        serial_numbers: Array.isArray(parsedSerials) ? parsedSerials : []
+      });
+    });
+    res.json({ success: true, requests: enriched });
   } catch (err) {
     console.error('Error fetching stock requests:', err);
     res.status(500).json({ success: false, message: 'خطأ في جلب طلبات المخزون' });
@@ -946,6 +1010,17 @@ router.post('/stock-requests/:id/respond', verifyToken, requireAdminOrPermission
       return res.status(404).json({ success: false, message: 'المنتج غير موجود' });
     }
 
+    let effectiveSerials = Array.isArray(serial_numbers) ? serial_numbers : null;
+    if ((!effectiveSerials || effectiveSerials.length === 0) && request.serial_numbers) {
+      try {
+        const stored = typeof request.serial_numbers === 'string' ? JSON.parse(request.serial_numbers) : request.serial_numbers;
+        if (Array.isArray(stored) && stored.length > 0) {
+          effectiveSerials = stored;
+        }
+      } catch (_) {}
+    }
+
+    let tripReadyPromoted = false;
     if (action === 'approve') {
       const qty = Number(request.quantity);
       if (!Number.isInteger(qty) || qty <= 0) {
@@ -975,7 +1050,7 @@ router.post('/stock-requests/:id/respond', verifyToken, requireAdminOrPermission
           fromVehicleId: fromVId,
           toVehicleId: toVId,
           qty,
-          serialNumbers: serial_numbers,
+          serialNumbers: effectiveSerials,
           executor: tx
         });
 
@@ -990,12 +1065,31 @@ router.post('/stock-requests/:id/respond', verifyToken, requireAdminOrPermission
         `, [transferNumber, request.product_id, request.from_warehouse, request.to_warehouse, fromVId || toVId || null, toVId || null, qty, `بناءً على طلب صرف رقم ${request.request_number} - ${notes || ''}`, req.user.id]);
 
         if (request.trip_id) {
-          await tx.runAsync(`
-            UPDATE trips
-            SET status = 'ready_to_confirm',
-                work_order_status = 'ready_to_confirm'
-            WHERE id = ? AND status = 'preparing'
-          `, [Number(request.trip_id)]);
+          const linkedTrip = await tx.getAsync('SELECT * FROM trips WHERE id = ?', [Number(request.trip_id)]);
+          const pendingOther = await tx.getAsync(
+            "SELECT COUNT(*) as c FROM stock_requests WHERE trip_id = ? AND status = 'pending'",
+            [Number(request.trip_id)]
+          );
+          let remainingShortages = [];
+          if (linkedTrip && linkedTrip.stock_source === 'vehicle' && linkedTrip.vehicle_id && !linkedTrip.linked_invoice_id && linkedTrip.pending_invoice_payload) {
+            const shRes = await computeVehicleStockShortages({
+              vehicleId: Number(linkedTrip.vehicle_id),
+              pendingInvoicePayload: linkedTrip.pending_invoice_payload,
+              executor: tx
+            });
+            remainingShortages = shRes.shortages || [];
+          }
+          if ((Number(pendingOther?.c) || 0) === 0 && remainingShortages.length === 0) {
+            const promoUpd = await tx.runAsync(`
+              UPDATE trips
+              SET status = 'ready_to_confirm',
+                  work_order_status = 'ready_to_confirm'
+              WHERE id = ? AND status = 'preparing'
+            `, [Number(request.trip_id)]);
+            if (promoUpd && promoUpd.changes > 0) {
+              tripReadyPromoted = true;
+            }
+          }
         }
       });
     } else {
@@ -1025,13 +1119,13 @@ router.post('/stock-requests/:id/respond', verifyToken, requireAdminOrPermission
         storekeeper_notes: notes || ''
       });
       target.emit('stock-request-updated', updated);
-      if (action === 'approve' && request.trip_id) {
+      if (action === 'approve' && request.trip_id && tripReadyPromoted) {
         io.to('role:admin').to('perm:work-plan').to('perm:active-trips').to('perm:dispatch').emit('trip-preparation-ready', {
           tripId: Number(request.trip_id),
           stock_request_id: Number(id),
           product_name: product.name,
           quantity: request.quantity,
-          message: `تمت الموافقة على تحويل (${product.name}) وتجهيز أمر الشغل #أمر-${request.trip_id} — بانتظار تأكيد المدير للبدء`
+          message: `تمت الموافقة على تحويل (${product.name}) واكتمل تجهيز أمر الشغل #أمر-${request.trip_id} — بانتظار تأكيد المدير للبدء`
         });
       }
     }

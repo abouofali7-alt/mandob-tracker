@@ -2500,6 +2500,37 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
                     </div>
                   )}
                 </div>
+
+                {stockSource === 'vehicle' && selectedVehicleId && linkedInvoiceDraft && (() => {
+                  const missingNotes = [];
+                  for (const it of linkedInvoiceDraft.items || []) {
+                    const prod = products.find(p => Number(p.id) === Number(it.product_id));
+                    if (!prod || prod.item_type === 'service') continue;
+                    const qty = Number(it.quantity || 1);
+                    if (prod.item_type === 'bundle' && Array.isArray(prod.bundle_items)) {
+                      for (const bi of prod.bundle_items) {
+                        if (bi.item_type === 'service') continue;
+                        const reqQty = (Number(bi.quantity) || 1) * qty;
+                        const vehQty = Number(vehicleStockMap[bi.product_id] ?? 0);
+                        if (vehQty < reqQty) {
+                          missingNotes.push(`${bi.name} (مطلوب ${reqQty}، بالعربية ${vehQty})`);
+                        }
+                      }
+                    } else {
+                      const vehQty = Number(vehicleStockMap[prod.id] ?? 0);
+                      if (vehQty < qty) {
+                        missingNotes.push(`${prod.name} (مطلوب ${qty}، بالعربية ${vehQty})`);
+                      }
+                    }
+                  }
+                  if (missingNotes.length === 0) return null;
+                  return (
+                    <div className="p-2.5 bg-amber-50 border border-amber-300 rounded-xl text-[11px] font-bold text-amber-900 space-y-1">
+                      <div>⚠️ نقص بضاعة بالعربية المختارة — سيكتمل حفظ أمر الشغل تلقائياً ويُرسل إشعار للمندوب بطلب تحويل النواقص من المقر مع السريالات:</div>
+                      <div className="text-[10px] text-amber-800">{missingNotes.join(' • ')}</div>
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* ------------------------------------------------------------- */}
