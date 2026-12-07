@@ -8,7 +8,7 @@ const bcrypt = require('bcryptjs');
 
 let db;
 
-const SCHEMA_VERSION = '2026.12.06.3';
+const SCHEMA_VERSION = '2026.12.07.1';
 
 const rawTursoUrl = process.env.TURSO_DATABASE_URL ? process.env.TURSO_DATABASE_URL.trim() : '';
 const rawTursoAuthToken = process.env.TURSO_AUTH_TOKEN ? process.env.TURSO_AUTH_TOKEN.trim() : '';
@@ -2228,6 +2228,25 @@ async function initDB() {
   } catch (e) {}
   try {
     await db.runAsync("ALTER TABLE stock_requests ADD COLUMN trip_id INTEGER;");
+  } catch (e) {}
+
+  // 13. Multi-Method / Split Invoice Payments
+  try {
+    await db.runAsync("ALTER TABLE invoices ADD COLUMN payment_breakdown TEXT DEFAULT NULL;");
+  } catch (e) {}
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS invoice_payments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      invoice_id INTEGER NOT NULL,
+      payment_method TEXT NOT NULL,
+      amount REAL NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (invoice_id) REFERENCES invoices(id) ON DELETE CASCADE
+    );
+  `);
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_invoice_payments_inv ON invoice_payments(invoice_id);");
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_invoice_payments_method ON invoice_payments(payment_method);");
   } catch (e) {}
 
   await db.runAsync(`

@@ -12,6 +12,7 @@ import ManagerActionModal from '../../components/ManagerActionModal';
 import { useActionGuard } from '../../utils/actionGuard';
 import { useDebounce } from '../../hooks/useDebounce';
 import { printInvoiceDocument } from '../../utils/invoicePrinter';
+import { formatPaymentMethodSummary, parsePaymentBreakdown, getPaymentMethodLabel } from '../../utils/paymentFormat';
 
 export default function AllInvoicesPage() {
   const [transactions, setTransactions] = useState([]);
@@ -137,7 +138,8 @@ export default function AllInvoicesPage() {
         total_amount: Math.abs(Number(tx.total_amount) || 0),
         paid_amount: Number(tx.paid_amount) || 0,
         remaining_amount: Number(tx.remaining_amount) || 0,
-        payment_method: tx.payment_method || 'نقدي',
+        payment_method: tx.payment_method || 'cash',
+        payment_breakdown: tx.payment_breakdown || tx.full?.payment_breakdown || [],
         notes: tx.notes
       }
     });
@@ -492,8 +494,8 @@ export default function AllInvoicesPage() {
                         {t.rep_name}
                       </td>
                       <td className="py-3.5 px-4 text-center">
-                        <span className="text-[11px] text-slate-600 bg-slate-100 px-2 py-0.5 rounded-full inline-block">
-                          {t.payment_method || 'نقدي'}
+                        <span className="text-[11px] text-slate-700 bg-slate-100 px-2 py-0.5 rounded-full inline-block font-bold">
+                          {formatPaymentMethodSummary(t.payment_method, t.payment_breakdown)}
                         </span>
                       </td>
                       <td className={`py-3.5 px-4 text-center font-black font-mono text-sm ${amountColor}`}>
@@ -632,9 +634,19 @@ export default function AllInvoicesPage() {
                 <span className="text-base font-black font-mono text-white">{Math.abs(Number(viewTx.total_amount) || 0).toLocaleString('ar-EG')} ج.م</span>
               </div>
               <div className="flex items-center justify-between text-emerald-400 font-bold">
-                <span>المبلغ المسدد / المحصل:</span>
+                <span>المبلغ المسدد / المحصل ({getPaymentMethodLabel(viewTx.payment_method)}):</span>
                 <span className="font-mono">{Number(viewTx.paid_amount || 0).toLocaleString('ar-EG')} ج.م</span>
               </div>
+              {viewTx.payment_method === 'split' && parsePaymentBreakdown(viewTx.payment_breakdown || viewTx.full?.payment_breakdown).length > 0 && (
+                <div className="bg-slate-800/80 rounded-xl p-2 space-y-1 text-[11px] border border-slate-700">
+                  {parsePaymentBreakdown(viewTx.payment_breakdown || viewTx.full?.payment_breakdown).map((leg, i) => (
+                    <div key={i} className="flex items-center justify-between text-slate-200">
+                      <span>• {getPaymentMethodLabel(leg.method)}</span>
+                      <span className="font-mono font-bold text-emerald-300">{Number(leg.amount).toLocaleString('ar-EG')} ج.م</span>
+                    </div>
+                  ))}
+                </div>
+              )}
               {Number(viewTx.remaining_amount) > 0 && (
                 <div className="flex items-center justify-between text-amber-400 font-bold border-t border-white/10 pt-1.5">
                   <span>المتبقي على الحساب (آجل):</span>

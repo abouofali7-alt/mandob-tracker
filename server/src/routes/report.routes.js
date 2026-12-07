@@ -319,8 +319,9 @@ router.get('/cash-flow', verifyToken, requireReports, async (req, res) => {
     const dateClause = from_date && to_date ? 'AND date(created_at) >= date(?) AND date(created_at) <= date(?)' : '';
 
     // Cash Inflows:
-    // 1. Sales collected directly
-    const salesCash = await db.getAsync(`
+    // 1. Sales collected directly (non-split invoices + split payment legs)
+    const invDateClause = from_date && to_date ? 'AND date(i.created_at) >= date(?) AND date(i.created_at) <= date(?)' : '';
+    const salesCashSingle = await db.getAsync(`
       SELECT 
         COALESCE(SUM(paid_amount), 0) as total,
         COALESCE(SUM(CASE WHEN payment_method = 'cash' OR payment_method IS NULL THEN paid_amount ELSE 0 END), 0) as cash,
@@ -328,8 +329,26 @@ router.get('/cash-flow', verifyToken, requireReports, async (req, res) => {
         COALESCE(SUM(CASE WHEN payment_method = 'vodafone_cash' THEN paid_amount ELSE 0 END), 0) as vodafone_cash,
         COALESCE(SUM(CASE WHEN payment_method IN ('bank', 'card', 'check') THEN paid_amount ELSE 0 END), 0) as bank
       FROM invoices
-      WHERE 1=1 ${dateClause}
+      WHERE COALESCE(payment_method, 'cash') != 'split' ${dateClause}
     `, dateParams);
+    const salesCashSplit = await db.getAsync(`
+      SELECT 
+        COALESCE(SUM(ip.amount), 0) as total,
+        COALESCE(SUM(CASE WHEN ip.payment_method = 'cash' THEN ip.amount ELSE 0 END), 0) as cash,
+        COALESCE(SUM(CASE WHEN ip.payment_method = 'instapay' THEN ip.amount ELSE 0 END), 0) as instapay,
+        COALESCE(SUM(CASE WHEN ip.payment_method = 'vodafone_cash' THEN ip.amount ELSE 0 END), 0) as vodafone_cash,
+        COALESCE(SUM(CASE WHEN ip.payment_method IN ('bank', 'card', 'check') THEN ip.amount ELSE 0 END), 0) as bank
+      FROM invoice_payments ip
+      JOIN invoices i ON ip.invoice_id = i.id
+      WHERE 1=1 ${invDateClause}
+    `, dateParams);
+    const salesCash = {
+      total: (salesCashSingle?.total || 0) + (salesCashSplit?.total || 0),
+      cash: (salesCashSingle?.cash || 0) + (salesCashSplit?.cash || 0),
+      instapay: (salesCashSingle?.instapay || 0) + (salesCashSplit?.instapay || 0),
+      vodafone_cash: (salesCashSingle?.vodafone_cash || 0) + (salesCashSplit?.vodafone_cash || 0),
+      bank: (salesCashSingle?.bank || 0) + (salesCashSplit?.bank || 0)
+    };
 
     // 2. Customer Collections
     const customerCollections = await db.getAsync(`
@@ -476,7 +495,14 @@ router.get('/sales', verifyToken, requireReports, async (req, res) => {
       }
     }
     if (customer_id) { query += ' AND inv.customer_id = ?'; params.push(customer_id); }
-    if (payment_method && payment_method !== 'all') { query += ' AND inv.payment_method = ?'; params.push(payment_method); }
+    if (payment_method && payment_method !== 'all') {
+      if (payment_method === 'split') {
+        query += " AND inv.payment_method = 'split'";
+      } else {
+        query += " AND (inv.payment_method = ? OR (inv.payment_method = 'split' AND EXISTS (SELECT 1 FROM invoice_payments ip WHERE ip.invoice_id = inv.id AND ip.payment_method = ?)))";
+        params.push(payment_method, payment_method);
+      }
+    }
 
     query += ' ORDER BY inv.id DESC';
     const invoices = await db.allAsync(query, params);
@@ -914,16 +940,35 @@ router.get('/dashboard-charts', verifyToken, requireReports, async (req, res) =>
       });
     }
 
-    // 2. Payment Methods distribution
-    const payMethodsRaw = await db.allAsync(`
+    // 2. Payment Methods distribution (including split invoice legs)
+    const payMethodsSingle = await db.allAsync(`
       SELECT 
         COALESCE(payment_method, 'cash') as method,
         COUNT(*) as count,
         COALESCE(SUM(paid_amount), 0) as total_paid,
         COALESCE(SUM(remaining_amount), 0) as total_remaining
       FROM invoices
+      WHERE COALESCE(payment_method, 'cash') != 'split'
       GROUP BY COALESCE(payment_method, 'cash')
     `);
+    const payMethodsSplit = await db.allAsync(`
+      SELECT
+        ip.payment_method as method,
+        COUNT(*) as count,
+        COALESCE(SUM(ip.amount), 0) as total_paid,
+        0 as total_remaining
+      FROM invoice_payments ip
+      GROUP BY ip.payment_method
+    `);
+    const mergedPayMap = new Map();
+    [...payMethodsSingle, ...payMethodsSplit].forEach(row => {
+      const cur = mergedPayMap.get(row.method) || { method: row.method, count: 0, total_paid: 0, total_remaining: 0 };
+      cur.count += Number(row.count || 0);
+      cur.total_paid += Number(row.total_paid || 0);
+      cur.total_remaining += Number(row.total_remaining || 0);
+      mergedPayMap.set(row.method, cur);
+    });
+    const payMethodsRaw = [...mergedPayMap.values()];
 
     let totalCreditAll = 0;
     const paymentMethods = [];

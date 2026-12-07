@@ -122,10 +122,16 @@ router.post('/', verifyToken, requireAdmin, async (req, res) => {
 // 7. GET /api/partners/overview/hub - Executive Financial Hub linking all business accounts
 router.get('/overview/hub', verifyToken, requirePartnersAccess, async (req, res) => {
   try {
-    // A. Inflows
+    // A. Inflows (non-split invoices + per-channel split invoice_payments)
     const invoiceInflows = await db.allAsync(`
       SELECT COALESCE(payment_method, 'cash') as method, SUM(paid_amount) as total
       FROM invoices
+      WHERE COALESCE(payment_method, 'cash') != 'split'
+      GROUP BY method
+    `);
+    const splitInvoiceInflows = await db.allAsync(`
+      SELECT COALESCE(payment_method, 'cash') as method, SUM(amount) as total
+      FROM invoice_payments
       GROUP BY method
     `);
     const customerInflows = await db.allAsync(`
@@ -179,7 +185,7 @@ router.get('/overview/hub', verifyToken, requirePartnersAccess, async (req, res)
       return 'cash';
     };
 
-    [...invoiceInflows, ...customerInflows, ...partnerInflows].forEach(row => {
+    [...invoiceInflows, ...splitInvoiceInflows, ...customerInflows, ...partnerInflows].forEach(row => {
       const m = normalizeMethod(row.method);
       treasury[m] = (treasury[m] || 0) + (row.total || 0);
     });

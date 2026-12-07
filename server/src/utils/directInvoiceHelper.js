@@ -240,6 +240,79 @@ async function calculateAndRecordEmployeeCommission({
   }
 }
 
+function normalizeSplitChannel(method) {
+  const m = String(method || '').trim().toLowerCase();
+  if (m === 'cash' || m.includes('نقد')) return 'cash';
+  if (m === 'vodafone_cash' || m === 'wallet' || m.includes('فودافون') || m.includes('محفظ')) return 'vodafone_cash';
+  if (m === 'instapay' || m.includes('انستا')) return 'instapay';
+  if (m === 'bank' || m === 'card' || m === 'check' || m.includes('بنك')) return 'bank';
+  return null;
+}
+
+function validateAndNormalizeSplitPayments({ paymentMethod, paymentBreakdown, netTotal }) {
+  if (paymentMethod !== 'split') {
+    return { error: null, splits: null };
+  }
+  const roundedTotal = Math.round((Number(netTotal) || 0) * 100) / 100;
+  if (roundedTotal <= 0) {
+    return { error: 'لا يمكن استخدام الدفع المتعدد لفاتورة قيمتها صفر.', splits: null };
+  }
+
+  let rawList = paymentBreakdown;
+  if (typeof rawList === 'string') {
+    try { rawList = JSON.parse(rawList); } catch (_) { rawList = []; }
+  }
+  if (!Array.isArray(rawList) && rawList && typeof rawList === 'object') {
+    rawList = Object.entries(rawList).map(([method, amount]) => ({ method, amount }));
+  }
+  if (!Array.isArray(rawList)) {
+    return { error: 'بيانات تقسيم الدفع المتعدد غير صالحة.', splits: null };
+  }
+
+  const merged = new Map();
+  for (const entry of rawList) {
+    if (!entry) continue;
+    const ch = normalizeSplitChannel(entry.method || entry.payment_method);
+    const amt = Number(entry.amount);
+    if (!Number.isFinite(amt) || amt < 0) {
+      return { error: 'مبالغ الدفع المتعدد يجب أن تكون أرقاماً صالحة غير سالبة.', splits: null };
+    }
+    if (amt === 0) continue;
+    if (!ch) {
+      return { error: `وسيلة الدفع (${entry.method || entry.payment_method}) غير مدعومة في الدفع المتعدد.`, splits: null };
+    }
+    const cleanAmt = Math.round(amt * 100) / 100;
+    merged.set(ch, Math.round(((merged.get(ch) || 0) + cleanAmt) * 100) / 100);
+  }
+
+  const splits = [...merged.entries()]
+    .filter(([, amount]) => amount > 0)
+    .map(([method, amount]) => ({ method, amount }));
+
+  if (splits.length < 2) {
+    return { error: 'في الدفع المتعدد يجب توزيع المبلغ على وسيلتين دفع على الأقل (مثل نقدي + محفظة أو إنستاباي).', splits: null };
+  }
+
+  const sum = Math.round(splits.reduce((acc, s) => acc + s.amount, 0) * 100) / 100;
+  const diff = Math.round((roundedTotal - sum) * 100) / 100;
+  if (Math.abs(diff) > 0.01) {
+    return {
+      error: `مجموع المبالغ في الدفع المتعدد (${sum.toFixed(2)} ج.م) يجب أن يساوي إجمالي الفاتورة بالكامل (${roundedTotal.toFixed(2)} ج.م).`,
+      splits: null
+    };
+  }
+
+  if (diff !== 0) {
+    let maxIdx = 0;
+    for (let i = 1; i < splits.length; i++) {
+      if (splits[i].amount > splits[maxIdx].amount) maxIdx = i;
+    }
+    splits[maxIdx].amount = Math.round((splits[maxIdx].amount + diff) * 100) / 100;
+  }
+
+  return { error: null, splits };
+}
+
 /**
  * Runs read-only validation and builds all normalized invoice payloads before DB insertion.
  */
@@ -252,6 +325,7 @@ async function validateAndPrepareDirectInvoice({ reqUser, headers = {}, body = {
     discount_notes = '',
     payment_method = 'cash',
     payment_status = 'paid',
+    payment_breakdown = null,
     paid_amount,
     due_date,
     notes = '',
@@ -474,12 +548,23 @@ async function validateAndPrepareDirectInvoice({ reqUser, headers = {}, body = {
       }
     }
 
+    const installFeeToDeduct = (product.item_type === 'bundle' && !isWorkOrderMode)
+      ? Math.max(0, Number(product.installation_fee || 0))
+      : 0;
+    const rawWholesale = (product.wholesale_price && product.wholesale_price > 0)
+      ? Number(product.wholesale_price)
+      : Number(product.unit_price);
+    const baseCatalogRetail = Math.max(0, Math.round((Number(product.unit_price) - installFeeToDeduct) * 100) / 100);
+    const baseCatalogWholesale = Math.max(0, Math.round((rawWholesale - installFeeToDeduct) * 100) / 100);
+
     const clientUnitPrice = Number(item.unit_price);
     const effectiveUnitPrice = sale_type === 'wholesale'
-      ? (product.wholesale_price && product.wholesale_price > 0 ? Number(product.wholesale_price) : Number(product.unit_price))
+      ? baseCatalogWholesale
       : (isAdminCaller && item.unit_price !== undefined && item.unit_price !== null && Number.isFinite(clientUnitPrice) && clientUnitPrice >= 0
-          ? clientUnitPrice
-          : Number(product.unit_price));
+          ? (product.item_type === 'bundle' && !isWorkOrderMode && installFeeToDeduct > 0
+              ? Math.min(clientUnitPrice, baseCatalogRetail)
+              : clientUnitPrice)
+          : baseCatalogRetail);
 
     const rawItemPrice = qty * effectiveUnitPrice;
     const dType = item.discount_type === 'percent' ? 'percent' : 'fixed';
@@ -723,8 +808,8 @@ async function validateAndPrepareDirectInvoice({ reqUser, headers = {}, body = {
       unit_price: effectiveUnitPrice,
       total_price: itemTotal,
       item_type: product.item_type,
-      installation_fee: Number(product.installation_fee || 0),
-      installation_rep_commission: Number(product.installation_rep_commission || 0),
+      installation_fee: isWorkOrderMode ? Number(product.installation_fee || 0) : 0,
+      installation_rep_commission: isWorkOrderMode ? Number(product.installation_rep_commission || 0) : 0,
       serial_numbers: cleanSerials,
       discount_type: dType,
       discount_percent: dPercent,
@@ -798,11 +883,27 @@ async function validateAndPrepareDirectInvoice({ reqUser, headers = {}, body = {
   const netTotal = Math.max(0, grossSubtotal - appliedDiscount);
 
   // 4. Payment calculations
-  const finalPaymentStatus = payment_status || 'paid';
+  const normalizedPaymentMethod = String(payment_method || 'cash').trim() || 'cash';
+  const splitCheck = validateAndNormalizeSplitPayments({
+    paymentMethod: normalizedPaymentMethod,
+    paymentBreakdown: payment_breakdown,
+    netTotal
+  });
+  if (splitCheck.error) {
+    return {
+      earlyResponse: { status: 400, body: { success: false, message: splitCheck.error } }
+    };
+  }
+
+  let finalPaymentStatus = payment_status || 'paid';
   let paidAmt = netTotal;
   let remainingAmt = 0;
 
-  if (finalPaymentStatus === 'credit') {
+  if (normalizedPaymentMethod === 'split') {
+    finalPaymentStatus = 'paid';
+    paidAmt = netTotal;
+    remainingAmt = 0;
+  } else if (finalPaymentStatus === 'credit') {
     paidAmt = 0;
     remainingAmt = netTotal;
   } else if (finalPaymentStatus === 'partial') {
@@ -862,7 +963,8 @@ async function validateAndPrepareDirectInvoice({ reqUser, headers = {}, body = {
       finalPaymentStatus,
       paidAmt,
       remainingAmt,
-      paymentMethod: payment_method || 'cash',
+      paymentMethod: normalizedPaymentMethod,
+      paymentBreakdown: splitCheck.splits,
       dueDate: due_date || null,
       notes: notes || '',
       deviceModel: device_model || '',
@@ -902,6 +1004,7 @@ async function commitDirectInvoiceInTx({ tx, prepared }) {
     paidAmt,
     remainingAmt,
     paymentMethod,
+    paymentBreakdown,
     dueDate,
     notes,
     deviceModel,
@@ -942,10 +1045,14 @@ async function commitDirectInvoiceInTx({ tx, prepared }) {
     }
   }
 
+  const serializedBreakdown = Array.isArray(paymentBreakdown) && paymentBreakdown.length > 0
+    ? JSON.stringify(paymentBreakdown)
+    : null;
+
   const invoiceResult = await tx.runAsync(
     `INSERT INTO invoices 
-     (invoice_number, trip_id, rep_id, customer_id, total_amount, subtotal, discount_amount, discount_notes, payment_status, paid_amount, remaining_amount, payment_method, due_date, notes, service_fee, device_model, serial_number, is_direct_sale, sale_type, customer_location_id, customer_location_name, customer_location_address, invoice_mode, work_order_request_status, stock_source, vehicle_id, vehicle_name)
-     VALUES (?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     (invoice_number, trip_id, rep_id, customer_id, total_amount, subtotal, discount_amount, discount_notes, payment_status, paid_amount, remaining_amount, payment_method, payment_breakdown, due_date, notes, service_fee, device_model, serial_number, is_direct_sale, sale_type, customer_location_id, customer_location_name, customer_location_address, invoice_mode, work_order_request_status, stock_source, vehicle_id, vehicle_name)
+     VALUES (?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       invoiceNumber,
       effectiveIssuerId,
@@ -958,6 +1065,7 @@ async function commitDirectInvoiceInTx({ tx, prepared }) {
       paidAmt,
       remainingAmt,
       paymentMethod,
+      serializedBreakdown,
       dueDate,
       notes,
       safeServiceFeeDirect,
@@ -976,6 +1084,15 @@ async function commitDirectInvoiceInTx({ tx, prepared }) {
   );
 
   const newInvoiceId = invoiceResult.lastID;
+
+  if (Array.isArray(paymentBreakdown) && paymentBreakdown.length > 0) {
+    for (const leg of paymentBreakdown) {
+      await tx.runAsync(
+        `INSERT INTO invoice_payments (invoice_id, payment_method, amount) VALUES (?, ?, ?)`,
+        [newInvoiceId, leg.method, leg.amount]
+      );
+    }
+  }
 
   for (const vItem of validatedItems) {
     if (vItem.is_bundle && vItem.bundle_components && vItem.bundle_components.length > 0) {
@@ -1110,6 +1227,7 @@ async function commitDirectInvoiceInTx({ tx, prepared }) {
     paid_amount: paidAmt,
     remaining_amount: remainingAmt,
     payment_method: paymentMethod,
+    payment_breakdown: Array.isArray(paymentBreakdown) ? paymentBreakdown : [],
     payment_status: finalPaymentStatus,
     service_fee: safeServiceFeeDirect,
     device_model: deviceModel,

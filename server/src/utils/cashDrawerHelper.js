@@ -29,21 +29,67 @@ async function syncHistoricalTransactionsToDrawer() {
     `);
 
     for (const inv of unsyncedInvoices) {
-      const txNum = 'JRN-INV-' + (inv.invoice_number || inv.id);
-      await db.runAsync(`
-        INSERT INTO cash_drawer_transactions
-        (transaction_number, transaction_type, category, amount, payment_method, user_id, user_name, reference_type, reference_id, notes, created_at)
-        VALUES (?, 'inflow', 'sale', ?, ?, ?, ?, 'invoice', ?, ?, ?)
-      `, [
-        txNum,
-        inv.paid_amount,
-        normalizeMethod(inv.payment_method),
-        inv.rep_id || null,
-        inv.cashier_name || 'كاشير المبيعات',
-        String(inv.id),
-        `مبيعات فاتورة رقم #${inv.invoice_number || inv.id}${inv.customer_name ? ` - العميل: ${inv.customer_name}` : ''}`,
-        inv.created_at || new Date().toISOString()
-      ]);
+      let splitLegs = [];
+      if (inv.payment_method === 'split') {
+        try {
+          const parsed = typeof inv.payment_breakdown === 'string'
+            ? JSON.parse(inv.payment_breakdown)
+            : inv.payment_breakdown;
+          if (Array.isArray(parsed)) {
+            splitLegs = parsed.filter(l => l && Number(l.amount) > 0);
+          }
+        } catch (_) {}
+        if (splitLegs.length === 0) {
+          const rows = await db.allAsync('SELECT payment_method as method, amount FROM invoice_payments WHERE invoice_id = ?', [inv.id]);
+          splitLegs = (rows || []).filter(r => Number(r.amount) > 0);
+        }
+      }
+
+      if (splitLegs.length > 0) {
+        const methodLabels = {
+          cash: 'نقدي',
+          vodafone_cash: 'محفظة',
+          instapay: 'إنستاباي',
+          bank: 'بنكي'
+        };
+        for (let idx = 0; idx < splitLegs.length; idx++) {
+          const leg = splitLegs[idx];
+          const legMethod = normalizeMethod(leg.method);
+          const legAmt = Math.round((Number(leg.amount) || 0) * 100) / 100;
+          if (legAmt <= 0) continue;
+          const txNum = `JRN-INV-${inv.invoice_number || inv.id}-${legMethod}-${idx + 1}`;
+          await db.runAsync(`
+            INSERT INTO cash_drawer_transactions
+            (transaction_number, transaction_type, category, amount, payment_method, user_id, user_name, reference_type, reference_id, notes, created_at)
+            VALUES (?, 'inflow', 'sale', ?, ?, ?, ?, 'invoice', ?, ?, ?)
+          `, [
+            txNum,
+            legAmt,
+            legMethod,
+            inv.rep_id || null,
+            inv.cashier_name || 'كاشير المبيعات',
+            String(inv.id),
+            `مبيعات فاتورة رقم #${inv.invoice_number || inv.id}${inv.customer_name ? ` - العميل: ${inv.customer_name}` : ''} (${methodLabels[legMethod] || legMethod} ضمن دفع متعدد)`,
+            inv.created_at || new Date().toISOString()
+          ]);
+        }
+      } else {
+        const txNum = 'JRN-INV-' + (inv.invoice_number || inv.id);
+        await db.runAsync(`
+          INSERT INTO cash_drawer_transactions
+          (transaction_number, transaction_type, category, amount, payment_method, user_id, user_name, reference_type, reference_id, notes, created_at)
+          VALUES (?, 'inflow', 'sale', ?, ?, ?, ?, 'invoice', ?, ?, ?)
+        `, [
+          txNum,
+          inv.paid_amount,
+          normalizeMethod(inv.payment_method),
+          inv.rep_id || null,
+          inv.cashier_name || 'كاشير المبيعات',
+          String(inv.id),
+          `مبيعات فاتورة رقم #${inv.invoice_number || inv.id}${inv.customer_name ? ` - العميل: ${inv.customer_name}` : ''}`,
+          inv.created_at || new Date().toISOString()
+        ]);
+      }
     }
 
     // 2. Sync Expenses

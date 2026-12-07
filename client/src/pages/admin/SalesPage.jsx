@@ -14,6 +14,7 @@ import { printDeviceSticker } from '../../utils/stickerPrinter';
 import { printInvoiceDocument } from '../../utils/invoicePrinter';
 import { useDebounce } from '../../hooks/useDebounce';
 import SearchableSelect from '../../components/SearchableSelect';
+import { SPLIT_PAYMENT_CHANNELS, formatPaymentMethodSummary } from '../../utils/paymentFormat';
 
 export default function SalesPage({ onConvertToWorkOrder }) {
   // Data states
@@ -32,11 +33,15 @@ export default function SalesPage({ onConvertToWorkOrder }) {
 
   const getItemEffectivePrice = (product) => {
     if (!product) return 0;
-    if (saleType === 'wholesale') {
-      const wp = product.wholesale_price !== null && product.wholesale_price !== undefined ? Number(product.wholesale_price) : 0;
-      return wp > 0 ? wp : Number(product.unit_price || 0);
+    const rawWholesale = (product.wholesale_price !== null && product.wholesale_price !== undefined) ? Number(product.wholesale_price) : 0;
+    const basePrice = (saleType === 'wholesale' && rawWholesale > 0)
+      ? rawWholesale
+      : Number(product.unit_price || 0);
+    if (product.item_type === 'bundle' && invoiceMode !== 'work_order') {
+      const installFee = Math.max(0, Number(product.installation_fee || 0));
+      return Math.max(0, Math.round((basePrice - installFee) * 100) / 100);
     }
-    return Number(product.unit_price || 0);
+    return basePrice;
   };
 
   // Search & Filter state with Debouncing
@@ -116,9 +121,10 @@ export default function SalesPage({ onConvertToWorkOrder }) {
   const [requestingDiscount, setRequestingDiscount] = useState(false);
 
   // Payment state
-  const [paymentMethod, setPaymentMethod] = useState('cash'); // 'cash' | 'credit' | 'partial' | 'instapay' | 'vodafone_cash'
+  const [paymentMethod, setPaymentMethod] = useState('cash'); // 'cash' | 'credit' | 'partial' | 'instapay' | 'vodafone_cash' | 'split'
   const [paymentStatus, setPaymentStatus] = useState('paid'); // 'paid' | 'credit' | 'partial'
   const [paidAmountInput, setPaidAmountInput] = useState('');
+  const [splitPayments, setSplitPayments] = useState({ cash: '', vodafone_cash: '', instapay: '' });
   const [dueDate, setDueDate] = useState('');
   const [invoiceNotes, setInvoiceNotes] = useState('');
 
@@ -528,6 +534,10 @@ export default function SalesPage({ onConvertToWorkOrder }) {
     setDiscountApprovalStatus(null);
     setApprovedDiscountAmount(0);
     setDiscountAdminNotes('');
+    setSplitPayments({ cash: '', vodafone_cash: '', instapay: '' });
+    setPaymentMethod('cash');
+    setPaymentStatus('paid');
+    setPaidAmountInput('');
     setError('');
   };
 
@@ -679,7 +689,7 @@ export default function SalesPage({ onConvertToWorkOrder }) {
       const { lineNet } = getItemCalculations(item);
       return sum + lineNet;
     }, 0);
-  }, [cart, saleType]);
+  }, [cart, saleType, invoiceMode]);
 
   const discountAmount = useMemo(() => {
     const val = Number(discountValue) || 0;
@@ -780,10 +790,39 @@ export default function SalesPage({ onConvertToWorkOrder }) {
     } else if (method === 'partial') {
       setPaymentStatus('partial');
       setPaidAmountInput(String(Math.floor(netTotal / 2)));
+    } else if (method === 'split') {
+      setPaymentStatus('paid');
+      setPaidAmountInput(String(netTotal));
     } else {
       setPaymentStatus('paid');
       setPaidAmountInput(String(netTotal));
     }
+  };
+
+  const splitPaymentSummary = useMemo(() => {
+    const roundedTarget = Math.round((Number(netTotal) || 0) * 100) / 100;
+    const activeLegs = SPLIT_PAYMENT_CHANNELS
+      .map(ch => ({
+        method: ch.key,
+        amount: Math.round((Number(splitPayments[ch.key]) || 0) * 100) / 100
+      }))
+      .filter(l => l.amount > 0);
+    const allocatedTotal = Math.round(activeLegs.reduce((s, l) => s + l.amount, 0) * 100) / 100;
+    const remainingToAllocate = Math.round((roundedTarget - allocatedTotal) * 100) / 100;
+    const isValid = roundedTarget > 0 && activeLegs.length >= 2 && Math.abs(remainingToAllocate) <= 0.01;
+    return { activeLegs, allocatedTotal, remainingToAllocate, roundedTarget, isValid };
+  }, [splitPayments, netTotal]);
+
+  const handleSplitPaymentChange = (channelKey, rawVal) => {
+    if (rawVal === '' || Number(rawVal) >= 0) {
+      setSplitPayments(prev => ({ ...prev, [channelKey]: rawVal }));
+    }
+  };
+
+  const handleFillSplitRemaining = (channelKey) => {
+    const cur = Number(splitPayments[channelKey]) || 0;
+    const next = Math.max(0, Math.round((cur + splitPaymentSummary.remainingToAllocate) * 100) / 100);
+    setSplitPayments(prev => ({ ...prev, [channelKey]: String(next) }));
   };
 
   const calculatedPaidAmount = useMemo(() => {
@@ -858,6 +897,21 @@ export default function SalesPage({ onConvertToWorkOrder }) {
       return;
     }
 
+    if (paymentMethod === 'split') {
+      if (netTotal <= 0) {
+        setError('لا يمكن استخدام الدفع المتعدد لفاتورة قيمتها صفر');
+        return;
+      }
+      if (splitPaymentSummary.activeLegs.length < 2) {
+        setError('في الدفع المتعدد يجب إدخال مبالغ في وسيلتي دفع على الأقل (مثلاً نقدي + محفظة أو إنستاباي)');
+        return;
+      }
+      if (Math.abs(splitPaymentSummary.remainingToAllocate) > 0.01) {
+        setError(`مجموع الدفع المتعدد (${splitPaymentSummary.allocatedTotal.toFixed(2)} ج.م) يجب أن يساوي إجمالي الفاتورة بالكامل (${netTotal.toFixed(2)} ج.م)`);
+        return;
+      }
+    }
+
     // Check serial tracking requirements for each cart item (regular products and bundle components)
     for (const item of cart) {
       if (item.product.item_type === 'bundle') {
@@ -925,8 +979,9 @@ export default function SalesPage({ onConvertToWorkOrder }) {
       discount_notes: discountNotes,
       discount_request_id: (!isAdmin && discountAmount > 0) ? discountRequestId : null,
       payment_method: paymentMethod,
-      payment_status: paymentStatus,
-      paid_amount: calculatedPaidAmount,
+      payment_status: paymentMethod === 'split' ? 'paid' : paymentStatus,
+      payment_breakdown: paymentMethod === 'split' ? splitPaymentSummary.activeLegs : undefined,
+      paid_amount: paymentMethod === 'split' ? netTotal : calculatedPaidAmount,
       due_date: dueDate || null,
       notes: invoiceNotes,
       invoice_mode: invoiceMode,
@@ -981,6 +1036,7 @@ export default function SalesPage({ onConvertToWorkOrder }) {
           setCompletedInvoice({
             ...woDraft,
             payment_method: paymentMethod,
+            payment_breakdown: paymentMethod === 'split' ? splitPaymentSummary.activeLegs : [],
             _workOrderRequested: true,
             _deferredInvoice: true
           });
@@ -1451,6 +1507,13 @@ export default function SalesPage({ onConvertToWorkOrder }) {
                         <div className="font-black text-sm font-mono text-emerald-600">
                           {getItemEffectivePrice(product).toFixed(2)} <span className="text-[10px]">ج.م</span>
                         </div>
+                        {product.item_type === 'bundle' && Number(product.installation_fee || 0) > 0 && (
+                          <div className={`text-[9px] font-bold ${invoiceMode === 'work_order' ? 'text-indigo-700' : 'text-amber-700'}`}>
+                            {invoiceMode === 'work_order'
+                              ? `🛠️ شامل تركيب (+${Number(product.installation_fee).toLocaleString()} ج.م)`
+                              : `بدون تركيب (-${Number(product.installation_fee).toLocaleString()} ج.م)`}
+                          </div>
+                        )}
                         {saleType === 'wholesale' ? (
                           <div className="text-[9px] text-blue-600 font-bold">
                             جملة (القطاعي: {Number(product.unit_price).toFixed(0)})
@@ -1985,6 +2048,15 @@ export default function SalesPage({ onConvertToWorkOrder }) {
                               {saleType === 'wholesale' && (
                                 <span className="text-[9px] bg-blue-100 text-blue-700 px-1.5 py-0.2 rounded font-bold">سعر جملة</span>
                               )}
+                              {isBundle && Number(item.product.installation_fee || 0) > 0 && (
+                                <span className={`text-[9px] px-1.5 py-0.2 rounded font-bold ${
+                                  invoiceMode === 'work_order' ? 'bg-indigo-100 text-indigo-800' : 'bg-amber-100 text-amber-800'
+                                }`}>
+                                  {invoiceMode === 'work_order'
+                                    ? `شامل تركيب: +${Number(item.product.installation_fee).toLocaleString()} ج.م`
+                                    : `بدون تركيب (-${Number(item.product.installation_fee).toLocaleString()} ج.م للفاتورة العادية)`}
+                                </span>
+                              )}
                             </div>
                           </div>
 
@@ -2373,8 +2445,8 @@ export default function SalesPage({ onConvertToWorkOrder }) {
                 </button>
               </div>
 
-              {/* Extra Electronic payment methods */}
-              <div className="grid grid-cols-2 gap-1.5 text-[10px] font-bold">
+              {/* Extra Electronic & Multi-Method payment methods */}
+              <div className="grid grid-cols-3 gap-1.5 text-[10px] font-bold">
                 <button
                   type="button"
                   onClick={() => handlePaymentMethodChange('instapay')}
@@ -2382,7 +2454,7 @@ export default function SalesPage({ onConvertToWorkOrder }) {
                     paymentMethod === 'instapay' ? 'bg-purple-600 text-white border-purple-600' : 'bg-slate-50 border-slate-200 text-slate-600'
                   }`}
                 >
-                  ⚡ إنستاباي / تحويل بنكي
+                  ⚡ إنستاباي
                 </button>
 
                 <button
@@ -2392,9 +2464,80 @@ export default function SalesPage({ onConvertToWorkOrder }) {
                     paymentMethod === 'vodafone_cash' ? 'bg-rose-600 text-white border-rose-600' : 'bg-slate-50 border-slate-200 text-slate-600'
                   }`}
                 >
-                  📱 فودافون كاش / محافظ
+                  📱 فودافون كاش
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handlePaymentMethodChange('split')}
+                  className={`py-1.5 rounded-lg border text-center transition-all cursor-pointer ${
+                    paymentMethod === 'split' ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs' : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-indigo-50'
+                  }`}
+                >
+                  💳 دفع متعدد
                 </button>
               </div>
+
+              {/* Multi-method Split Payment panel */}
+              {paymentMethod === 'split' && (
+                <div className="bg-indigo-50/70 p-2.5 rounded-xl border border-indigo-200 space-y-2 text-xs animate-fade-in">
+                  <div className="flex items-center justify-between text-[11px] font-bold text-indigo-950">
+                    <span>توزيع سداد الفاتورة بالكامل (وسيلتين أو 3):</span>
+                    <span className="font-mono text-indigo-700">{netTotal.toFixed(2)} ج.م</span>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    {SPLIT_PAYMENT_CHANNELS.map(ch => (
+                      <div key={ch.key} className="flex items-center justify-between gap-2 bg-white p-1.5 rounded-lg border border-indigo-100">
+                        <span className="text-[11px] font-bold text-slate-700 flex items-center gap-1 min-w-[115px]">
+                          <span>{ch.icon}</span>
+                          <span>{ch.label}</span>
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          {splitPaymentSummary.remainingToAllocate > 0.01 && (
+                            <button
+                              type="button"
+                              onClick={() => handleFillSplitRemaining(ch.key)}
+                              className="px-1.5 py-0.5 bg-indigo-100 hover:bg-indigo-200 text-indigo-800 rounded text-[9px] font-bold cursor-pointer"
+                              title="إضافة المتبقي من الفاتورة هنا"
+                            >
+                              إكمال
+                            </button>
+                          )}
+                          <input
+                            type="number"
+                            step="any"
+                            min="0"
+                            placeholder="0.00"
+                            value={splitPayments[ch.key]}
+                            onChange={(e) => handleSplitPaymentChange(ch.key, e.target.value)}
+                            className="w-24 p-1 bg-slate-50 border border-indigo-200 rounded-lg text-left font-mono font-bold text-slate-900 text-xs outline-none focus:ring-1 focus:ring-indigo-500"
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="flex items-center justify-between text-[11px] pt-1.5 border-t border-indigo-200">
+                    <span className="font-bold text-slate-600">
+                      الموزع: <span className="font-mono text-slate-900">{splitPaymentSummary.allocatedTotal.toFixed(2)} ج.م</span>
+                    </span>
+                    {splitPaymentSummary.isValid ? (
+                      <span className="font-bold text-emerald-700">✓ مكتمل ومتطابق</span>
+                    ) : splitPaymentSummary.remainingToAllocate < -0.01 ? (
+                      <span className="font-bold text-rose-600">
+                        زيادة: {Math.abs(splitPaymentSummary.remainingToAllocate).toFixed(2)} ج.م
+                      </span>
+                    ) : splitPaymentSummary.remainingToAllocate > 0.01 ? (
+                      <span className="font-bold text-amber-700">
+                        متبقي للتوزيع: {splitPaymentSummary.remainingToAllocate.toFixed(2)} ج.م
+                      </span>
+                    ) : (
+                      <span className="font-bold text-amber-700">أدخل وسيلتي دفع على الأقل</span>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {/* Partial payment inputs */}
               {paymentStatus === 'partial' && (
@@ -2502,7 +2645,7 @@ export default function SalesPage({ onConvertToWorkOrder }) {
               </div>
               <div className="flex justify-between text-slate-500">
                 <span>طريقة الدفع:</span>
-                <span className="font-bold text-slate-800">{completedInvoice.payment_method}</span>
+                <span className="font-bold text-slate-800">{formatPaymentMethodSummary(completedInvoice.payment_method, completedInvoice.payment_breakdown)}</span>
               </div>
               <div className="flex justify-between text-slate-900 font-bold pt-1.5 border-t border-slate-200">
                 <span>إجمالي الفاتورة:</span>

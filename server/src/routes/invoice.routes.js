@@ -466,6 +466,7 @@ router.get('/all-transactions', verifyToken, requireAdminOrPermission('all-invoi
                inv.remaining_amount,
                inv.payment_status,
                inv.payment_method,
+               inv.payment_breakdown,
                inv.is_direct_sale,
                COALESCE(inv.sale_type, 'retail') as sale_type,
                inv.created_at as date,
@@ -650,7 +651,22 @@ router.get('/:id', verifyToken, async (req, res) => {
       }
     }
 
-    res.json({ success: true, invoice: { ...invoice, items } });
+    let parsedBreakdown = [];
+    if (invoice.payment_breakdown) {
+      try {
+        parsedBreakdown = typeof invoice.payment_breakdown === 'string'
+          ? JSON.parse(invoice.payment_breakdown)
+          : invoice.payment_breakdown;
+      } catch (_) {
+        parsedBreakdown = [];
+      }
+    }
+    if ((!Array.isArray(parsedBreakdown) || parsedBreakdown.length === 0) && invoice.payment_method === 'split') {
+      const pRows = await db.allAsync('SELECT payment_method as method, amount FROM invoice_payments WHERE invoice_id = ?', [invoiceId]);
+      parsedBreakdown = pRows || [];
+    }
+
+    res.json({ success: true, invoice: { ...invoice, payment_breakdown: parsedBreakdown, items } });
   } catch (err) {
     console.error('Error fetching invoice details:', err);
     res.status(500).json({ success: false, message: 'خطأ في جلب بيانات الفاتورة' });
@@ -712,6 +728,8 @@ router.put('/:id', verifyToken, requireAdminOrPermission('all-invoices', 'sales'
       }
 
       // Update invoice record
+      const resolvedPaymentMethod = payment_method !== undefined ? payment_method : existing.payment_method;
+      const clearSplit = resolvedPaymentMethod !== 'split' || newStatus !== 'paid';
       await tx.runAsync(`
         UPDATE invoices
         SET customer_id = ?,
@@ -719,6 +737,7 @@ router.put('/:id', verifyToken, requireAdminOrPermission('all-invoices', 'sales'
             discount_amount = ?,
             discount_notes = ?,
             payment_method = ?,
+            payment_breakdown = ?,
             payment_status = ?,
             paid_amount = ?,
             remaining_amount = ?,
@@ -730,7 +749,8 @@ router.put('/:id', verifyToken, requireAdminOrPermission('all-invoices', 'sales'
         newTotal,
         newDiscount,
         discount_notes !== undefined ? discount_notes : existing.discount_notes,
-        payment_method !== undefined ? payment_method : existing.payment_method,
+        resolvedPaymentMethod,
+        clearSplit ? null : existing.payment_breakdown,
         newStatus,
         newPaid,
         newRemaining,
@@ -738,6 +758,9 @@ router.put('/:id', verifyToken, requireAdminOrPermission('all-invoices', 'sales'
         notes !== undefined ? notes : existing.notes,
         invoiceId
       ]);
+      if (clearSplit) {
+        await tx.runAsync('DELETE FROM invoice_payments WHERE invoice_id = ?', [invoiceId]);
+      }
     });
 
     const updated = await db.getAsync(`

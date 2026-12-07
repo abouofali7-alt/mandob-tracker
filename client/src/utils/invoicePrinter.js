@@ -1,5 +1,6 @@
 import JsBarcode from 'jsbarcode';
 import { escapeHtml } from './htmlSanitizer';
+import { getPaymentMethodLabel, parsePaymentBreakdown } from './paymentFormat';
 
 /**
  * Generates an inline SVG string for the invoice barcode (Code128).
@@ -299,10 +300,26 @@ export function printInvoiceDocument({
             <span>${Number(invoice.total_amount || 0).toLocaleString('ar-EG')} ج.م</span>
           </div>
 
-          <div class="total-row" style="margin-top: 4px;">
-            <span>المدفوع (${invoice.payment_method === 'bank' ? 'تحويل بنكي' : (invoice.payment_method === 'wallet' ? 'محفظة إلكترونية' : 'نقداً')}):</span>
-            <span>${Number(invoice.paid_amount || invoice.total_amount || 0).toLocaleString('ar-EG')} ج.م</span>
-          </div>
+          ${(() => {
+            const splitLegs = invoice.payment_method === 'split' ? parsePaymentBreakdown(invoice.payment_breakdown) : [];
+            const methodTitle = getPaymentMethodLabel(invoice.payment_method);
+            const paidVal = Number(invoice.paid_amount !== undefined ? invoice.paid_amount : (invoice.total_amount || 0)).toLocaleString('ar-EG');
+            const rowsHtml = splitLegs.length > 0
+              ? splitLegs.map(leg => `
+                  <div class="total-row" style="font-size: 9px; color: #334155; padding-right: 8px;">
+                    <span>• ${escapeHtml(getPaymentMethodLabel(leg.method))}:</span>
+                    <span>${Number(leg.amount).toLocaleString('ar-EG')} ج.م</span>
+                  </div>
+                `).join('')
+              : '';
+            return `
+              <div class="total-row" style="margin-top: 4px;">
+                <span>المدفوع (${escapeHtml(methodTitle)}):</span>
+                <span>${paidVal} ج.م</span>
+              </div>
+              ${rowsHtml}
+            `;
+          })()}
 
           ${Number(invoice.remaining_amount || 0) > 0 ? `
             <div class="total-row" style="font-weight: bold; color: #c2410c;">
