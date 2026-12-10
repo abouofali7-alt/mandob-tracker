@@ -1510,6 +1510,36 @@ router.post('/:id/settle', verifyToken, requireAdmin, async (req, res) => {
     }
 
     const returnList = Array.isArray(returns) ? returns : [];
+
+    // Strict custody reconciliation: every product that still has quantity in the rep's
+    // custody must be explicitly decided (returned, or left as a shortage) before the trip
+    // can be closed. Its quantity was already deducted at dispatch, so an item omitted from
+    // the payload would otherwise silently disappear from the warehouse.
+    const custodyItems = await db.allAsync(
+      `SELECT ti.product_id, ti.quantity_given, ti.quantity_sold, p.name AS product_name
+       FROM trip_items ti
+       LEFT JOIN products p ON p.id = ti.product_id
+       WHERE ti.trip_id = ? AND COALESCE(ti.from_invoice, 0) = 0`,
+      [tripId]
+    );
+    const decidedProductIds = new Set(returnList.map((r) => Number(r.product_id)));
+    const undecidedItems = (custodyItems || []).filter((ci) => {
+      const remaining = Math.max(0, Number(ci.quantity_given || 0) - Number(ci.quantity_sold || 0));
+      return remaining > 0 && !decidedProductIds.has(Number(ci.product_id));
+    });
+    if (undecidedItems.length > 0) {
+      return res.status(400).json({
+        success: false,
+        incomplete_settlement: true,
+        undecided_items: undecidedItems.map((ci) => ({
+          product_id: ci.product_id,
+          product_name: ci.product_name || `#${ci.product_id}`,
+          remaining_in_custody: Math.max(0, Number(ci.quantity_given || 0) - Number(ci.quantity_sold || 0))
+        })),
+        message: `لا يمكن إغلاق التسوية: ${undecidedItems.length} صنفاً في العهدة لم يُحدَّد مصيره بعد (مرتجع أم عجز).`
+      });
+    }
+
     for (const ret of returnList) {
       const rQty = Number(ret.quantity_returned || 0);
       if (!Number.isInteger(rQty) || rQty < 0) {
@@ -1608,6 +1638,17 @@ router.post('/:id/settle', verifyToken, requireAdmin, async (req, res) => {
           }
         }
       }
+
+      // Every custody row must end the settlement with an explicit decision, including the
+      // ones whose remaining quantity is zero, so nothing is left as NULL in reporting.
+      await tx.runAsync(
+        `UPDATE trip_items
+         SET quantity_returned = COALESCE(quantity_returned, 0),
+             difference = COALESCE(difference, 0)
+         WHERE trip_id = ? AND COALESCE(from_invoice, 0) = 0
+           AND (quantity_returned IS NULL OR difference IS NULL)`,
+        [tripId]
+      );
 
       // Process vehicle custody settlement returns (Vehicle -> Main Warehouse)
       if (trip.vehicle_id && vehReturnList.length > 0) {
