@@ -10,3 +10,8 @@ server/backups
 *.backup*
 server/data.db-shm
 server/data.db-wal
+
+# Never bake secrets or a database file into the image: the container creates and migrates
+# its own database at runtime and must receive secrets from the environment instead.
+**/.env
+**/*.db
