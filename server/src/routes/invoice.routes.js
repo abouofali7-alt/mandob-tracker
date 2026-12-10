@@ -215,6 +215,7 @@ router.post('/direct', verifyToken, requireAdminOrPermission('sales', 'work-plan
         ...req.body,
         defer_until_work_order: false,
         issuer_user_id: req.user.id,
+        issuer_role: req.user.role,
         confirmed_reserved_stock: Boolean(req.body.confirmed_reserved_stock),
         action_token: req.headers['x-action-token'] || req.body.action_token || null
       };

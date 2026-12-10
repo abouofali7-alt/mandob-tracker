@@ -316,7 +316,7 @@ function validateAndNormalizeSplitPayments({ paymentMethod, paymentBreakdown, ne
 /**
  * Runs read-only validation and builds all normalized invoice payloads before DB insertion.
  */
-async function validateAndPrepareDirectInvoice({ reqUser, headers = {}, body = {} }) {
+async function validateAndPrepareDirectInvoice({ reqUser, headers = {}, body = {}, enforceCatalogPricing = false }) {
   const {
     customer_id,
     items,
@@ -566,9 +566,12 @@ async function validateAndPrepareDirectInvoice({ reqUser, headers = {}, body = {
     const baseCatalogWholesale = Math.max(0, Math.round((rawWholesale - installFeeToDeduct) * 100) / 100);
 
     const clientUnitPrice = Number(item.unit_price);
+    // Security: a deferred work-order invoice drafted by a non-admin is re-priced from the
+    // catalog at commit time, so a client-supplied price must never be trusted there.
+    const allowClientUnitPrice = isAdminCaller && !enforceCatalogPricing;
     const effectiveUnitPrice = sale_type === 'wholesale'
       ? baseCatalogWholesale
-      : (isAdminCaller && item.unit_price !== undefined && item.unit_price !== null && Number.isFinite(clientUnitPrice) && clientUnitPrice >= 0
+      : (allowClientUnitPrice && item.unit_price !== undefined && item.unit_price !== null && Number.isFinite(clientUnitPrice) && clientUnitPrice >= 0
           ? (product.item_type === 'bundle' && !isWorkOrderMode && installFeeToDeduct > 0
               ? Math.min(clientUnitPrice, baseCatalogRetail)
               : clientUnitPrice)
@@ -865,7 +868,11 @@ async function validateAndPrepareDirectInvoice({ reqUser, headers = {}, body = {
   const totalRequestedDirectDiscount = requestedDiscount + directItemsDiscountSum;
   let consumeDirectDiscountId = null;
 
-  if (totalRequestedDirectDiscount > 0 && (reqUser.role !== 'admin' || (issuer_user_id && discount_request_id))) {
+  const requiresDiscountApproval = reqUser.role !== 'admin'
+    || enforceCatalogPricing
+    || Boolean(issuer_user_id && discount_request_id);
+
+  if (totalRequestedDirectDiscount > 0 && requiresDiscountApproval) {
     if (!discount_request_id) {
       return {
         earlyResponse: {
@@ -1441,6 +1448,10 @@ async function preparePendingTripInvoice(trip, fallbackUser) {
 
   parsedPayload = await resolveMissingVehicleSerialsForTrip(trip, parsedPayload);
 
+  // The stored issuer role is written server-side when the work order is dispatched,
+  // so the client cannot claim that a rep-drafted invoice was drafted by an admin.
+  const issuerIsAdmin = String(parsedPayload.issuer_role || '').trim().toLowerCase() === 'admin';
+
   const effectiveActor = {
     id: Number(parsedPayload.issuer_user_id || fallbackUser?.id || trip.rep_id || 1),
     role: 'admin'
@@ -1449,6 +1460,7 @@ async function preparePendingTripInvoice(trip, fallbackUser) {
   const res = await validateAndPrepareDirectInvoice({
     reqUser: effectiveActor,
     headers: {},
+    enforceCatalogPricing: !issuerIsAdmin,
     body: {
       ...parsedPayload,
       confirmed_reserved_stock: true,

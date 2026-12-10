@@ -215,6 +215,10 @@ router.post('/dispatch', verifyToken, requireAdminOrPermission('work-plan', 'dis
     if (pending_invoice_payload && !linked_invoice_id) {
       const effectivePendingPayload = {
         ...pending_invoice_payload,
+        // Server-authoritative issuer identity: it decides whether catalog pricing is
+        // enforced when the deferred invoice is committed, so never trust the client here.
+        issuer_user_id: req.user.id,
+        issuer_role: req.user.role,
         stock_source: pending_invoice_payload.stock_source || effectiveStockSource,
         vehicle_id: pending_invoice_payload.vehicle_id !== undefined ? pending_invoice_payload.vehicle_id : resolvedVehicleId,
         defer_stock_check: true
