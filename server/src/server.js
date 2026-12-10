@@ -12,9 +12,18 @@ const { verifyToken, hydrateUserFromDb, JWT_SECRET, requireAdmin, requireAdminOr
 const jwt = require('jsonwebtoken');
 
 const compression = require('compression');
+const { securityHeaders } = require('./middleware/security');
 
 const app = express();
 const server = http.createServer(app);
+
+// Never advertise the framework.
+app.disable('x-powered-by');
+
+// Client IPs arrive through nginx / a Cloudflare tunnel, so trust exactly one proxy hop by
+// default (used by the login rate limiter). Set TRUST_PROXY=false when the server is
+// exposed directly to the internet.
+app.set('trust proxy', process.env.TRUST_PROXY === 'false' ? false : 1);
 
 // Keep-alive timeouts to prevent connection drops through proxies/tunnels
 server.keepAliveTimeout = 65000;
@@ -81,6 +90,7 @@ io.on('connection', (socket) => {
 app.set('io', io);
 
 // Middleware
+app.use(securityHeaders);
 app.use(cors({ origin: corsOriginValidator, credentials: true }));
 app.use(compression());
 app.use(express.json({ limit: '10mb' }));

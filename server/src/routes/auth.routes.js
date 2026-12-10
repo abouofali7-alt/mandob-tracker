@@ -4,6 +4,7 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const { db } = require('../config/db');
 const { JWT_SECRET, verifyToken } = require('../middleware/auth');
+const { loginIpHitLimiter, loginAccountLimiter } = require('../middleware/security');
 const {
   getCairoTimeData,
   getShiftContext,
@@ -51,7 +52,7 @@ async function checkUserLockState(user) {
 }
 
 // POST /api/auth/login
-router.post('/login', async (req, res) => {
+router.post('/login', loginIpHitLimiter, loginAccountLimiter, async (req, res) => {
   const { username, password } = req.body;
 
   if (!username || !password) {
@@ -124,6 +125,11 @@ router.post('/login', async (req, res) => {
         if (!fingerprintCred) fingerprintCred = linkedBio.fingerprint_credential;
         if (!facePhoto) facePhoto = linkedBio.face_photo;
       }
+    }
+
+    // Valid credentials: clear the brute-force counter for this account.
+    if (req.rateLimit && typeof req.rateLimit.reset === 'function') {
+      req.rateLimit.reset();
     }
 
     res.json({
