@@ -832,6 +832,11 @@ router.post('/:id/payments', verifyToken, requireAdminOrPermission('customers', 
           err.status = 400;
           throw err;
         }
+        if (payAmount > currRemaining + 0.01) {
+          const err = new Error(`المبلغ المُحصَّل (${payAmount}) أكبر من المتبقي على هذه الفاتورة (${currRemaining}). سجّل الفرق كدفعة عامة على حساب العميل بدلاً من ربطها بالفاتورة.`);
+          err.status = 400;
+          throw err;
+        }
       }
 
       await tx.runAsync(`
@@ -839,12 +844,18 @@ router.post('/:id/payments', verifyToken, requireAdminOrPermission('customers', 
         VALUES (?, ?, ?, ?, ?, ?)
       `, [id, invoice_id || null, payAmount, payment_method, notes || '', req.user.id]);
 
+      // Only the amount actually applied to a debt may reduce the customer balance;
+      // deducting the raw payment would silently write off other open invoices.
+      const appliedAmount = inv
+        ? Math.min(payAmount, Math.max(0, Number(inv.remaining_amount || 0)))
+        : payAmount;
+
       // Atomically deduct from customer balance inside transaction
-      await tx.runAsync('UPDATE customers SET balance = MAX(0, COALESCE(balance, 0) - ?) WHERE id = ?', [payAmount, id]);
+      await tx.runAsync('UPDATE customers SET balance = MAX(0, COALESCE(balance, 0) - ?) WHERE id = ?', [appliedAmount, id]);
       const updatedCustomer = await tx.getAsync('SELECT balance FROM customers WHERE id = ?', [id]);
 
       if (inv) {
-        const applied = Math.min(payAmount, Math.max(0, Number(inv.remaining_amount || 0)));
+        const applied = appliedAmount;
         const invRemaining = Math.max(0, Number(inv.remaining_amount || 0) - applied);
         const invPaid = Number(inv.paid_amount || 0) + applied;
         const invStatus = invRemaining === 0 ? 'paid' : 'partial';
