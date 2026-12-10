@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { db } = require('../config/db');
 const { verifyToken, requireAdmin, requireAdminOrPermission, requireScopedActionToken } = require('../middleware/auth');
+const { reconcileInvoiceDrawerFlow } = require('../utils/cashDrawerHelper');
 
 const requireCustomersManage = requireAdminOrPermission('customers');
 const requireCustomerAction = requireScopedActionToken({ actionTypes: ['edit', 'delete'], resourceNames: ['عميل', 'customer'] });
@@ -867,6 +868,16 @@ router.post('/:id/payments', verifyToken, requireAdminOrPermission('customers', 
 
       return Number(updatedCustomer?.balance || 0);
     });
+
+    // The invoice inflow must shrink by the amount collected here, otherwise the same cash
+    // would be counted both as a sale inflow and as a customer_payment inflow.
+    if (invoice_id) {
+      try {
+        await reconcileInvoiceDrawerFlow(Number(invoice_id));
+      } catch (e) {
+        console.error('Drawer reconcile after payment failed:', e);
+      }
+    }
 
     res.json({
       success: true,

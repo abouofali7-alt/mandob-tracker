@@ -4,6 +4,7 @@ const { db } = require('../config/db');
 const { verifyToken, requireAdminOrPermission, requireScopedActionToken } = require('../middleware/auth');
 const requireInvoiceEditAction = requireScopedActionToken({ actionTypes: ['edit'], resourceNames: ['فاتورة / حركة مالية', 'invoice'] });
 const { isValidRasterImageDataUrl } = require('../utils/securityHelpers');
+const { reconcileInvoiceDrawerFlow } = require('../utils/cashDrawerHelper');
 const { validateAndPrepareRepInvoice, commitRepInvoice } = require('../utils/repInvoiceHelper');
 const {
   validateAndPrepareDirectInvoice,
@@ -774,6 +775,13 @@ router.put('/:id', verifyToken, requireAdminOrPermission('all-invoices', 'sales'
       LEFT JOIN customers c ON inv.customer_id = c.id
       WHERE inv.id = ?
     `, [invoiceId]);
+
+    // Editing paid_amount / payment method must move the drawer with it.
+    try {
+      await reconcileInvoiceDrawerFlow(Number(invoiceId));
+    } catch (e) {
+      console.error('Drawer reconcile after invoice edit failed:', e);
+    }
 
     res.json({
       success: true,

@@ -17,7 +17,8 @@ async function syncHistoricalTransactionsToDrawer() {
   try {
     // 1. Sync Invoices (Sales)
     const unsyncedInvoices = await db.allAsync(`
-      SELECT i.*, u.name as cashier_name, c.name as customer_name
+      SELECT i.*, u.name as cashier_name, c.name as customer_name,
+             COALESCE((SELECT SUM(cp.amount) FROM customer_payments cp WHERE cp.invoice_id = i.id), 0) AS linked_paid
       FROM invoices i
       LEFT JOIN users u ON i.rep_id = u.id
       LEFT JOIN customers c ON i.customer_id = c.id
@@ -29,6 +30,11 @@ async function syncHistoricalTransactionsToDrawer() {
     `);
 
     for (const inv of unsyncedInvoices) {
+      // Only the part of paid_amount that was NOT collected later through customer_payments
+      // is the invoice's own drawer movement; those collections are synced in step 4.
+      const residual = Math.round(Math.max(0, Number(inv.paid_amount || 0) - Number(inv.linked_paid || 0)) * 100) / 100;
+      if (residual <= 0.009) continue;
+
       let splitLegs = [];
       if (inv.payment_method === 'split') {
         try {
@@ -42,6 +48,21 @@ async function syncHistoricalTransactionsToDrawer() {
         if (splitLegs.length === 0) {
           const rows = await db.allAsync('SELECT payment_method as method, amount FROM invoice_payments WHERE invoice_id = ?', [inv.id]);
           splitLegs = (rows || []).filter(r => Number(r.amount) > 0);
+        }
+
+        // Part of the money may have arrived later through customer_payments: scale the
+        // original legs down so they sum to the residual instead of double counting it.
+        const legsTotal = splitLegs.reduce((s, l) => s + (Number(l.amount) || 0), 0);
+        if (legsTotal > 0 && Math.abs(legsTotal - residual) > 0.01) {
+          let allocated = 0;
+          splitLegs = splitLegs.map((l, idx) => {
+            const isLast = idx === splitLegs.length - 1;
+            const amount = isLast
+              ? Math.round((residual - allocated) * 100) / 100
+              : Math.round((Number(l.amount) || 0) * (residual / legsTotal) * 100) / 100;
+            allocated = Math.round((allocated + amount) * 100) / 100;
+            return { ...l, amount };
+          }).filter(l => Number(l.amount) > 0);
         }
       }
 
@@ -81,7 +102,7 @@ async function syncHistoricalTransactionsToDrawer() {
           VALUES (?, 'inflow', 'sale', ?, ?, ?, ?, 'invoice', ?, ?, ?)
         `, [
           txNum,
-          inv.paid_amount,
+          residual,
           normalizeMethod(inv.payment_method),
           inv.rep_id || null,
           inv.cashier_name || 'كاشير المبيعات',
@@ -547,9 +568,140 @@ async function executeApprovedSafeTransfer({ transferId, approvedAmount, adminId
   });
 }
 
+function roundMoney(value) {
+  return Math.round((Number(value) || 0) * 100) / 100;
+}
+
+function parseSplitLegs(inv) {
+  if (inv.payment_method !== 'split') return [];
+  try {
+    const parsed = typeof inv.payment_breakdown === 'string'
+      ? JSON.parse(inv.payment_breakdown)
+      : inv.payment_breakdown;
+    if (Array.isArray(parsed)) return parsed.filter((l) => l && Number(l.amount) > 0);
+  } catch (_) {}
+  return [];
+}
+
+function buildInvoiceDrawerLegs(inv, splitLegs, residual) {
+  if (residual <= 0.009) return [];
+
+  if (splitLegs.length > 0) {
+    const legsTotal = splitLegs.reduce((s, l) => s + (Number(l.amount) || 0), 0);
+    if (legsTotal > 0 && Math.abs(legsTotal - residual) < 0.01) {
+      return splitLegs.map((l) => ({ method: normalizeMethod(l.method), amount: roundMoney(l.amount) }));
+    }
+    if (legsTotal > 0) {
+      let allocated = 0;
+      const scaled = [];
+      splitLegs.forEach((l, idx) => {
+        const isLast = idx === splitLegs.length - 1;
+        const amount = isLast
+          ? roundMoney(residual - allocated)
+          : roundMoney((Number(l.amount) || 0) * (residual / legsTotal));
+        allocated = roundMoney(allocated + amount);
+        if (amount > 0) scaled.push({ method: normalizeMethod(l.method), amount });
+      });
+      if (scaled.length > 0) return scaled;
+    }
+  }
+
+  return [{ method: normalizeMethod(inv.payment_method), amount: roundMoney(residual) }];
+}
+
+async function insertInvoiceDrawerRows(inv, legs, createdAt) {
+  const methodLabels = {
+    cash: 'نقدي',
+    vodafone_cash: 'محفظة',
+    instapay: 'إنستاباي',
+    bank: 'بنكي'
+  };
+  const stamp = createdAt || inv.created_at || new Date().toISOString();
+
+  for (let idx = 0; idx < legs.length; idx++) {
+    const leg = legs[idx];
+    const txNum = legs.length > 1
+      ? `JRN-INV-${inv.invoice_number || inv.id}-${leg.method}-${idx + 1}`
+      : `JRN-INV-${inv.invoice_number || inv.id}`;
+    const splitSuffix = legs.length > 1 ? ` (${methodLabels[leg.method] || leg.method} ضمن دفع متعدد)` : '';
+    await db.runAsync(`
+      INSERT INTO cash_drawer_transactions
+      (transaction_number, transaction_type, category, amount, payment_method, user_id, user_name, reference_type, reference_id, notes, created_at)
+      VALUES (?, 'inflow', 'sale', ?, ?, ?, ?, 'invoice', ?, ?, ?)
+    `, [
+      txNum,
+      leg.amount,
+      leg.method,
+      inv.rep_id || null,
+      inv.cashier_name || 'كاشير المبيعات',
+      String(inv.id),
+      `مبيعات فاتورة رقم #${inv.invoice_number || inv.id}${inv.customer_name ? ` - العميل: ${inv.customer_name}` : ''}${splitSuffix}`,
+      stamp
+    ]);
+  }
+}
+
+/**
+ * Keeps a single invoice's drawer inflow equal to
+ * (paid_amount - money later collected through customer_payments).
+ *
+ * Those later collections are synced as their own `customer_payment` rows, so leaving them
+ * inside the invoice row as well would count the same cash twice. Safe to call repeatedly:
+ * it does nothing when the drawer already matches.
+ *
+ * Returns true when a row was inserted, updated or removed.
+ */
+async function reconcileInvoiceDrawerFlow(invoiceId) {
+  const inv = await db.getAsync(`
+    SELECT i.*, u.name as cashier_name, c.name as customer_name,
+           COALESCE((SELECT SUM(cp.amount) FROM customer_payments cp WHERE cp.invoice_id = i.id), 0) AS linked_paid
+    FROM invoices i
+    LEFT JOIN users u ON i.rep_id = u.id
+    LEFT JOIN customers c ON i.customer_id = c.id
+    WHERE i.id = ?
+  `, [invoiceId]);
+  if (!inv) return false;
+
+  const residual = roundMoney(Math.max(0, Number(inv.paid_amount || 0) - Number(inv.linked_paid || 0)));
+  const desired = buildInvoiceDrawerLegs(inv, parseSplitLegs(inv), residual);
+
+  const existing = await db.allAsync(
+    "SELECT * FROM cash_drawer_transactions WHERE reference_type = 'invoice' AND reference_id = CAST(? AS TEXT) ORDER BY id ASC",
+    [invoiceId]
+  );
+
+  const existingTotal = roundMoney(existing.reduce((s, r) => s + (Number(r.amount) || 0), 0));
+  const desiredTotal = roundMoney(desired.reduce((s, d) => s + d.amount, 0));
+
+  if (existing.length === 0 && desired.length === 0) return false;
+  if (
+    existing.length === 1 && desired.length === 1 &&
+    Math.abs(existingTotal - desiredTotal) < 0.01 &&
+    normalizeMethod(existing[0].payment_method) === desired[0].method
+  ) {
+    return false;
+  }
+
+  if (existing.length === 0) {
+    await insertInvoiceDrawerRows(inv, desired, inv.created_at);
+    return true;
+  }
+
+  const originalStamp = existing[0].created_at || inv.created_at;
+  await db.runAsync(
+    "DELETE FROM cash_drawer_transactions WHERE reference_type = 'invoice' AND reference_id = CAST(? AS TEXT)",
+    [invoiceId]
+  );
+  if (desired.length > 0) {
+    await insertInvoiceDrawerRows(inv, desired, originalStamp);
+  }
+  return true;
+}
+
 module.exports = {
   normalizeMethod,
   syncHistoricalTransactionsToDrawer,
   getCashDrawerAndSafeBalances,
-  executeApprovedSafeTransfer
+  executeApprovedSafeTransfer,
+  reconcileInvoiceDrawerFlow
 };

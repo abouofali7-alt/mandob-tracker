@@ -8,7 +8,7 @@ const bcrypt = require('bcryptjs');
 
 let db;
 
-const SCHEMA_VERSION = '2026.12.10.1';
+const SCHEMA_VERSION = '2026.12.11.1';
 
 const rawTursoUrl = process.env.TURSO_DATABASE_URL ? process.env.TURSO_DATABASE_URL.trim() : '';
 const rawTursoAuthToken = process.env.TURSO_AUTH_TOKEN ? process.env.TURSO_AUTH_TOKEN.trim() : '';
@@ -2282,6 +2282,31 @@ async function initDB() {
     } catch (e) {
       console.warn(`تعذر إنشاء الفهرس ${indexName}:`, e.message);
     }
+  }
+
+  // 15. One-off repair: invoice inflows used to include money that was later collected
+  // through customer_payments, which made the drawer count that cash twice.
+  try {
+    const { reconcileInvoiceDrawerFlow } = require('../utils/cashDrawerHelper');
+    const drawerInvoices = await db.allAsync(`
+      SELECT DISTINCT CAST(reference_id AS INTEGER) AS invoice_id
+      FROM cash_drawer_transactions
+      WHERE reference_type = 'invoice' AND reference_id IS NOT NULL
+    `);
+    let repairedDrawerRows = 0;
+    for (const row of (drawerInvoices || [])) {
+      if (!row || !row.invoice_id) continue;
+      try {
+        if (await reconcileInvoiceDrawerFlow(row.invoice_id)) repairedDrawerRows += 1;
+      } catch (e) {
+        console.warn(`تعذر تصحيح حركة الصندوق للفاتورة ${row.invoice_id}:`, e.message);
+      }
+    }
+    if (repairedDrawerRows > 0) {
+      console.log(`✅ تم تصحيح ${repairedDrawerRows} حركة صندوق كانت مكررة أو غير مطابقة`);
+    }
+  } catch (e) {
+    console.warn('Cash drawer repair warning:', e.message);
   }
 
   await db.runAsync(`

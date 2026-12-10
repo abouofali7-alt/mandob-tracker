@@ -348,6 +348,11 @@ router.delete('/:id', verifyToken, requireAdmin, async (req, res) => {
     }
 
     await db.runAsync(`DELETE FROM expenses WHERE id = ?`, [expenseId]);
+    // Reverse the cash movement so the drawer does not stay reduced forever.
+    await db.runAsync(
+      "DELETE FROM cash_drawer_transactions WHERE reference_type = 'expense' AND reference_id = CAST(? AS TEXT)",
+      [expenseId]
+    );
 
     const io = req.app.get('io');
     if (io) {
