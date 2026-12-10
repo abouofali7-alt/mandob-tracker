@@ -8,7 +8,7 @@ const bcrypt = require('bcryptjs');
 
 let db;
 
-const SCHEMA_VERSION = '2026.12.07.2';
+const SCHEMA_VERSION = '2026.12.10.1';
 
 const rawTursoUrl = process.env.TURSO_DATABASE_URL ? process.env.TURSO_DATABASE_URL.trim() : '';
 const rawTursoAuthToken = process.env.TURSO_AUTH_TOKEN ? process.env.TURSO_AUTH_TOKEN.trim() : '';
@@ -2251,6 +2251,38 @@ async function initDB() {
     await db.runAsync("CREATE INDEX IF NOT EXISTS idx_invoice_payments_inv ON invoice_payments(invoice_id);");
     await db.runAsync("CREATE INDEX IF NOT EXISTS idx_invoice_payments_method ON invoice_payments(payment_method);");
   } catch (e) {}
+
+  // 14. Performance indexes for the hot transactional tables.
+  // These tables had no indexes at all, so invoice lists, ledgers, trip trails and the
+  // "latest position per rep" query all degraded into full table scans as data grew.
+  const hotIndexes = [
+    ['idx_invoices_customer', 'invoices(customer_id)'],
+    ['idx_invoices_trip', 'invoices(trip_id)'],
+    ['idx_invoices_rep', 'invoices(rep_id)'],
+    ['idx_invoices_created', 'invoices(created_at)'],
+    ['idx_invoice_items_invoice', 'invoice_items(invoice_id)'],
+    ['idx_invoice_items_product', 'invoice_items(product_id)'],
+    ['idx_trip_items_trip', 'trip_items(trip_id)'],
+    ['idx_trip_items_product', 'trip_items(product_id)'],
+    ['idx_location_logs_rep', 'location_logs(rep_id, id)'],
+    ['idx_location_logs_trip', 'location_logs(trip_id, id)'],
+    ['idx_customers_phone', 'customers(phone)'],
+    ['idx_customer_payments_customer', 'customer_payments(customer_id)'],
+    ['idx_customer_payments_invoice', 'customer_payments(invoice_id)'],
+    ['idx_returns_customer', 'returns(customer_id)'],
+    ['idx_returns_invoice', 'returns(invoice_id)'],
+    ['idx_purchase_items_purchase', 'purchase_items(purchase_id)'],
+    ['idx_products_barcode', 'products(barcode)'],
+    ['idx_trips_rep_status', 'trips(rep_id, status)'],
+    ['idx_trips_status', 'trips(status)']
+  ];
+  for (const [indexName, indexTarget] of hotIndexes) {
+    try {
+      await db.runAsync(`CREATE INDEX IF NOT EXISTS ${indexName} ON ${indexTarget}`);
+    } catch (e) {
+      console.warn(`تعذر إنشاء الفهرس ${indexName}:`, e.message);
+    }
+  }
 
   await db.runAsync(`
     INSERT INTO system_settings (key, value, updated_at)
