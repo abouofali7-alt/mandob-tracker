@@ -161,8 +161,10 @@ router.get('/overview', verifyToken, requireReports, async (req, res) => {
       FROM product_serials
     `);
 
-    // 9. Total Net Commercial Income = Gross Profit + Service Fees
-    const totalOperatingRevenue = grossProfit + (maintenanceSummary.total_service_fees || 0);
+    // 9. Total Net Commercial Income. Service fees are already folded into invoice totals
+    // (the invoice builders add them into grossSubtotal), so they already sit inside
+    // grossProfit — adding them again here inflated both revenue and profit.
+    const totalOperatingRevenue = grossProfit;
     const totalNetIncome = totalOperatingRevenue; // backward compatibility
 
     // 10. HR & Payroll Overhead Summary
@@ -1055,7 +1057,9 @@ router.get('/dashboard-charts', verifyToken, requireReports, async (req, res) =>
     const netCogs = Math.max(0, Number(cogsSummary?.cogs || 0) - Number(returnCogsSummary?.returned_cogs || 0));
     const grossProfit = Math.max(0, netSales - netCogs);
     const serviceFees = Number(maintenanceSummary?.total_service_fees || 0);
-    const netCommercialIncome = grossProfit + serviceFees;
+    // Service fees are already inside grossProfit (they are part of invoice totals), so
+    // they must not be added a second time here.
+    const netCommercialIncome = grossProfit;
     const profitMargin = netSales > 0 ? ((grossProfit / netSales) * 100).toFixed(1) : 0;
 
     // 4. Multi-Warehouse Inventory & Valuation
