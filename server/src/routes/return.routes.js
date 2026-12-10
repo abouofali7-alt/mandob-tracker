@@ -42,19 +42,22 @@ router.post('/', verifyToken, requireReturnsAccess, async (req, res) => {
     const invoiceItemsByProduct = new Map();
     const priorReturnedByProduct = new Map();
     if (parsedInvoiceId) {
-      invoiceRecord = await db.getAsync('SELECT id, customer_id FROM invoices WHERE id = ?', [parsedInvoiceId]);
+      invoiceRecord = await db.getAsync('SELECT id, customer_id, subtotal, total_amount FROM invoices WHERE id = ?', [parsedInvoiceId]);
       if (!invoiceRecord) {
         return res.status(404).json({ success: false, message: 'الفاتورة المرتبطة بالمرتجع غير موجودة' });
       }
       if (targetCustomerId && invoiceRecord.customer_id && Number(invoiceRecord.customer_id) !== Number(targetCustomerId)) {
         return res.status(400).json({ success: false, message: 'الفاتورة المحددة لا تخص هذا العميل' });
       }
-      const origItems = await db.allAsync('SELECT product_id, quantity, unit_price FROM invoice_items WHERE invoice_id = ?', [parsedInvoiceId]);
+      const origItems = await db.allAsync('SELECT product_id, quantity, unit_price, total_price FROM invoice_items WHERE invoice_id = ?', [parsedInvoiceId]);
       for (const oi of origItems) {
-        const prev = invoiceItemsByProduct.get(oi.product_id) || { quantity: 0, unit_price: Number(oi.unit_price) || 0 };
+        const prev = invoiceItemsByProduct.get(oi.product_id) || { quantity: 0, unit_price: Number(oi.unit_price) || 0, net_total: 0 };
+        const lineQty = Number(oi.quantity || 0);
+        const lineTotal = Number(oi.total_price);
         invoiceItemsByProduct.set(oi.product_id, {
-          quantity: prev.quantity + Number(oi.quantity || 0),
-          unit_price: Number(oi.unit_price) || prev.unit_price
+          quantity: prev.quantity + lineQty,
+          unit_price: Number(oi.unit_price) || prev.unit_price,
+          net_total: prev.net_total + (Number.isFinite(lineTotal) ? lineTotal : lineQty * (Number(oi.unit_price) || 0))
         });
       }
       const prevReturns = await db.allAsync(
@@ -106,8 +109,15 @@ router.post('/', verifyToken, requireReturnsAccess, async (req, res) => {
           });
         }
         priorReturnedByProduct.set(pId, alreadyReturned + qty);
-        // Authoritative invoice unit price
-        price = invItem.unit_price;
+        // Refund the price actually charged, not the catalog price: the item's own net price
+        // (after its line discount) reduced by the invoice-level discount ratio.
+        const unitNet = invItem.quantity > 0
+          ? invItem.net_total / invItem.quantity
+          : invItem.unit_price;
+        const invoiceGross = Number(invoiceRecord.subtotal || 0);
+        const invoiceNet = Number(invoiceRecord.total_amount || 0);
+        const invoiceRatio = invoiceGross > 0 ? Math.min(1, invoiceNet / invoiceGross) : 1;
+        price = Math.round(unitNet * invoiceRatio * 100) / 100;
       } else {
         if (!Number.isFinite(price) || price < 0) {
           return res.status(400).json({ success: false, message: `سعر المرتجع للصنف (${product.name}) غير صالح` });
@@ -250,7 +260,26 @@ router.post('/', verifyToken, requireReturnsAccess, async (req, res) => {
       }
 
       // 3. Handle refund balance adjustment
+      // The debt lives in two places (customers.balance and invoices.remaining_amount); a
+      // credit-deduction return must reduce the invoice too, otherwise the same debt is
+      // collected twice.
       if (refund_method === 'credit_deduction' && targetCustomerId) {
+        if (parsedInvoiceId) {
+          const invRow = await tx.getAsync(
+            'SELECT id, remaining_amount FROM invoices WHERE id = ?',
+            [parsedInvoiceId]
+          );
+          const invRemaining = Math.max(0, Number(invRow?.remaining_amount || 0));
+          const appliedToInvoice = Math.min(totalRefundAmount, invRemaining);
+          if (appliedToInvoice > 0) {
+            const newRemaining = Math.round((invRemaining - appliedToInvoice) * 100) / 100;
+            await tx.runAsync(
+              'UPDATE invoices SET remaining_amount = ?, payment_status = ? WHERE id = ?',
+              [newRemaining, newRemaining <= 0.009 ? 'paid' : 'partial', parsedInvoiceId]
+            );
+          }
+        }
+
         await tx.runAsync(
           'UPDATE customers SET balance = MAX(0, COALESCE(balance, 0) - ?) WHERE id = ?',
           [totalRefundAmount, targetCustomerId]
