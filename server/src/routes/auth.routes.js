@@ -112,19 +112,16 @@ router.post('/login', loginIpHitLimiter, loginAccountLimiter, async (req, res) =
       parsedPermissions = [];
     }
 
+    // The face photo can be several megabytes of base64; it must never be shipped on every
+    // login/session restore. Only the small credential id is needed here.
     let fingerprintCred = user.fingerprint_credential || null;
-    let facePhoto = user.face_photo || null;
-
-    if ((!fingerprintCred || !facePhoto) && user.employee_id) {
+    if (!fingerprintCred && user.employee_id) {
       const linkedBio = await db.getAsync(`
-        SELECT fingerprint_credential, face_photo FROM users 
-        WHERE employee_id = ? AND (fingerprint_credential IS NOT NULL OR face_photo IS NOT NULL)
+        SELECT fingerprint_credential FROM users
+        WHERE employee_id = ? AND fingerprint_credential IS NOT NULL
         ORDER BY id ASC LIMIT 1
       `, [user.employee_id]);
-      if (linkedBio) {
-        if (!fingerprintCred) fingerprintCred = linkedBio.fingerprint_credential;
-        if (!facePhoto) facePhoto = linkedBio.face_photo;
-      }
+      if (linkedBio) fingerprintCred = linkedBio.fingerprint_credential;
     }
 
     // Valid credentials: clear the brute-force counter for this account.
@@ -148,8 +145,7 @@ router.post('/login', loginIpHitLimiter, loginAccountLimiter, async (req, res) =
         sidebar_order: user.sidebar_order ? (typeof user.sidebar_order === 'string' ? JSON.parse(user.sidebar_order) : user.sidebar_order) : null,
         is_on_trip: user.is_on_trip,
         employee_id: user.employee_id || null,
-        fingerprint_credential: fingerprintCred,
-        face_photo: facePhoto
+        fingerprint_credential: fingerprintCred
       }
     });
   } catch (err) {
@@ -161,24 +157,21 @@ router.post('/login', loginIpHitLimiter, loginAccountLimiter, async (req, res) =
 // GET /api/auth/me
 router.get('/me', verifyToken, async (req, res) => {
   try {
-    const user = await db.getAsync('SELECT id, name, username, role, phone, job_title, permissions, sales_department, sidebar_order, sidebar_baskets, is_on_trip, current_lat, current_lng, last_active, employee_id, fingerprint_credential, face_photo FROM users WHERE id = ?', [req.user.id]);
+    const user = await db.getAsync('SELECT id, name, username, role, phone, job_title, permissions, sales_department, sidebar_order, sidebar_baskets, is_on_trip, current_lat, current_lng, last_active, employee_id, fingerprint_credential FROM users WHERE id = ?', [req.user.id]);
     if (!user) {
       return res.status(404).json({ success: false, message: 'المستخدم غير موجود' });
     }
 
+    // Never return the stored face photo here: it is up to 5 MB of base64 and /me is called
+    // on every app start. The small credential id is all the client needs.
     let fingerprintCred = user.fingerprint_credential || null;
-    let facePhoto = user.face_photo || null;
-
-    if ((!fingerprintCred || !facePhoto) && user.employee_id) {
+    if (!fingerprintCred && user.employee_id) {
       const linkedBio = await db.getAsync(`
-        SELECT fingerprint_credential, face_photo FROM users 
-        WHERE employee_id = ? AND (fingerprint_credential IS NOT NULL OR face_photo IS NOT NULL)
+        SELECT fingerprint_credential FROM users
+        WHERE employee_id = ? AND fingerprint_credential IS NOT NULL
         ORDER BY id ASC LIMIT 1
       `, [user.employee_id]);
-      if (linkedBio) {
-        if (!fingerprintCred) fingerprintCred = linkedBio.fingerprint_credential;
-        if (!facePhoto) facePhoto = linkedBio.face_photo;
-      }
+      if (linkedBio) fingerprintCred = linkedBio.fingerprint_credential;
     }
 
     let parsedPermissions = [];
@@ -211,8 +204,7 @@ router.get('/me', verifyToken, async (req, res) => {
         permissions: parsedPermissions, 
         sidebar_order: parsedSidebarOrder,
         sidebar_baskets: parsedSidebarBaskets,
-        fingerprint_credential: fingerprintCred,
-        face_photo: facePhoto
+        fingerprint_credential: fingerprintCred
       },
       is_locked: lockState.isLocked,
       lock_reason: lockState.lockReason,
