@@ -869,6 +869,7 @@ export const api = {
 
   // Salary Settlements (تقفيل المرتبات)
   getEmployeePayroll: (id, month) => apiFetch(`/api/employees/${id}/payroll?month=${encodeURIComponent(month || '')}`),
+  getAttendanceCalendar: (id, month) => apiFetch(`/api/employees/${id}/attendance-calendar?month=${encodeURIComponent(month || '')}`),
   settleEmployeeSalary: (id, data) => apiFetch(`/api/employees/${id}/settle-salary`, {
     method: 'POST',
     body: JSON.stringify(data)

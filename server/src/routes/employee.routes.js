@@ -3,7 +3,8 @@ const router = express.Router();
 const { db } = require('../config/db');
 const { verifyToken, requireAdmin, requireAdminOrPermission, requireScopedActionToken } = require('../middleware/auth');
 const { isValidRasterImageDataUrl, safeErrorMessage } = require('../utils/securityHelpers');
-const { computePayroll } = require('../utils/payroll');
+const { computePayroll, monthBounds } = require('../utils/payroll');
+const { addDays, getCairoTimeData } = require('../utils/shiftTime');
 const requireEmployeeDeleteAction = requireScopedActionToken({ actionTypes: ['delete'], resourceNames: ['موظف', 'employee'] });
 
 // GET /api/employees - List all employees with linked accounts, commissions, advances & deductions
@@ -1431,6 +1432,116 @@ router.get('/salary-settlements/all', verifyToken, requireAdmin, async (req, res
 });
 
 // Settle salary for an employee
+// GET /api/employees/:id/attendance-calendar?month=YYYY-MM
+// One entry per calendar day so the manager can review the month before settling the salary.
+router.get('/:id/attendance-calendar', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    const month = String(req.query.month || '').trim() || getCairoTimeData().dateStr.slice(0, 7);
+    const bounds = monthBounds(month);
+    if (!bounds) {
+      return res.status(400).json({ success: false, message: 'صيغة الشهر غير صالحة (المطلوب YYYY-MM)' });
+    }
+
+    const employee = await db.getAsync(
+      'SELECT id, code, name, basic_salary FROM employees WHERE id = ?',
+      [req.params.id]
+    );
+    if (!employee) {
+      return res.status(404).json({ success: false, message: 'الموظف غير موجود' });
+    }
+
+    const today = getCairoTimeData().dateStr;
+    const dateOf = (value) => String(value || '').slice(0, 10);
+
+    const attendanceRows = await db.allAsync(
+      `SELECT attendance_date, clock_in, clock_out, late_minutes, overtime_minutes, status
+       FROM employee_attendance
+       WHERE employee_id = ? AND attendance_date BETWEEN ? AND ?`,
+      [employee.id, bounds.start, bounds.end]
+    );
+    const leaveRows = await db.allAsync(
+      `SELECT start_date, end_date, leave_type FROM employee_leaves
+       WHERE employee_id = ? AND status = 'approved'
+         AND date(start_date) <= date(?) AND date(end_date) >= date(?)`,
+      [employee.id, bounds.end, bounds.start]
+    );
+    const holidayRows = await db.allAsync(
+      'SELECT holiday_date, name FROM company_holidays WHERE holiday_date BETWEEN ? AND ?',
+      [bounds.start, bounds.end]
+    );
+    const absenceRows = await db.allAsync(
+      `SELECT deduction_date, amount FROM employee_deductions
+       WHERE employee_id = ? AND deduction_type = 'absence' AND deduction_date BETWEEN ? AND ?`,
+      [employee.id, bounds.start, bounds.end]
+    );
+
+    const attendanceByDate = new Map((attendanceRows || []).map((row) => [dateOf(row.attendance_date), row]));
+    const holidayByDate = new Map((holidayRows || []).map((row) => [dateOf(row.holiday_date), row.name || 'عيد رسمي']));
+    const absenceByDate = new Map((absenceRows || []).map((row) => [dateOf(row.deduction_date), Number(row.amount) || 0]));
+    const leaveByDate = new Map();
+    for (const leave of leaveRows || []) {
+      for (let cursor = dateOf(leave.start_date); cursor <= dateOf(leave.end_date); cursor = addDays(cursor, 1)) {
+        if (cursor >= bounds.start && cursor <= bounds.end) {
+          leaveByDate.set(cursor, leave.leave_type || 'annual');
+        }
+      }
+    }
+
+    const days = [];
+    for (let cursor = bounds.start; cursor <= bounds.end; cursor = addDays(cursor, 1)) {
+      const attendance = attendanceByDate.get(cursor);
+      const leaveType = leaveByDate.get(cursor);
+      const holidayName = holidayByDate.get(cursor);
+      const absenceAmount = absenceByDate.get(cursor) || 0;
+
+      let status;
+      if (attendance) {
+        status = Number(attendance.late_minutes) > 0 ? 'late' : 'present';
+      } else if (holidayName) {
+        status = 'holiday';
+      } else if (leaveType) {
+        status = 'leave';
+      } else if (cursor > today) {
+        status = 'future';
+      } else {
+        status = 'absent';
+      }
+
+      days.push({
+        date: cursor,
+        status,
+        late_minutes: Number(attendance?.late_minutes || 0),
+        overtime_minutes: Number(attendance?.overtime_minutes || 0),
+        clock_in: attendance?.clock_in || null,
+        clock_out: attendance?.clock_out || null,
+        leave_type: leaveType || null,
+        holiday_name: holidayName || null,
+        absence_amount: absenceAmount
+      });
+    }
+
+    const summary = days.reduce(
+      (acc, day) => {
+        acc[day.status] = (acc[day.status] || 0) + 1;
+        acc.absence_amount += day.absence_amount;
+        return acc;
+      },
+      { present: 0, late: 0, absent: 0, leave: 0, holiday: 0, future: 0, absence_amount: 0 }
+    );
+
+    res.json({
+      success: true,
+      month,
+      employee: { id: employee.id, code: employee.code, name: employee.name, basic_salary: Number(employee.basic_salary || 0) },
+      days,
+      summary
+    });
+  } catch (err) {
+    console.error('Error building attendance calendar:', err);
+    res.status(500).json({ success: false, message: safeErrorMessage(err, 'تعذر بناء تقويم الحضور') });
+  }
+});
+
 // GET /api/employees/:id/payroll?month=YYYY-MM - server-computed salary breakdown
 router.get('/:id/payroll', verifyToken, requireAdmin, async (req, res) => {
   try {

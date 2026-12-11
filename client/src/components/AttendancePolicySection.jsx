@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { CalendarOff, Plus, Trash2, ScanLine, AlertTriangle, CheckCircle2, RefreshCw } from 'lucide-react';
+import { CalendarOff, Plus, Trash2, ScanLine, AlertTriangle, CheckCircle2, RefreshCw, CalendarDays } from 'lucide-react';
 import { api } from '../services/api';
 
 function dateOffset(days) {
@@ -7,6 +7,11 @@ function dateOffset(days) {
   d.setDate(d.getDate() + days);
   return d.toISOString().slice(0, 10);
 }
+
+// Computed once at module scope: reading the clock during render is impure.
+const DEFAULT_SCAN_FROM = dateOffset(-7);
+const DEFAULT_SCAN_TO = dateOffset(-1);
+const DEFAULT_MONTH = new Date().toISOString().slice(0, 7);
 
 /**
  * Official holidays and the absence scan.
@@ -25,10 +30,16 @@ export default function AttendancePolicySection() {
   const [newName, setNewName] = useState('');
   const [savingHoliday, setSavingHoliday] = useState(false);
 
-  const [scanFrom, setScanFrom] = useState(dateOffset(-7));
-  const [scanTo, setScanTo] = useState(dateOffset(-1));
+  const [scanFrom, setScanFrom] = useState(DEFAULT_SCAN_FROM);
+  const [scanTo, setScanTo] = useState(DEFAULT_SCAN_TO);
   const [scanning, setScanning] = useState(false);
   const [scanResult, setScanResult] = useState(null);
+
+  const [employees, setEmployees] = useState([]);
+  const [calendarEmployeeId, setCalendarEmployeeId] = useState('');
+  const [calendarMonth, setCalendarMonth] = useState(DEFAULT_MONTH);
+  const [calendar, setCalendar] = useState(null);
+  const [calendarLoading, setCalendarLoading] = useState(false);
 
   const loadHolidays = useCallback(async () => {
     try {
@@ -46,6 +57,38 @@ export default function AttendancePolicySection() {
     const timer = setTimeout(loadHolidays, 0);
     return () => clearTimeout(timer);
   }, [loadHolidays]);
+
+  const loadEmployees = useCallback(async () => {
+    try {
+      const res = await api.getEmployees();
+      if (res?.success) setEmployees(res.employees || []);
+    } catch {
+      // the calendar simply stays empty if the list cannot be loaded
+    }
+  }, []);
+
+  useEffect(() => {
+    const timer = setTimeout(loadEmployees, 0);
+    return () => clearTimeout(timer);
+  }, [loadEmployees]);
+
+  const loadCalendar = async () => {
+    if (!calendarEmployeeId) {
+      setError('يرجى اختيار الموظف أولاً');
+      return;
+    }
+    setCalendarLoading(true);
+    setError('');
+    setCalendar(null);
+    try {
+      const res = await api.getAttendanceCalendar(calendarEmployeeId, calendarMonth);
+      if (res?.success) setCalendar(res);
+    } catch (err) {
+      setError(err.message || 'تعذر جلب تقويم الحضور');
+    } finally {
+      setCalendarLoading(false);
+    }
+  };
 
   const addHoliday = async (e) => {
     e.preventDefault();
@@ -245,6 +288,104 @@ export default function AttendancePolicySection() {
                 ))}
               </div>
             )}
+          </div>
+        )}
+      </div>
+
+      <div className="pt-4 border-t border-slate-100 space-y-3">
+        <div className="flex items-center gap-2">
+          <CalendarDays className="w-4 h-4 text-emerald-600" />
+          <h4 className="text-xs font-black text-slate-800">تقويم حضور الموظف</h4>
+        </div>
+        <p className="text-[11px] text-slate-500">
+          راجع الشهر يوماً بيوم قبل تسوية الراتب: حاضر / متأخر / غائب / إجازة / عيد.
+        </p>
+
+        <div className="grid grid-cols-1 sm:grid-cols-[1fr_150px_auto] gap-2 items-end">
+          <div>
+            <label className="block text-[11px] font-bold text-slate-600 mb-1">الموظف</label>
+            <select
+              value={calendarEmployeeId}
+              onChange={(e) => setCalendarEmployeeId(e.target.value)}
+              className="w-full p-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800 outline-none focus:border-emerald-500"
+            >
+              <option value="">اختر الموظف</option>
+              {employees.map((emp) => (
+                <option key={emp.id} value={emp.id}>
+                  {emp.code} — {emp.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="block text-[11px] font-bold text-slate-600 mb-1">الشهر</label>
+            <input
+              type="month"
+              value={calendarMonth}
+              onChange={(e) => setCalendarMonth(e.target.value)}
+              className="w-full p-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono text-slate-800 outline-none focus:border-emerald-500"
+            />
+          </div>
+          <button
+            type="button"
+            onClick={loadCalendar}
+            disabled={calendarLoading}
+            className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black rounded-xl flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50"
+          >
+            {calendarLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : <CalendarDays className="w-4 h-4" />}
+            <span>{calendarLoading ? 'جاري...' : 'عرض'}</span>
+          </button>
+        </div>
+
+        {calendar && (
+          <div className="space-y-3">
+            <div className="flex flex-wrap gap-2 text-[10px] font-bold">
+              <span className="px-2 py-1 rounded-lg bg-emerald-100 text-emerald-800">حاضر: {calendar.summary.present}</span>
+              <span className="px-2 py-1 rounded-lg bg-amber-100 text-amber-800">متأخر: {calendar.summary.late}</span>
+              <span className="px-2 py-1 rounded-lg bg-rose-100 text-rose-800">غائب: {calendar.summary.absent}</span>
+              <span className="px-2 py-1 rounded-lg bg-blue-100 text-blue-800">إجازة: {calendar.summary.leave}</span>
+              <span className="px-2 py-1 rounded-lg bg-violet-100 text-violet-800">عيد: {calendar.summary.holiday}</span>
+              <span className="px-2 py-1 rounded-lg bg-slate-100 text-slate-700">خصم غياب: {Number(calendar.summary.absence_amount || 0).toLocaleString()} ج.م</span>
+            </div>
+
+            <div className="grid grid-cols-7 gap-1">
+              {['أحد', 'اثنين', 'ثلاثاء', 'أربعاء', 'خميس', 'جمعة', 'سبت'].map((label) => (
+                <div key={label} className="text-[9px] font-black text-slate-400 text-center py-1">{label}</div>
+              ))}
+              {Array.from({ length: new Date(`${calendar.month}-01T00:00:00`).getDay() }).map((_, index) => (
+                <div key={`pad-${index}`} />
+              ))}
+              {calendar.days.map((day) => {
+                const colors = {
+                  present: 'bg-emerald-100 text-emerald-800 border-emerald-300',
+                  late: 'bg-amber-100 text-amber-800 border-amber-300',
+                  absent: 'bg-rose-100 text-rose-800 border-rose-300',
+                  leave: 'bg-blue-100 text-blue-800 border-blue-300',
+                  holiday: 'bg-violet-100 text-violet-800 border-violet-300',
+                  future: 'bg-slate-50 text-slate-400 border-slate-200'
+                };
+                const titles = {
+                  present: 'حاضر',
+                  late: `متأخر ${day.late_minutes} دقيقة`,
+                  absent: `غائب${day.absence_amount ? ` — خصم ${day.absence_amount} ج.م` : ''}`,
+                  leave: `إجازة (${day.leave_type})`,
+                  holiday: `عيد — ${day.holiday_name}`,
+                  future: 'لم يأتِ بعد'
+                };
+                return (
+                  <div
+                    key={day.date}
+                    title={titles[day.status] || day.status}
+                    className={`aspect-square rounded-lg border flex flex-col items-center justify-center text-[10px] font-black ${colors[day.status] || colors.future}`}
+                  >
+                    <span>{Number(day.date.slice(8, 10))}</span>
+                    {day.overtime_minutes > 0 && (
+                      <span className="text-[8px] font-bold text-emerald-700">+{day.overtime_minutes}د</span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
           </div>
         )}
       </div>
