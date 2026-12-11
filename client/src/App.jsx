@@ -4,6 +4,7 @@ import Sidebar from './components/Sidebar';
 import LoginPage from './pages/LoginPage';
 import ErrorBoundary from './components/ErrorBoundary';
 import OfflineQueueBanner from './components/OfflineQueueBanner';
+import InstallAppBanner from './components/InstallAppBanner';
 import DevicePublicHistoryCard from './components/DevicePublicHistoryCard';
 import AdminDiscountModal from './components/AdminDiscountModal';
 import AdminActionApprovalModal from './components/AdminActionApprovalModal';
@@ -178,7 +179,12 @@ function MainApp() {
   }
 
   if (!user) {
-    return <LoginPage />;
+    return (
+      <>
+        <LoginPage />
+        <InstallAppBanner />
+      </>
+    );
   }
 
   const activeTab = hasAdminPanel ? adminTab : repTab;
@@ -186,6 +192,7 @@ function MainApp() {
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col md:flex-row transition-colors duration-200" style={{ fontFamily: 'var(--app-font)' }}>
+      <InstallAppBanner />
       {isAdmin && <AdminDiscountModal />}
       {isAdmin && (
         <AdminActionApprovalModal
