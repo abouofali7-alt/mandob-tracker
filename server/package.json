@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "node --watch src/server.js",
-    "test": "node --test tests/security-helpers.test.js tests/invoice-pricing.test.js tests/cash-drawer.test.js tests/work-order-stages.test.js tests/api-smoke.test.js"
+    "test": "node --test tests/security-helpers.test.js tests/invoice-pricing.test.js tests/cash-drawer.test.js tests/work-order-stages.test.js tests/absence.test.js tests/api-smoke.test.js"
   },
   "dependencies": {
     "@libsql/client": "^0.18.0",

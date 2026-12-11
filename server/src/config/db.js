@@ -8,7 +8,7 @@ const bcrypt = require('bcryptjs');
 
 let db;
 
-const SCHEMA_VERSION = '2026.12.11.4';
+const SCHEMA_VERSION = '2026.12.11.5';
 
 const rawTursoUrl = process.env.TURSO_DATABASE_URL ? process.env.TURSO_DATABASE_URL.trim() : '';
 // Dashboard copy/paste often introduces line breaks and the token is base64url, so it never
@@ -2256,6 +2256,17 @@ async function initDB() {
     await db.runAsync("CREATE INDEX IF NOT EXISTS idx_invoice_payments_inv ON invoice_payments(invoice_id);");
     await db.runAsync("CREATE INDEX IF NOT EXISTS idx_invoice_payments_method ON invoice_payments(payment_method);");
   } catch (e) {}
+
+  // 13.2 Official holidays: every other calendar day counts as a working day, so these are
+  // the only days excluded from the automatic absence calculation.
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS company_holidays (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      holiday_date DATE NOT NULL UNIQUE,
+      name TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+  `);
 
   // 13.3 Track whether a salary settlement was computed by the server or typed manually.
   try {

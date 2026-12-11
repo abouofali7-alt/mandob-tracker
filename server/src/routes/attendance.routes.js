@@ -3,6 +3,7 @@ const router = express.Router();
 const crypto = require('crypto');
 const { db } = require('../config/db');
 const { safeErrorMessage } = require('../utils/securityHelpers');
+const { scanAbsences } = require('../utils/absence');
 const { verifyToken, requireAdmin } = require('../middleware/auth');
 const {
   timeToMinutes,
@@ -1321,6 +1322,79 @@ router.put('/overtime-requests/:id/respond', verifyToken, requireAdmin, async (r
   } catch (err) {
     console.error('Error responding to overtime request:', err);
     res.status(500).json({ success: false, message: safeErrorMessage(err, 'خطأ في الرد على طلب الوقت الإضافي') });
+  }
+});
+
+// POST /api/attendance/absences/scan - detect absences for a date range (admin)
+router.post('/absences/scan', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    const { from_date, to_date } = req.body || {};
+    const result = await scanAbsences(db, { fromDate: from_date, toDate: to_date });
+
+    const io = req.app.get('io');
+    if (io && result.repeated.length > 0) {
+      io.to('role:admin').to('perm:employees').emit('repeated-absence-alert', {
+        repeated: result.repeated
+      });
+    }
+
+    res.json({
+      success: true,
+      created: result.created,
+      amount: result.amount,
+      holidays: result.holidays,
+      repeated: result.repeated,
+      range: result.dates,
+      message: result.created > 0
+        ? `تم تسجيل ${result.created} يوم غياب بخصم إجمالي ${result.amount} ج.م`
+        : 'لا توجد أيام غياب جديدة في هذه الفترة'
+    });
+  } catch (err) {
+    console.error('Error scanning absences:', err);
+    res.status(500).json({ success: false, message: safeErrorMessage(err, 'تعذر حساب أيام الغياب') });
+  }
+});
+
+// GET /api/attendance/holidays - list official holidays
+router.get('/holidays', verifyToken, async (req, res) => {
+  try {
+    const rows = await db.allAsync('SELECT * FROM company_holidays ORDER BY holiday_date ASC');
+    res.json({ success: true, holidays: rows || [] });
+  } catch (err) {
+    res.status(500).json({ success: false, message: safeErrorMessage(err, 'تعذر جلب الأعياد') });
+  }
+});
+
+// POST /api/attendance/holidays - add an official holiday
+router.post('/holidays', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    const date = String((req.body || {}).holiday_date || '').trim();
+    const name = String((req.body || {}).name || '').trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      return res.status(400).json({ success: false, message: 'صيغة التاريخ غير صالحة (YYYY-MM-DD)' });
+    }
+
+    await db.runAsync(
+      `INSERT INTO company_holidays (holiday_date, name) VALUES (?, ?)
+       ON CONFLICT(holiday_date) DO UPDATE SET name = excluded.name`,
+      [date, name]
+    );
+
+    const holidays = await db.allAsync('SELECT * FROM company_holidays ORDER BY holiday_date ASC');
+    res.status(201).json({ success: true, holidays: holidays || [] });
+  } catch (err) {
+    res.status(500).json({ success: false, message: safeErrorMessage(err, 'تعذر إضافة العيد') });
+  }
+});
+
+// DELETE /api/attendance/holidays/:id
+router.delete('/holidays/:id', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    await db.runAsync('DELETE FROM company_holidays WHERE id = ?', [req.params.id]);
+    const holidays = await db.allAsync('SELECT * FROM company_holidays ORDER BY holiday_date ASC');
+    res.json({ success: true, holidays: holidays || [] });
+  } catch (err) {
+    res.status(500).json({ success: false, message: safeErrorMessage(err, 'تعذر حذف العيد') });
   }
 });
 

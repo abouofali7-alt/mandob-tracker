@@ -250,6 +250,17 @@ const PORT = process.env.PORT || 5000;
 async function startServer() {
   try {
     await initDB();
+
+    // Absence automation is opt-in: enabling it on an existing database would immediately
+    // deduct every past day that has no attendance record. Review a manual scan first.
+    if (process.env.ABSENCE_AUTO_SCAN === 'true') {
+      const { scanAbsences } = require('./utils/absence');
+      scanAbsences(db).catch((err) => console.error('Absence scan failed:', err.message));
+      const absenceTimer = setInterval(() => {
+        scanAbsences(db).catch(() => {});
+      }, 6 * 60 * 60 * 1000);
+      if (typeof absenceTimer.unref === 'function') absenceTimer.unref();
+    }
     server.listen(PORT, '0.0.0.0', () => {
       console.log(`🚀 السيرفر يعمل الآن بنجاح على: http://localhost:${PORT}`);
     });
