@@ -15,7 +15,7 @@ const WORK_ORDER_CATEGORIES = [
 ];
 
 const STATUS_OPTIONS = [
-  { value: 'received', label: 'استلام الجهاز' },
+  { value: 'received', label: 'استلام الجهاز في الموقع' },
   { value: 'under_inspection', label: 'قيد الفحص والتشخيص' },
   { value: 'in_progress', label: 'جاري الإصلاح' },
   { value: 'waiting_parts', label: 'بانتظار قطع غيار' },

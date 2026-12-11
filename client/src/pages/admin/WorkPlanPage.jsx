@@ -2893,18 +2893,18 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     {workOrderCategory === 'maintenance' && (
                       <div>
-                        <label className="text-[11px] font-bold text-slate-700 block mb-1">حالة استلام الصيانة</label>
+                        <label className="text-[11px] font-bold text-slate-700 block mb-1">حالة أمر الصيانة</label>
                         <select
                           value={maintenanceStatus}
                           onChange={(e) => setMaintenanceStatus(e.target.value)}
                           className="w-full p-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-indigo-900"
                         >
-                          <option value="received">📥 استلام الجهاز من العميل</option>
-                          <option value="under_inspection">🔍 قيد الفحص والتشخيص</option>
-                          <option value="in_progress">⚙️ جاري الإصلاح</option>
+                          <option value="received">📥 استلام الجهاز في موقع العميل</option>
+                          <option value="under_inspection">🔍 فحص وتشخيص بالموقع</option>
+                          <option value="in_progress">⚙️ جاري الإصلاح بالموقع</option>
                           <option value="waiting_parts">⏳ بانتظار قطع غيار</option>
-                          <option value="repaired">✅ تم الإصلاح بنجاح</option>
-                          <option value="delivered">🚚 تم التسليم للعميل</option>
+                          <option value="repaired">✅ تم الإصلاح</option>
+                          <option value="delivered">🚚 تم تسليم الجهاز للعميل</option>
                         </select>
                       </div>
                     )}
