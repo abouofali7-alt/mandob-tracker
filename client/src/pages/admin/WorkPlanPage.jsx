@@ -113,7 +113,7 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
   // Maintenance Device fields in New Work Order
   const [deviceModel, setDeviceModel] = useState('');
   const [serialNumber, setSerialNumber] = useState('');
-  const [maintenanceStatus, setMaintenanceStatus] = useState('received');
+  const [maintenanceStatus, setMaintenanceStatus] = useState('en_route');
   const [deviceSerialHistoryInfo, setDeviceSerialHistoryInfo] = useState(null);
   const [checkingSerial, setCheckingSerial] = useState(false);
 
@@ -334,7 +334,7 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
     setSelectedServiceIds([]);
     setDeviceModel('');
     setSerialNumber('');
-    setMaintenanceStatus('received');
+    setMaintenanceStatus('en_route');
     setDeviceSerialHistoryInfo(null);
     setNewPlanItems([]);
     setInStockSerialsMap({});
@@ -2068,7 +2068,8 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
                       </span>
                       {trip.maintenance_status && (
                         <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 border border-indigo-200">
-                          {trip.maintenance_status === 'received' ? 'استلام' :
+                          {trip.maintenance_status === 'en_route' ? 'في الطريق للعميل' :
+                    trip.maintenance_status === 'received' ? 'استلام بالموقع' :
                            trip.maintenance_status === 'under_inspection' ? 'فحص وتشخيص' :
                            trip.maintenance_status === 'in_progress' ? 'جاري الإصلاح' :
                            trip.maintenance_status === 'waiting_parts' ? 'بانتظار قطع غيار' :
@@ -2899,7 +2900,7 @@ export default function WorkPlanPage({ setActiveTab, pendingWorkOrderDraft, onCo
                           onChange={(e) => setMaintenanceStatus(e.target.value)}
                           className="w-full p-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-indigo-900"
                         >
-                          <option value="received">📥 استلام الجهاز في موقع العميل</option>
+                          <option value="en_route">🚗 في الطريق إلى العميل</option>
                           <option value="under_inspection">🔍 فحص وتشخيص بالموقع</option>
                           <option value="in_progress">⚙️ جاري الإصلاح بالموقع</option>
                           <option value="waiting_parts">⏳ بانتظار قطع غيار</option>

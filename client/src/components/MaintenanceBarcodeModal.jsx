@@ -10,6 +10,7 @@ import {
 import { api } from '../services/api';
 
 const STATUS_MAP = {
+  en_route: { label: 'في الطريق إلى العميل', color: 'bg-sky-100 text-sky-800 border-sky-200' },
   received: { label: 'استلام الجهاز', color: 'bg-blue-100 text-blue-800 border-blue-200' },
   under_inspection: { label: 'قيد الفحص والتشخيص', color: 'bg-amber-100 text-amber-800 border-amber-200' },
   in_progress: { label: 'جاري الإصلاح', color: 'bg-indigo-100 text-indigo-800 border-indigo-200' },

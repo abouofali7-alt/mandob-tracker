@@ -29,6 +29,7 @@ const getCategoryBadgeInfo = (category) => {
 };
 
 const MAINTENANCE_STATUS_MAP = {
+  en_route: { label: 'في الطريق إلى العميل', color: 'bg-sky-100 text-sky-800 border-sky-200' },
   received: { label: 'تم الاستلام', color: 'bg-blue-100 text-blue-800 border-blue-200' },
   in_progress: { label: 'قيد الفحص والصيانة', color: 'bg-amber-100 text-amber-800 border-amber-200' },
   waiting_parts: { label: 'بانتظار قطع غيار', color: 'bg-purple-100 text-purple-800 border-purple-200' },
@@ -2107,6 +2108,7 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
                   onChange={(e) => setMStatus(e.target.value)}
                   className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800"
                 >
+                  <option value="en_route">في الطريق إلى العميل</option>
                   <option value="received">تم الاستلام</option>
                   <option value="in_progress">قيد الفحص والإصلاح</option>
                   <option value="waiting_parts">بانتظار قطع غيار</option>

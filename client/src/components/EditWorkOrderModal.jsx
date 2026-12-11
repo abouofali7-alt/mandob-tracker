@@ -15,6 +15,7 @@ const WORK_ORDER_CATEGORIES = [
 ];
 
 const STATUS_OPTIONS = [
+  { value: 'en_route', label: 'في الطريق إلى العميل' },
   { value: 'received', label: 'استلام الجهاز في الموقع' },
   { value: 'under_inspection', label: 'قيد الفحص والتشخيص' },
   { value: 'in_progress', label: 'جاري الإصلاح' },
