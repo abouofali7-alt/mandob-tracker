@@ -281,6 +281,16 @@ export const api = {
     body: JSON.stringify({ username })
   }),
   getPasswordResetRequests: () => apiFetch('/api/users/password-reset-requests', { bypassCache: true }),
+  getHolidays: () => apiFetch('/api/attendance/holidays', { bypassCache: true }),
+  addHoliday: (holiday_date, name) => apiFetch('/api/attendance/holidays', {
+    method: 'POST',
+    body: JSON.stringify({ holiday_date, name })
+  }),
+  deleteHoliday: (id) => apiFetch(`/api/attendance/holidays/${id}`, { method: 'DELETE' }),
+  scanAbsences: (from_date, to_date) => apiFetch('/api/attendance/absences/scan', {
+    method: 'POST',
+    body: JSON.stringify({ from_date, to_date })
+  }),
   resolvePasswordResetRequest: (id, data) => apiFetch(`/api/users/password-reset-requests/${id}/resolve`, {
     method: 'POST',
     body: JSON.stringify(data || {})

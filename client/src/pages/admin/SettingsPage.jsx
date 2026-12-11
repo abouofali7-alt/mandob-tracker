@@ -2,6 +2,7 @@
 import mapboxgl from 'mapbox-gl';
 import 'mapbox-gl/dist/mapbox-gl.css';
 import { api } from '../../services/api';
+import AttendancePolicySection from '../../components/AttendancePolicySection';
 import { 
   Building2, MapPin, Phone, Save, CheckCircle2, 
   Crosshair, Search, ShieldCheck, Radio, AlertCircle, ExternalLink,
@@ -291,6 +292,7 @@ export default function SettingsPage() {
 
   return (
     <div className="max-w-4xl mx-auto space-y-6 pb-12">
+        <AttendancePolicySection />
       {/* Header */}
       <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 bg-white p-6 rounded-3xl border border-slate-200/80 shadow-xs">
         <div>
