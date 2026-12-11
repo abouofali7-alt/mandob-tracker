@@ -241,4 +241,10 @@ async function startServer() {
   }
 }
 
-startServer();
+// Only listen when this file is executed directly. Tests import the module and listen on an
+// ephemeral port themselves, so requiring it must not open a socket.
+if (require.main === module) {
+  startServer();
+}
+
+module.exports = { app, server, io, startServer };

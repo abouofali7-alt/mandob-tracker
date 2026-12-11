@@ -15,3 +15,7 @@ server/data.db-wal
 # its own database at runtime and must receive secrets from the environment instead.
 **/.env
 **/*.db
+
+# Test fixtures are not needed at runtime.
+server/tests
+.github
