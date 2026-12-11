@@ -1901,11 +1901,20 @@ router.get('/device-history/:serial', async (req, res) => {
     }
   } catch (e) {}
 
+  // Full service history (technician notes, collected cash, customer PII) is staff-only.
+  // Any signed-in user used to receive it because only the presence of a token was checked.
+  const viewerPermissions = Array.isArray(authUser?.permissions) ? authUser.permissions : [];
+  const canViewSensitive = Boolean(authUser) && (
+    authUser.role === 'admin' ||
+    ['returns', 'sales', 'all-invoices', 'reports', 'work-plan', 'active-trips', 'customers', 'mapbox-tracking', 'dispatch']
+      .some((perm) => viewerPermissions.includes(perm))
+  );
+
   try {
     const trips = await db.allAsync(`
       SELECT t.id, t.rep_id, t.status, t.order_type, t.device_model, t.serial_number,
              t.maintenance_status, t.maintenance_notes, t.service_fee, t.created_at,
-             ${authUser ? 't.technician_notes, t.notes, t.total_sales_amount, t.cash_collected, t.assigned_reps_json, u.phone as rep_phone,' : ''}
+             ${canViewSensitive ? 't.technician_notes, t.notes, t.total_sales_amount, t.cash_collected, t.assigned_reps_json, u.phone as rep_phone,' : ''}
              u.name as rep_name
       FROM trips t
       JOIN users u ON u.id = t.rep_id
@@ -1920,7 +1929,7 @@ router.get('/device-history/:serial', async (req, res) => {
       trip.items = await db.allAsync(`
         SELECT ti.id, ti.product_id, ti.quantity_given, ti.quantity_sold,
                p.name as product_name, p.code as product_code, p.unit
-               ${authUser ? ', p.unit_price' : ''}
+               ${canViewSensitive ? ', p.unit_price' : ''}
         FROM trip_items ti
         JOIN products p ON p.id = ti.product_id
         WHERE ti.trip_id = ?
@@ -1929,7 +1938,7 @@ router.get('/device-history/:serial', async (req, res) => {
       trip.assigned_customers = await db.allAsync(`
         SELECT tc.id as trip_customer_id, tc.status as delivery_status,
                c.business_name
-               ${authUser ? ', c.id as customer_id, c.name as customer_name, c.phone, c.address, c.latitude, c.longitude, c.notes as customer_notes' : ''}
+               ${canViewSensitive ? ', c.id as customer_id, c.name as customer_name, c.phone, c.address, c.latitude, c.longitude, c.notes as customer_notes' : ''}
         FROM trip_customers tc
         JOIN customers c ON c.id = tc.customer_id
         WHERE tc.trip_id = ?
@@ -1939,7 +1948,7 @@ router.get('/device-history/:serial', async (req, res) => {
     const latestModel = trips.find(t => t.device_model)?.device_model || '';
     const rawCust = trips.find(t => t.assigned_customers && t.assigned_customers[0])?.assigned_customers[0] || null;
     const latestCustomer = rawCust
-      ? (authUser ? rawCust : { business_name: rawCust.business_name || 'عميل مسجل' })
+      ? (canViewSensitive ? rawCust : { business_name: rawCust.business_name || 'عميل مسجل' })
       : null;
 
     res.json({
