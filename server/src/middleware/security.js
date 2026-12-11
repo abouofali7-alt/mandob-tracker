@@ -84,16 +84,24 @@ function createRateLimiter({
   };
 }
 
+// Limits are configurable so the owner can tighten or relax them without a code change.
+const LOGIN_WINDOW_MINUTES = Math.max(1, Number(process.env.LOGIN_WINDOW_MINUTES) || 15);
+const LOGIN_ACCOUNT_MAX_ATTEMPTS = Math.max(1, Number(process.env.LOGIN_MAX_ATTEMPTS) || 20);
+const LOGIN_IP_MAX_ATTEMPTS = Math.max(1, Number(process.env.LOGIN_IP_MAX_ATTEMPTS) || 100);
+const LOGIN_WINDOW_MS = LOGIN_WINDOW_MINUTES * 60 * 1000;
+
 // Broad per-host guard against password spraying from a single machine.
 const loginIpHitLimiter = createRateLimiter({
-  max: 100,
+  windowMs: LOGIN_WINDOW_MS,
+  max: LOGIN_IP_MAX_ATTEMPTS,
   keyPrefix: 'login-ip',
-  message: 'محاولات دخول كثيرة من نفس الجهاز. يرجى الانتظار 15 دقيقة قبل المحاولة مرة أخرى.'
+  message: `محاولات دخول كثيرة من نفس الجهاز. يرجى الانتظار ${LOGIN_WINDOW_MINUTES} دقيقة قبل المحاولة مرة أخرى.`
 });
 
 // Per-account guard that works even when the source IP cannot be trusted.
 const loginAccountLimiter = createRateLimiter({
-  max: 20,
+  windowMs: LOGIN_WINDOW_MS,
+  max: LOGIN_ACCOUNT_MAX_ATTEMPTS,
   keyPrefix: 'login-account',
   keyGenerator: (req) => {
     const username = typeof req.body?.username === 'string'
@@ -101,12 +109,23 @@ const loginAccountLimiter = createRateLimiter({
       : '';
     return username || 'unknown';
   },
-  message: 'تم تجاوز عدد محاولات تسجيل الدخول المسموح بها لهذا الحساب. يرجى المحاولة بعد 15 دقيقة.'
+  message: `تم تجاوز عدد محاولات تسجيل الدخول المسموح بها (${LOGIN_ACCOUNT_MAX_ATTEMPTS} محاولة). يرجى المحاولة بعد ${LOGIN_WINDOW_MINUTES} دقيقة.`
+});
+
+// Forgetting a password must not become a way to spam the admin team.
+const forgotPasswordLimiter = createRateLimiter({
+  windowMs: LOGIN_WINDOW_MS,
+  max: 5,
+  keyPrefix: 'forgot-password',
+  message: 'تم إرسال طلبات كثيرة من نفس الجهاز. يرجى المحاولة بعد قليل.'
 });
 
 module.exports = {
   securityHeaders,
   createRateLimiter,
   loginIpHitLimiter,
-  loginAccountLimiter
+  loginAccountLimiter,
+  forgotPasswordLimiter,
+  LOGIN_ACCOUNT_MAX_ATTEMPTS,
+  LOGIN_WINDOW_MINUTES
 };
