@@ -20,12 +20,13 @@ test.after(async () => {
   await new Promise((resolve) => server.close(resolve));
 });
 
-async function api(path, { method = 'GET', body, token } = {}) {
+async function api(path, { method = 'GET', body, token, headers = {} } = {}) {
   const res = await fetch(baseUrl + path, {
     method,
     headers: {
       ...(body ? { 'Content-Type': 'application/json' } : {}),
-      ...(token ? { Authorization: `Bearer ${token}` } : {})
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...headers
     },
     body: body ? JSON.stringify(body) : undefined
   });
@@ -81,6 +82,40 @@ test('device history is redacted for anonymous visitors', async () => {
   const row = res.json.history[0];
   assert.equal(row.technician_notes, undefined);
   assert.equal(row.cash_collected, undefined);
+});
+
+test('retrying an invoice with the same idempotency key creates one invoice', async () => {
+  const productId = await seedProduct(db, { code: 'IDEM-1', unitPrice: 150, stock: 10 });
+  const body = {
+    items: [{ product_id: productId, quantity: 1, unit_price: 150 }],
+    payment_method: 'cash'
+  };
+  const headers = { 'Idempotency-Key': 'smoke-idem-key-0001' };
+
+  const first = await api('/api/invoices/direct', { method: 'POST', body, token: adminToken, headers });
+  assert.ok(first.status === 200 || first.status === 201, `unexpected first status ${first.status}`);
+
+  // Same key + same payload = a retry of the same sale, not a second sale.
+  const second = await api('/api/invoices/direct', { method: 'POST', body, token: adminToken, headers });
+  assert.equal(second.status, first.status);
+  assert.deepEqual(second.json, first.json);
+
+  const lines = await db.allAsync('SELECT invoice_id FROM invoice_items WHERE product_id = ?', [productId]);
+  assert.equal(lines.length, 1, 'only one invoice line must exist');
+
+  const stock = await db.getAsync('SELECT stock_quantity FROM products WHERE id = ?', [productId]);
+  assert.equal(Number(stock.stock_quantity), 9, 'stock must be deducted exactly once');
+
+  // A different key is a genuinely new sale.
+  const third = await api('/api/invoices/direct', {
+    method: 'POST',
+    body,
+    token: adminToken,
+    headers: { 'Idempotency-Key': 'smoke-idem-key-0002' }
+  });
+  assert.ok(third.status === 200 || third.status === 201);
+  const linesAfter = await db.allAsync('SELECT invoice_id FROM invoice_items WHERE product_id = ?', [productId]);
+  assert.equal(linesAfter.length, 2, 'a new key must create a new invoice');
 });
 
 test('forgot password raises a request that the admin can resolve', async () => {

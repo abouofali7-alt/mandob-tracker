@@ -29,6 +29,28 @@ export function disconnectSocket() {
   } catch {}
 }
 
+// Money-moving POSTs get a stable key per (payload, 5-minute window) so a retry after a
+// lost response replays the original result instead of creating a second invoice.
+function stableHash(input) {
+  let hash = 2166136261;
+  const text = String(input);
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+function needsIdempotencyKey(endpoint, method) {
+  if (method !== 'POST') return false;
+  return endpoint === '/api/invoices' || endpoint === '/api/invoices/direct';
+}
+
+function buildIdempotencyKey(endpoint, body) {
+  const bucket = Math.floor(Date.now() / (5 * 60 * 1000));
+  return `auto-${stableHash(endpoint + '|' + (body || ''))}-${bucket}`;
+}
+
 let currentActionToken = null;
 
 export function setActionToken(token) {
@@ -121,6 +143,10 @@ export async function apiFetch(endpoint, options = {}) {
 
     if (token) {
       headers['Authorization'] = `Bearer ${token}`;
+    }
+
+    if (!isGet && !headers['Idempotency-Key'] && needsIdempotencyKey(endpoint, method)) {
+      headers['Idempotency-Key'] = buildIdempotencyKey(endpoint, options.body);
     }
 
     if (!isGet && (options.actionToken || currentActionToken)) {

@@ -8,7 +8,7 @@ const bcrypt = require('bcryptjs');
 
 let db;
 
-const SCHEMA_VERSION = '2026.12.11.2';
+const SCHEMA_VERSION = '2026.12.11.3';
 
 const rawTursoUrl = process.env.TURSO_DATABASE_URL ? process.env.TURSO_DATABASE_URL.trim() : '';
 // Dashboard copy/paste often introduces line breaks and the token is base64url, so it never
@@ -2255,6 +2255,26 @@ async function initDB() {
   try {
     await db.runAsync("CREATE INDEX IF NOT EXISTS idx_invoice_payments_inv ON invoice_payments(invoice_id);");
     await db.runAsync("CREATE INDEX IF NOT EXISTS idx_invoice_payments_method ON invoice_payments(payment_method);");
+  } catch (e) {}
+
+  // 13.4 Idempotency keys for money-moving POSTs (prevents duplicate invoices when a
+  // response is lost and the client retries).
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS idempotency_keys (
+      key TEXT PRIMARY KEY,
+      user_id INTEGER,
+      endpoint TEXT,
+      status TEXT NOT NULL DEFAULT 'in_progress',
+      status_code INTEGER NOT NULL DEFAULT 200,
+      response_json TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+  `);
+  try {
+    await db.runAsync('ALTER TABLE idempotency_keys ADD COLUMN status_code INTEGER NOT NULL DEFAULT 200');
+  } catch (e) {}
+  try {
+    await db.runAsync('CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency_keys(created_at)');
   } catch (e) {}
 
   // 13.5 Self-service password reset requests (reps cannot reset by email — they are

@@ -5,6 +5,7 @@ const { verifyToken, requireAdminOrPermission, requireScopedActionToken } = requ
 const requireInvoiceEditAction = requireScopedActionToken({ actionTypes: ['edit'], resourceNames: ['فاتورة / حركة مالية', 'invoice'] });
 const { isValidRasterImageDataUrl, safeErrorMessage } = require('../utils/securityHelpers');
 const { reconcileInvoiceDrawerFlow } = require('../utils/cashDrawerHelper');
+const { idempotent } = require('../middleware/idempotency');
 const { validateAndPrepareRepInvoice, commitRepInvoice } = require('../utils/repInvoiceHelper');
 const {
   validateAndPrepareDirectInvoice,
@@ -13,7 +14,7 @@ const {
 } = require('../utils/directInvoiceHelper');
 
 // POST /api/invoices (Rep creates an invoice directly)
-router.post('/', verifyToken, async (req, res) => {
+router.post('/', verifyToken, idempotent(), async (req, res) => {
   try {
     const { earlyResponse, prepared } = await validateAndPrepareRepInvoice({
       reqUser: req.user,
@@ -185,7 +186,7 @@ router.post('/:id/signature', verifyToken, async (req, res) => {
 });
 
 // POST /api/invoices/direct (Direct POS Sale from Warehouse / Store, OR Deferred Work-Order Draft Validation)
-router.post('/direct', verifyToken, requireAdminOrPermission('sales', 'work-plan', 'customer-offers'), async (req, res) => {
+router.post('/direct', verifyToken, requireAdminOrPermission('sales', 'work-plan', 'customer-offers'), idempotent(), async (req, res) => {
   const { defer_until_work_order } = req.body;
 
   try {
