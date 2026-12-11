@@ -13,6 +13,7 @@ import DetailedCustomerModal from '../../components/DetailedCustomerModal';
 import { printDeviceSticker } from '../../utils/stickerPrinter';
 import { printInvoiceDocument } from '../../utils/invoicePrinter';
 import { useDebounce } from '../../hooks/useDebounce';
+import usePersistentState from '../../hooks/usePersistentState';
 import SearchableSelect from '../../components/SearchableSelect';
 import { SPLIT_PAYMENT_CHANNELS, formatPaymentMethodSummary } from '../../utils/paymentFormat';
 
@@ -23,7 +24,9 @@ export default function SalesPage({ onConvertToWorkOrder }) {
   const [loading, setLoading] = useState(true);
 
   // Cart state: Array of { product, quantity, serial_numbers: [] }
-  const [cart, setCart] = useState([]);
+  // Persisted for the current session so switching tabs or refreshing cannot lose a
+  // half-finished invoice (an accidental reload used to wipe the whole cart).
+  const [cart, setCart] = usePersistentState('pos_cart_v1', []);
   const [saleType, setSaleType] = useState('retail'); // 'retail' | 'wholesale'
   const [invoiceMode, setInvoiceMode] = useState('regular'); // 'regular' | 'work_order'
   const [vehicles, setVehicles] = useState([]);
@@ -56,7 +59,7 @@ export default function SalesPage({ onConvertToWorkOrder }) {
 
   // Customer state
   const [isWalkIn, setIsWalkIn] = useState(true);
-  const [selectedCustomerId, setSelectedCustomerId] = useState('');
+  const [selectedCustomerId, setSelectedCustomerId] = usePersistentState('pos_customer_v1', '');
   const [selectedCustomerLocationId, setSelectedCustomerLocationId] = useState('');
   const [custSearchTerm, setCustSearchTerm] = useState('');
   const debouncedCustSearch = useDebounce(custSearchTerm, 300);
