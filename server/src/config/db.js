@@ -11,7 +11,12 @@ let db;
 const SCHEMA_VERSION = '2026.12.11.2';
 
 const rawTursoUrl = process.env.TURSO_DATABASE_URL ? process.env.TURSO_DATABASE_URL.trim() : '';
-const rawTursoAuthToken = process.env.TURSO_AUTH_TOKEN ? process.env.TURSO_AUTH_TOKEN.trim() : '';
+// Dashboard copy/paste often introduces line breaks and the token is base64url, so it never
+// legitimately contains whitespace. Leaving them in makes the HTTP client reject the request
+// header with "Headers.set: ... is an invalid header value" at boot.
+const rawTursoAuthToken = process.env.TURSO_AUTH_TOKEN
+  ? process.env.TURSO_AUTH_TOKEN.replace(/\s+/g, '')
+  : '';
 
 const normalizedTursoUrl = (process.env.USE_LOCAL_SQLITE === 'true' || !rawTursoUrl)
   ? null
