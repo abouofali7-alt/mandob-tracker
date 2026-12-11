@@ -8,7 +8,7 @@ const bcrypt = require('bcryptjs');
 
 let db;
 
-const SCHEMA_VERSION = '2026.12.11.1';
+const SCHEMA_VERSION = '2026.12.11.2';
 
 const rawTursoUrl = process.env.TURSO_DATABASE_URL ? process.env.TURSO_DATABASE_URL.trim() : '';
 const rawTursoAuthToken = process.env.TURSO_AUTH_TOKEN ? process.env.TURSO_AUTH_TOKEN.trim() : '';
@@ -2250,6 +2250,25 @@ async function initDB() {
   try {
     await db.runAsync("CREATE INDEX IF NOT EXISTS idx_invoice_payments_inv ON invoice_payments(invoice_id);");
     await db.runAsync("CREATE INDEX IF NOT EXISTS idx_invoice_payments_method ON invoice_payments(payment_method);");
+  } catch (e) {}
+
+  // 13.5 Self-service password reset requests (reps cannot reset by email — they are
+  // reviewed and handled by an admin).
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS password_reset_requests (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      username TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      requested_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      resolved_at DATETIME,
+      resolved_by INTEGER,
+      admin_notes TEXT
+    );
+  `);
+  try {
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_reset_requests_status ON password_reset_requests(status)");
+    await db.runAsync("CREATE INDEX IF NOT EXISTS idx_reset_requests_user ON password_reset_requests(user_id)");
   } catch (e) {}
 
   // 14. Performance indexes for the hot transactional tables.

@@ -83,6 +83,38 @@ test('device history is redacted for anonymous visitors', async () => {
   assert.equal(row.cash_collected, undefined);
 });
 
+test('forgot password raises a request that the admin can resolve', async () => {
+  // An unknown username must not reveal that it does not exist.
+  const unknown = await api('/api/auth/forgot-password', { method: 'POST', body: { username: 'no-such-user' } });
+  assert.equal(unknown.status, 200);
+  assert.equal(unknown.json.success, true);
+
+  const created = await api('/api/auth/forgot-password', { method: 'POST', body: { username: 'rep1' } });
+  assert.equal(created.status, 200);
+
+  const list = await api('/api/users/password-reset-requests', { token: adminToken });
+  assert.equal(list.status, 200);
+  const request = list.json.requests.find((r) => r.username === 'rep1');
+  assert.ok(request, 'the admin should see the pending request');
+
+  const reset = await api(`/api/users/password-reset-requests/${request.id}/resolve`, {
+    method: 'POST',
+    token: adminToken,
+    body: { action: 'reset', new_password: 'newpass123' }
+  });
+  assert.equal(reset.status, 200);
+
+  const loginWithNew = await api('/api/auth/login', { method: 'POST', body: { username: 'rep1', password: 'newpass123' } });
+  assert.equal(loginWithNew.status, 200);
+
+  const loginWithOld = await api('/api/auth/login', { method: 'POST', body: { username: 'rep1', password: 'rep123' } });
+  assert.equal(loginWithOld.status, 401);
+
+  // The request is closed, so it disappears from the pending list.
+  const listAfter = await api('/api/users/password-reset-requests', { token: adminToken });
+  assert.equal(listAfter.json.requests.find((r) => r.username === 'rep1'), undefined);
+});
+
 test('a settlement that ignores custody stock is refused, then accepted', async () => {
   const productId = await seedProduct(db, { code: 'CUST-API-1', unitPrice: 100, stock: 0 });
   const trip = await db.runAsync(

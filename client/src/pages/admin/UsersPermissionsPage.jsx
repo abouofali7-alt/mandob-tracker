@@ -113,6 +113,8 @@ const ROLE_PRESETS = {
   }
 };
 
+import PasswordResetRequestsPanel from '../../components/PasswordResetRequestsPanel';
+
 export default function UsersPermissionsPage() {
   const { user: currentUser, refreshUser } = useAuth();
   const [users, setUsers] = useState([]);
@@ -517,6 +519,7 @@ export default function UsersPermissionsPage() {
 
   return (
     <div className="space-y-6 animate-fade-in pb-16">
+      <PasswordResetRequestsPanel />
       
       {/* 1. Header Bar */}
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 bg-white p-5 rounded-3xl border border-slate-200/80 shadow-xs">

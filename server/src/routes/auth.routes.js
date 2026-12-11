@@ -4,7 +4,7 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const { db } = require('../config/db');
 const { JWT_SECRET, verifyToken } = require('../middleware/auth');
-const { loginIpHitLimiter, loginAccountLimiter } = require('../middleware/security');
+const { loginIpHitLimiter, loginAccountLimiter, forgotPasswordLimiter } = require('../middleware/security');
 const {
   getCairoTimeData,
   getShiftContext,
@@ -223,6 +223,48 @@ router.post('/logout', verifyToken, async (req, res) => {
   } catch (err) {
     res.status(500).json({ success: false, message: 'خطأ في إنهاء الجلسة' });
   }
+});
+
+// POST /api/auth/forgot-password - Public. Raises a request for the admins to review.
+// There is no e-mail/SMS delivery in this deployment, and the response never reveals
+// whether the username exists.
+router.post('/forgot-password', forgotPasswordLimiter, async (req, res) => {
+  const usernameRaw = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+  const genericResponse = {
+    success: true,
+    message: 'إذا كان الحساب موجوداً، فقد تم إبلاغ الإدارة بطلب إعادة تعيين كلمة المرور. يرجى مراجعة المدير العام.'
+  };
+
+  if (!usernameRaw) return res.json(genericResponse);
+
+  try {
+    const user = await db.getAsync(
+      "SELECT id, username FROM users WHERE username = ? AND status = 'active'",
+      [usernameRaw]
+    );
+
+    if (user) {
+      const pending = await db.getAsync(
+        "SELECT id FROM password_reset_requests WHERE user_id = ? AND status = 'pending'",
+        [user.id]
+      );
+      if (!pending) {
+        await db.runAsync(
+          "INSERT INTO password_reset_requests (user_id, username, status) VALUES (?, ?, 'pending')",
+          [user.id, user.username]
+        );
+        const io = req.app.get('io');
+        if (io) {
+          io.to('role:admin').emit('password-reset-requested', { user_id: user.id, username: user.username });
+        }
+      }
+    }
+  } catch (err) {
+    console.error('Forgot password error:', err);
+  }
+
+  // Identical answer in every branch.
+  return res.json(genericResponse);
 });
 
 module.exports = router;

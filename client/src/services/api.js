@@ -236,6 +236,15 @@ export const api = {
   }),
   logout: () => apiFetch('/api/auth/logout', { method: 'POST' }),
   getMe: () => apiFetch('/api/auth/me', { bypassCache: true }),
+  forgotPassword: (username) => apiFetch('/api/auth/forgot-password', {
+    method: 'POST',
+    body: JSON.stringify({ username })
+  }),
+  getPasswordResetRequests: () => apiFetch('/api/users/password-reset-requests', { bypassCache: true }),
+  resolvePasswordResetRequest: (id, data) => apiFetch(`/api/users/password-reset-requests/${id}/resolve`, {
+    method: 'POST',
+    body: JSON.stringify(data || {})
+  }),
   getSystemStatus: () => apiFetch('/api/system-status', { bypassCache: true }),
 
   // Products

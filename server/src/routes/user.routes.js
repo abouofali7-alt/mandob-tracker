@@ -603,4 +603,70 @@ router.delete('/:id', verifyToken, requireAdmin, async (req, res) => {
   }
 });
 
+// GET /api/users/password-reset-requests (Admin) - pending forgot-password requests
+router.get('/password-reset-requests', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    const requests = await db.allAsync(`
+      SELECT prr.id, prr.user_id, prr.username, prr.status, prr.requested_at,
+             u.name AS user_name, u.role, u.phone
+      FROM password_reset_requests prr
+      LEFT JOIN users u ON u.id = prr.user_id
+      WHERE prr.status = 'pending'
+      ORDER BY prr.requested_at ASC
+    `);
+    res.json({ success: true, requests });
+  } catch (err) {
+    console.error('Error listing password reset requests:', err);
+    res.status(500).json({ success: false, message: safeErrorMessage(err, 'تعذر جلب طلبات إعادة تعيين كلمة المرور') });
+  }
+});
+
+// POST /api/users/password-reset-requests/:id/resolve (Admin)
+// action = 'reset' (needs new_password) or 'dismiss'.
+router.post('/password-reset-requests/:id/resolve', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { action = 'reset', new_password, notes } = req.body;
+
+    const requestRow = await db.getAsync('SELECT * FROM password_reset_requests WHERE id = ?', [id]);
+    if (!requestRow) {
+      return res.status(404).json({ success: false, message: 'الطلب غير موجود' });
+    }
+    if (requestRow.status !== 'pending') {
+      return res.status(400).json({ success: false, message: 'تمت معالجة هذا الطلب مسبقاً' });
+    }
+
+    if (action === 'dismiss') {
+      await db.runAsync(
+        "UPDATE password_reset_requests SET status = 'dismissed', resolved_at = CURRENT_TIMESTAMP, resolved_by = ?, admin_notes = ? WHERE id = ?",
+        [req.user.id, notes || '', id]
+      );
+      return res.json({ success: true, message: 'تم تجاهل الطلب' });
+    }
+
+    const plainPassword = typeof new_password === 'string' ? new_password.trim() : '';
+    if (plainPassword.length < 6) {
+      return res.status(400).json({ success: false, message: 'كلمة المرور الجديدة يجب أن تكون 6 أحرف على الأقل' });
+    }
+
+    const passwordHash = await bcrypt.hash(plainPassword, 10);
+
+    await db.runInTransaction(async (tx) => {
+      await tx.runAsync(
+        'UPDATE users SET password_hash = ?, token_version = COALESCE(token_version, 1) + 1 WHERE id = ?',
+        [passwordHash, requestRow.user_id]
+      );
+      await tx.runAsync(
+        "UPDATE password_reset_requests SET status = 'resolved', resolved_at = CURRENT_TIMESTAMP, resolved_by = ?, admin_notes = ? WHERE id = ?",
+        [req.user.id, notes || '', id]
+      );
+    });
+
+    res.json({ success: true, message: 'تم تعيين كلمة المرور الجديدة وإبطال جلسات الحساب القديمة' });
+  } catch (err) {
+    console.error('Error resolving password reset request:', err);
+    res.status(500).json({ success: false, message: safeErrorMessage(err, 'تعذر معالجة طلب إعادة تعيين كلمة المرور') });
+  }
+});
+
 module.exports = router;
