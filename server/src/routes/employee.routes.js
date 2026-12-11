@@ -2,7 +2,8 @@ const express = require('express');
 const router = express.Router();
 const { db } = require('../config/db');
 const { verifyToken, requireAdmin, requireAdminOrPermission, requireScopedActionToken } = require('../middleware/auth');
-const { isValidRasterImageDataUrl } = require('../utils/securityHelpers');
+const { isValidRasterImageDataUrl, safeErrorMessage } = require('../utils/securityHelpers');
+const { computePayroll } = require('../utils/payroll');
 const requireEmployeeDeleteAction = requireScopedActionToken({ actionTypes: ['delete'], resourceNames: ['موظف', 'employee'] });
 
 // GET /api/employees - List all employees with linked accounts, commissions, advances & deductions
@@ -360,6 +361,31 @@ router.put('/leaves/:leaveId/respond', verifyToken, requireAdmin, async (req, re
       return res.status(404).json({ success: false, message: 'طلب الإجازة غير موجود' });
     }
 
+    // Policy: an annual leave must fit inside the employee's remaining balance. The manager
+    // can still override deliberately with force=true.
+    if (status === 'approved' && (leave.leave_type || 'annual') === 'annual' && req.body.force !== true) {
+      const year = String(leave.start_date).slice(0, 4);
+      const emp = await db.getAsync('SELECT allowed_leave_days FROM employees WHERE id = ?', [leave.employee_id]);
+      const allowed = Number(emp?.allowed_leave_days ?? 21);
+      const usedRow = await db.getAsync(
+        `SELECT COALESCE(SUM(days_count), 0) AS used FROM employee_leaves
+         WHERE employee_id = ? AND status = 'approved' AND COALESCE(leave_type, 'annual') = 'annual'
+           AND substr(start_date, 1, 4) = ?`,
+        [leave.employee_id, year]
+      );
+      const remaining = Math.max(0, allowed - Number(usedRow?.used || 0));
+      if (Number(leave.days_count || 0) > remaining) {
+        return res.status(400).json({
+          success: false,
+          insufficient_leave_balance: true,
+          allowed_days: allowed,
+          remaining_days: remaining,
+          requested_days: Number(leave.days_count || 0),
+          message: `رصيد الإجازات السنوية لا يكفي: المتبقي ${remaining} يوم والمطلوب ${leave.days_count} يوم. للاعتماد رغم ذلك أرسل force=true.`
+        });
+      }
+    }
+
     const upd = await db.runAsync(`
       UPDATE employee_leaves SET
         status = ?,
@@ -371,6 +397,50 @@ router.put('/leaves/:leaveId/respond', verifyToken, requireAdmin, async (req, re
 
     if (!upd || upd.changes !== 1) {
       return res.status(409).json({ success: false, message: 'تم البت في طلب الإجازة مسبقاً' });
+    }
+
+    // Unpaid leave is a financial event, not only an attendance one: it must reach the payroll
+    // through the deductions table (where the payroll calculator already reads from).
+    if (status === 'approved' && (leave.leave_type || 'annual') === 'unpaid') {
+      try {
+        const emp = await db.getAsync('SELECT basic_salary FROM employees WHERE id = ?', [leave.employee_id]);
+        const dailyRate = Number(emp?.basic_salary || 0) / 30;
+        const days = Number(leave.days_count || 0);
+        const amount = Math.round(dailyRate * days * 100) / 100;
+
+        const already = await db.getAsync(
+          "SELECT id FROM employee_deductions WHERE employee_id = ? AND deduction_type = 'unpaid_leave' AND notes LIKE ?",
+          [leave.employee_id, `%leave#${leaveId}%`]
+        );
+
+        if (amount > 0 && !already) {
+          await db.runAsync(
+            `INSERT INTO employee_deductions
+               (employee_id, deduction_date, deduction_type, days_deducted, amount, reason, notes)
+             VALUES (?, ?, 'unpaid_leave', ?, ?, ?, ?)`,
+            [
+              leave.employee_id,
+              leave.start_date,
+              days,
+              amount,
+              `خصم إجازة بدون راتب (${days} يوم)`,
+              `leave#${leaveId} — ${leave.reason || ''}`
+            ]
+          );
+
+          const io = req.app.get('io');
+          if (io) {
+            io.to('role:admin').to('perm:employees').emit('employee-deduction-added', {
+              employee_id: leave.employee_id,
+              employee_name: leave.employee_name,
+              deduction_type: 'unpaid_leave',
+              amount
+            });
+          }
+        }
+      } catch (e) {
+        console.error('Unpaid leave deduction warning:', e.message);
+      }
     }
 
     await db.runAsync(`
@@ -1361,6 +1431,26 @@ router.get('/salary-settlements/all', verifyToken, requireAdmin, async (req, res
 });
 
 // Settle salary for an employee
+// GET /api/employees/:id/payroll?month=YYYY-MM - server-computed salary breakdown
+router.get('/:id/payroll', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    const month = String(req.query.month || '').trim() || new Date().toISOString().slice(0, 7);
+    if (!/^\d{4}-\d{2}$/.test(month)) {
+      return res.status(400).json({ success: false, message: 'صيغة الشهر غير صالحة (المطلوب YYYY-MM)' });
+    }
+
+    const payroll = await computePayroll(db, Number(req.params.id), month);
+    if (!payroll) {
+      return res.status(404).json({ success: false, message: 'الموظف غير موجود أو الشهر غير صالح' });
+    }
+
+    res.json({ success: true, payroll });
+  } catch (err) {
+    console.error('Error computing payroll:', err);
+    res.status(500).json({ success: false, message: safeErrorMessage(err, 'تعذر احتساب المرتب') });
+  }
+});
+
 router.post('/:id/settle-salary', verifyToken, requireAdmin, async (req, res) => {
   try {
     const { id } = req.params;
@@ -1386,10 +1476,24 @@ router.post('/:id/settle-salary', verifyToken, requireAdmin, async (req, res) =>
       return res.status(404).json({ success: false, message: 'الموظف غير موجود' });
     }
 
-    const basicNum = Number(basic_salary || 0);
-    const commNum = Number(total_commissions || 0);
-    const advNum = Number(total_advances || 0);
-    const dedNum = Number(total_deductions || 0);
+    // The caller may either type the totals (manual) or ask the server to derive them from
+    // the month's commissions, advances and deductions records.
+    const useServerCalculation = req.body.use_server_calculation === true;
+    let basicNum = Number(basic_salary || 0);
+    let commNum = Number(total_commissions || 0);
+    let advNum = Number(total_advances || 0);
+    let dedNum = Number(total_deductions || 0);
+
+    if (useServerCalculation) {
+      const payroll = await computePayroll(db, Number(id), month);
+      if (!payroll) {
+        return res.status(400).json({ success: false, message: 'تعذر احتساب المرتب لهذا الشهر' });
+      }
+      basicNum = payroll.basic_salary;
+      commNum = payroll.commissions_total;
+      advNum = payroll.advances_total;
+      dedNum = payroll.deductions_total;
+    }
     if (!Number.isFinite(basicNum) || basicNum < 0 ||
         !Number.isFinite(commNum) || commNum < 0 ||
         !Number.isFinite(advNum) || advNum < 0 ||
@@ -1427,8 +1531,8 @@ router.post('/:id/settle-salary', verifyToken, requireAdmin, async (req, res) =>
 
       const ins = await tx.runAsync(`
         INSERT INTO employee_salary_settlements
-        (employee_id, month, basic_salary, total_commissions, total_advances, total_deductions, net_salary, paid_amount, payment_method, payment_date, admin_id, admin_name, notes, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        (employee_id, month, basic_salary, total_commissions, total_advances, total_deductions, net_salary, paid_amount, payment_method, payment_date, admin_id, admin_name, notes, calculation_source, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
       `, [
         id,
         month,
@@ -1442,7 +1546,8 @@ router.post('/:id/settle-salary', verifyToken, requireAdmin, async (req, res) =>
         payment_date,
         req.user.id,
         req.user.name || 'المدير العام',
-        notes.trim()
+        notes.trim(),
+        useServerCalculation ? 'server' : 'manual'
       ]);
 
       const settlementId = ins.lastID;

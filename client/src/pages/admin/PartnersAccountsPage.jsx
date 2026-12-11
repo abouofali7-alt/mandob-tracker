@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { Calculator } from 'lucide-react';
 import { 
   Building2, Users, Wallet, Landmark, ArrowUpRight, ArrowDownLeft, 
   Coins, Plus, RefreshCw, AlertCircle, CheckCircle2, Search, 
@@ -72,7 +73,8 @@ export default function PartnersAccountsPage() {
     net_salary: 0,
     paid_amount: '',
     payment_method: 'cash',
-    notes: ''
+    notes: '',
+    use_server_calculation: false
   });
   const [employeesList, setEmployeesList] = useState([]);
 
@@ -378,6 +380,36 @@ export default function PartnersAccountsPage() {
     }
   };
 
+  // Fill the settlement form from the server-computed payroll (attendance, commissions,
+  // advances and deductions of the chosen month) instead of typing numbers by hand.
+  const autoFillSettlement = async () => {
+    if (!directSettlementForm.employee_id) {
+      alert('يرجى اختيار الموظف أولاً');
+      return;
+    }
+    try {
+      setActionLoading(true);
+      const res = await api.getEmployeePayroll(directSettlementForm.employee_id, directSettlementForm.month);
+      if (!res || !res.success || !res.payroll) throw new Error('تعذر احتساب المرتب');
+      const payroll = res.payroll;
+      setDirectSettlementForm((prev) => ({
+        ...prev,
+        basic_salary: payroll.basic_salary,
+        total_commissions: payroll.commissions_total,
+        total_advances: payroll.advances_total,
+        total_deductions: payroll.deductions_total,
+        net_salary: payroll.net_salary,
+        paid_amount: String(payroll.net_salary),
+        use_server_calculation: true
+      }));
+      triggerSuccess(`تم الاحتساب من السجلات — الصافي ${payroll.net_salary.toLocaleString()} ج.م`);
+    } catch (err) {
+      alert(err.message || 'تعذر احتساب المرتب');
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
   // Direct Settlement Submit
   const handleDirectSettlementSubmit = async (e) => {
     e.preventDefault();
@@ -396,6 +428,7 @@ export default function PartnersAccountsPage() {
         total_advances: parseFloat(directSettlementForm.total_advances) || 0,
         total_deductions: parseFloat(directSettlementForm.total_deductions) || 0,
         net_salary: parseFloat(directSettlementForm.net_salary) || 0,
+        use_server_calculation: directSettlementForm.use_server_calculation === true,
         paid_amount: paid,
         payment_method: directSettlementForm.payment_method,
         notes: directSettlementForm.notes
@@ -2060,6 +2093,16 @@ export default function PartnersAccountsPage() {
                 />
               </div>
             </div>
+
+            <button
+              type="button"
+              onClick={autoFillSettlement}
+              disabled={actionLoading || !directSettlementForm.employee_id}
+              className="w-full py-2.5 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-indigo-800 text-xs font-black rounded-xl flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <Calculator className="w-4 h-4" />
+              <span>احتساب تلقائي من السجلات (حضور + عمولات + سلف + خصومات)</span>
+            </button>
 
             {/* Calculations Breakdown */}
             <div className="p-3 bg-slate-50 border border-slate-200 rounded-2xl grid grid-cols-3 gap-2 text-center">

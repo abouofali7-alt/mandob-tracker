@@ -243,6 +243,102 @@ test('forgot password raises a request that the admin can resolve', async () => 
   assert.equal(listAfter.json.requests.find((r) => r.username === 'rep1'), undefined);
 });
 
+test('payroll is computed from the records, not from the client', async () => {
+  const emp = await db.runAsync(
+    "INSERT INTO employees (code, name, national_id, job_title, salary_type, basic_salary, allowed_leave_days, status) VALUES ('EMP-PAY-1','موظف راتب','29001011234001','فني','salary',3000,21,'active')"
+  );
+  const employeeId = emp.lastID;
+
+  await db.runAsync(
+    `INSERT INTO employee_commissions (employee_id, transaction_type, transaction_amount, commission_rate, commission_amount, created_at)
+     VALUES (?, 'sale', 1000, 10, 100, '2026-12-05 10:00:00')`,
+    [employeeId]
+  );
+  await db.runAsync(
+    `INSERT INTO employee_commissions (employee_id, transaction_type, transaction_amount, commission_rate, commission_amount, created_at)
+     VALUES (?, 'overtime', 60, 1.5, 60, '2026-12-06 20:00:00')`,
+    [employeeId]
+  );
+  await db.runAsync(
+    "INSERT INTO employee_advances (employee_id, advance_date, amount, status) VALUES (?, '2026-12-07', 200, 'deducted')",
+    [employeeId]
+  );
+  await db.runAsync(
+    "INSERT INTO employee_deductions (employee_id, deduction_date, deduction_type, days_deducted, amount, reason) VALUES (?, '2026-12-08', 'late_arrival', 0.1, 50, 'تأخير')",
+    [employeeId]
+  );
+
+  const res = await api(`/api/employees/${employeeId}/payroll?month=2026-12`, { token: adminToken });
+  assert.equal(res.status, 200);
+  const payroll = res.json.payroll;
+  assert.equal(payroll.basic_salary, 3000);
+  assert.equal(payroll.commissions_total, 160);
+  assert.equal(payroll.overtime_amount, 60);
+  assert.equal(payroll.advances_total, 200);
+  assert.equal(payroll.deductions_total, 50);
+  assert.equal(payroll.net_salary, 2910);
+
+  const settled = await api(`/api/employees/${employeeId}/settle-salary`, {
+    method: 'POST',
+    token: adminToken,
+    body: { month: '2026-12', use_server_calculation: true, payment_method: 'cash' }
+  });
+  assert.equal(settled.status, 201);
+  assert.equal(settled.json.settlement.net_salary, 2910, 'the stored salary must equal the computed one');
+  assert.equal(settled.json.settlement.calculation_source, 'server');
+});
+
+test('approving an unpaid leave creates its deduction', async () => {
+  const emp = await db.runAsync(
+    "INSERT INTO employees (code, name, national_id, job_title, salary_type, basic_salary, allowed_leave_days, status) VALUES ('EMP-LEAVE-1','موظف إجازة','29001011234002','فني','salary',3000,21,'active')"
+  );
+  const leave = await db.runAsync(
+    "INSERT INTO employee_leaves (employee_id, start_date, end_date, days_count, leave_type, reason, status) VALUES (?, '2026-12-20', '2026-12-21', 2, 'unpaid', 'سفر', 'pending')",
+    [emp.lastID]
+  );
+
+  const approved = await api(`/api/employees/leaves/${leave.lastID}/respond`, {
+    method: 'PUT',
+    token: adminToken,
+    body: { status: 'approved' }
+  });
+  assert.equal(approved.status, 200);
+
+  const deduction = await db.getAsync(
+    "SELECT amount, days_deducted FROM employee_deductions WHERE employee_id = ? AND deduction_type = 'unpaid_leave'",
+    [emp.lastID]
+  );
+  assert.ok(deduction, 'the unpaid leave must reach the deductions table');
+  assert.equal(Number(deduction.days_deducted), 2);
+  assert.equal(Number(deduction.amount), 200, '3000/30 per day x 2 days');
+});
+
+test('annual leave beyond the balance is refused unless forced', async () => {
+  const emp = await db.runAsync(
+    "INSERT INTO employees (code, name, national_id, job_title, salary_type, basic_salary, allowed_leave_days, status) VALUES ('EMP-LEAVE-2','موظف رصيد','29001011234003','فني','salary',3000,5,'active')"
+  );
+  const leave = await db.runAsync(
+    "INSERT INTO employee_leaves (employee_id, start_date, end_date, days_count, leave_type, reason, status) VALUES (?, '2026-12-22', '2026-12-28', 6, 'annual', 'إجازة', 'pending')",
+    [emp.lastID]
+  );
+
+  const refused = await api(`/api/employees/leaves/${leave.lastID}/respond`, {
+    method: 'PUT',
+    token: adminToken,
+    body: { status: 'approved' }
+  });
+  assert.equal(refused.status, 400);
+  assert.equal(refused.json.insufficient_leave_balance, true);
+  assert.equal(refused.json.remaining_days, 5);
+
+  const forced = await api(`/api/employees/leaves/${leave.lastID}/respond`, {
+    method: 'PUT',
+    token: adminToken,
+    body: { status: 'approved', force: true }
+  });
+  assert.equal(forced.status, 200);
+});
+
 test('a settlement that ignores custody stock is refused, then accepted', async () => {
   const productId = await seedProduct(db, { code: 'CUST-API-1', unitPrice: 100, stock: 0 });
   const trip = await db.runAsync(

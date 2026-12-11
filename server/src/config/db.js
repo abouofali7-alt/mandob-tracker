@@ -8,7 +8,7 @@ const bcrypt = require('bcryptjs');
 
 let db;
 
-const SCHEMA_VERSION = '2026.12.11.3';
+const SCHEMA_VERSION = '2026.12.11.4';
 
 const rawTursoUrl = process.env.TURSO_DATABASE_URL ? process.env.TURSO_DATABASE_URL.trim() : '';
 // Dashboard copy/paste often introduces line breaks and the token is base64url, so it never
@@ -2255,6 +2255,11 @@ async function initDB() {
   try {
     await db.runAsync("CREATE INDEX IF NOT EXISTS idx_invoice_payments_inv ON invoice_payments(invoice_id);");
     await db.runAsync("CREATE INDEX IF NOT EXISTS idx_invoice_payments_method ON invoice_payments(payment_method);");
+  } catch (e) {}
+
+  // 13.3 Track whether a salary settlement was computed by the server or typed manually.
+  try {
+    await db.runAsync("ALTER TABLE employee_salary_settlements ADD COLUMN calculation_source TEXT DEFAULT 'manual'");
   } catch (e) {}
 
   // 13.4 Idempotency keys for money-moving POSTs (prevents duplicate invoices when a
