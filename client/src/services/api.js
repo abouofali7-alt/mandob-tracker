@@ -153,6 +153,14 @@ export async function apiFetch(endpoint, options = {}) {
       const data = await response.json().catch(() => ({}));
 
       if (!response.ok) {
+        // Expired or revoked session: drop the dead token once instead of showing
+        // "خطأ في الخادم (401)" on every widget while a stale cache keeps rendering.
+        if (response.status === 401 && token && !endpoint.startsWith('/api/auth/login')) {
+          try {
+            localStorage.removeItem('token');
+            window.dispatchEvent(new CustomEvent('auth-expired'));
+          } catch {}
+        }
         const err = new Error(data.message || `خطأ في الخادم (${response.status})`);
         err.status = response.status;
         err.data = data;
@@ -185,15 +193,19 @@ export async function apiFetch(endpoint, options = {}) {
 
       return data;
     } catch (err) {
-      // Offline fallback: if network error on GET, return last cached data if available
-      if (isGet) {
+      const isNetworkError = err instanceof TypeError ||
+        Boolean(err?.message && err.message.toLowerCase().includes('failed to fetch'));
+
+      // Offline fallback: ONLY when the network itself failed. Serving cached data for an
+      // HTTP error (401/403/500) silently hid revoked permissions and stale balances.
+      if (isGet && isNetworkError) {
         const fallback = apiCache.get(cacheKey);
         if (fallback) {
           console.warn(`[API Cache Fallback] Network failed, serving cached data for ${endpoint}`);
           return fallback.data;
         }
       }
-      if (err instanceof TypeError || (err?.message && err.message.toLowerCase().includes('failed to fetch'))) {
+      if (isNetworkError) {
         const friendlyMsg = (typeof navigator !== 'undefined' && !navigator.onLine)
           ? 'لا يوجد اتصال بالإنترنت حالياً. يرجى التحقق من الشبكة والمحاولة مرة أخرى.'
           : 'تعذر الاتصال بالسيرفر حالياً. تأكد من استمرار عمل السيرفر أو تحديث رابط الموقع ثم أعد المحاولة.';
@@ -650,7 +662,7 @@ export const api = {
   getStats: () => apiFetch('/api/stats'),
 
   // Tracking (Mapbox & Make)
-  getLiveRepsTracking: () => apiFetch('/api/tracking/live'),
+  getLiveRepsTracking: () => apiFetch('/api/tracking/live', { cacheTtl: 0 }),
   getTripTrail: (tripId) => apiFetch(`/api/tracking/trail/${tripId}`),
   getTrackingConfig: () => apiFetch('/api/tracking/config'),
   saveTrackingConfig: (config) => apiFetch('/api/tracking/config', {

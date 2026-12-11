@@ -58,16 +58,20 @@ export default function AdminDashboard({ setActiveTab }) {
     socket.on('trip-dispatched', onTripUpdate);
     socket.on('trip-settled', onTripUpdate);
     socket.on('rep-returned-to-base', onTripUpdate);
-    socket.on('stock-request-updated', () => loadData(true));
-    socket.on('new-stock-request', () => loadData(true));
+    function onStockRequestChanged() {
+      loadData(true);
+    }
+
+    socket.on('stock-request-updated', onStockRequestChanged);
+    socket.on('new-stock-request', onStockRequestChanged);
 
     return () => {
       socket.off('new-invoice', onNewInvoice);
       socket.off('trip-dispatched', onTripUpdate);
       socket.off('trip-settled', onTripUpdate);
       socket.off('rep-returned-to-base', onTripUpdate);
-      socket.off('stock-request-updated', () => loadData(true));
-      socket.off('new-stock-request', () => loadData(true));
+      socket.off('stock-request-updated', onStockRequestChanged);
+      socket.off('new-stock-request', onStockRequestChanged);
     };
   }, [timelineDays]);
 

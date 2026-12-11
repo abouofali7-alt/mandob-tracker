@@ -37,6 +37,18 @@ export function AuthProvider({ children }) {
     loadUser();
   }, [token]);
 
+  // The API layer emits this when a request returns 401 (expired or revoked session).
+  useEffect(() => {
+    const handleExpired = () => {
+      disconnectSocket();
+      localStorage.removeItem('token');
+      setToken(null);
+      setUser(null);
+    };
+    window.addEventListener('auth-expired', handleExpired);
+    return () => window.removeEventListener('auth-expired', handleExpired);
+  }, []);
+
   const login = async (username, password) => {
     const res = await api.login(username, password);
     if (res.success && res.token) {
