@@ -142,6 +142,19 @@ router.get('/summary', verifyToken, requireAdmin, async (req, res) => {
       });
     } catch (e) {}
 
+    // 7.3 Password Reset Requests (Pending) - raised from the public "forgot password" form.
+    let passwordResetRequests = [];
+    try {
+      passwordResetRequests = await db.allAsync(`
+        SELECT prr.id, prr.user_id, prr.username, prr.requested_at,
+               COALESCE(u.name, prr.username) as user_name, u.role, u.phone
+        FROM password_reset_requests prr
+        LEFT JOIN users u ON prr.user_id = u.id
+        WHERE prr.status = 'pending'
+        ORDER BY prr.requested_at ASC
+      `);
+    } catch (e) {}
+
     // 8. Active Reserved Offers (Awaiting final payment and invoice)
     const reservedOffers = await db.allAsync(`
       SELECT o.*, c.name as customer_name, c.business_name, c.phone as customer_phone,
@@ -183,7 +196,8 @@ router.get('/summary', verifyToken, requireAdmin, async (req, res) => {
       (leaveRequests?.length || 0) +
       (overtimeRequests?.length || 0) +
       (reservedOffers?.length || 0) +
-      (customerMilestones?.length || 0);
+      (customerMilestones?.length || 0) +
+      (passwordResetRequests?.length || 0);
 
     res.json({
       success: true,
@@ -199,7 +213,8 @@ router.get('/summary', verifyToken, requireAdmin, async (req, res) => {
         leave_requests: leaveRequests || [],
         overtime_requests: overtimeRequests || [],
         reserved_offers: reservedOffers || [],
-        customer_milestones: customerMilestones || []
+        customer_milestones: customerMilestones || [],
+        password_reset_requests: passwordResetRequests || []
       }
     });
   } catch (err) {

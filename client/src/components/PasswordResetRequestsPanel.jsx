@@ -89,7 +89,7 @@ export default function PasswordResetRequestsPanel() {
     return date.toLocaleString('ar-EG', { dateStyle: 'short', timeStyle: 'short' });
   };
 
-  if (requests.length === 0 && !notice) return null;
+  if (requests.length === 0 && !notice && !error) return null;
 
   return (
     <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 space-y-3">

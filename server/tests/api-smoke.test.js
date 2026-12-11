@@ -92,6 +92,10 @@ test('forgot password raises a request that the admin can resolve', async () => 
   const created = await api('/api/auth/forgot-password', { method: 'POST', body: { username: 'rep1' } });
   assert.equal(created.status, 200);
 
+  const summary = await api('/api/notifications/summary', { token: adminToken });
+  assert.equal(summary.status, 200);
+  assert.equal(summary.json.notifications.password_reset_requests.length, 1, 'the request must reach the notification centre');
+
   const list = await api('/api/users/password-reset-requests', { token: adminToken });
   assert.equal(list.status, 200);
   const request = list.json.requests.find((r) => r.username === 'rep1');

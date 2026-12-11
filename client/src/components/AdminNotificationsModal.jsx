@@ -219,6 +219,7 @@ export default function AdminNotificationsModal({ isOpen, onClose, setActiveTab 
   const overtimeRequests = notifications.overtime_requests || [];
   const reservedOffers = notifications.reserved_offers || [];
   const customerMilestones = notifications.customer_milestones || [];
+  const passwordResetRequests = notifications.password_reset_requests || [];
 
   const totalUserRequests = actionRequests.length + discountRequests.length + expenseRequests.length + advanceRequests.length + stockRequests.length;
   const totalLeavesOvertime = leaveRequests.length + overtimeRequests.length;
@@ -228,7 +229,8 @@ export default function AdminNotificationsModal({ isOpen, onClose, setActiveTab 
     totalUserRequests +
     reservedOffers.length +
     lowStockAlerts.length +
-    totalLeavesOvertime;
+    totalLeavesOvertime +
+    passwordResetRequests.length;
 
   return (
     <Modal
@@ -582,6 +584,37 @@ export default function AdminNotificationsModal({ isOpen, onClose, setActiveTab 
                       <span>اعتماد السلفة</span>
                     </button>
                   </div>
+                </div>
+              ))}
+
+              {/* 4.1.1 Password Reset Requests */}
+              {(activeSubTab === 'all' || activeSubTab === 'requests') && passwordResetRequests.map(req => (
+                <div
+                  key={`pwd-${req.id}`}
+                  className="p-3.5 bg-amber-50/70 border border-amber-300 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs"
+                >
+                  <div className="flex items-start gap-2.5">
+                    <div className="p-2 bg-amber-500 text-white rounded-xl shrink-0 mt-0.5">
+                      <ShieldAlert className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <div className="font-black text-amber-950 text-sm">طلب استعادة كلمة مرور</div>
+                      <div className="text-amber-900 text-xs mt-1">
+                        الحساب: <strong>{req.user_name}</strong> ({req.username})
+                        {req.phone ? <> | هاتف: <strong>{req.phone}</strong></> : null}
+                      </div>
+                      <div className="text-[11px] text-amber-800 mt-0.5">
+                        {req.requested_at ? new Date(req.requested_at).toLocaleString('ar-EG') : ''}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => { if (setActiveTab) setActiveTab('users-permissions'); onClose(); }}
+                    className="px-3.5 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl font-bold flex items-center gap-1 cursor-pointer shadow-xs self-end sm:self-center"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>فتح صفحة الحسابات</span>
+                  </button>
                 </div>
               ))}
 
