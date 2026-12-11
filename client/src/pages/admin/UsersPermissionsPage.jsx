@@ -284,8 +284,8 @@ export default function UsersPermissionsPage() {
       return;
     }
     const emp = employees.find(e => String(e.id) === String(empId));
-    const userWithBio = users.find(u => String(u.employee_id) === String(empId) && (u.face_photo || u.fingerprint_credential));
-    const face = emp?.existing_face_photo || userWithBio?.face_photo || null;
+    const userWithBio = users.find(u => String(u.employee_id) === String(empId) && (u.has_face_photo || u.fingerprint_credential));
+    const face = emp?.existing_face_photo || null;
     const fp = emp?.existing_fingerprint_credential || userWithBio?.fingerprint_credential || null;
     
     if (face || fp) {
@@ -308,8 +308,8 @@ export default function UsersPermissionsPage() {
       return;
     }
     const emp = employees.find(e => String(e.id) === String(empId));
-    const userWithBio = users.find(u => String(u.employee_id) === String(empId) && u.id !== editingUser?.id && (u.face_photo || u.fingerprint_credential));
-    const face = emp?.existing_face_photo || userWithBio?.face_photo || null;
+    const userWithBio = users.find(u => String(u.employee_id) === String(empId) && u.id !== editingUser?.id && (u.has_face_photo || u.fingerprint_credential));
+    const face = emp?.existing_face_photo || null;
     const fp = emp?.existing_fingerprint_credential || userWithBio?.fingerprint_credential || null;
 
     if (face || fp) {
@@ -390,14 +390,14 @@ export default function UsersPermissionsPage() {
     setEditSalesDeptScope(user.sales_department ? 'specific' : 'all');
     setEditSalesDepartment(user.sales_department || '');
 
-    let face = user.face_photo || null;
+    let face = null; // the list returns a boolean now; the employee record supplies the photo
     let fp = user.fingerprint_credential || null;
     let inherited = null;
 
     if (user.employee_id) {
       const emp = employees.find(e => String(e.id) === String(user.employee_id));
-      const otherUserWithBio = users.find(u => String(u.employee_id) === String(user.employee_id) && u.id !== user.id && (u.face_photo || u.fingerprint_credential));
-      const altFace = emp?.existing_face_photo || otherUserWithBio?.face_photo || null;
+      const otherUserWithBio = users.find(u => String(u.employee_id) === String(user.employee_id) && u.id !== user.id && (u.has_face_photo || u.fingerprint_credential));
+      const altFace = emp?.existing_face_photo || null;
       const altFp = emp?.existing_fingerprint_credential || otherUserWithBio?.fingerprint_credential || null;
       
       if (!face && altFace) {
@@ -714,15 +714,15 @@ export default function UsersPermissionsPage() {
                           </div>
                           <div className="flex items-center gap-1">
                             <span
-                              title={u.face_photo ? "بصمة الوجه مسجلة" : "بدون بصمة وجه"}
+                              title={u.has_face_photo ? "بصمة الوجه مسجلة" : "بدون بصمة وجه"}
                               className={`px-1.5 py-0.5 rounded text-[10px] font-bold flex items-center gap-0.5 ${
-                                u.face_photo 
+                                u.has_face_photo
                                   ? "bg-purple-50 text-purple-700 border border-purple-200" 
                                   : "bg-slate-100 text-slate-400"
                               }`}
                             >
                               <Camera className="w-3 h-3" />
-                              <span>{u.face_photo ? "وجه ✓" : "وجه —"}</span>
+                              <span>{u.has_face_photo ? "وجه ✓" : "وجه —"}</span>
                             </span>
                             <span
                               title={u.fingerprint_credential ? "بصمة الإصبع مسجلة" : "بدون بصمة إصبع"}

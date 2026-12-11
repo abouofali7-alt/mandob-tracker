@@ -304,7 +304,8 @@ router.get('/', verifyToken, async (req, res) => {
       SELECT u.id, u.name, u.username, u.role, u.phone, u.job_title, u.permissions, u.status, 
              u.sales_department, u.is_on_trip, u.current_lat, u.current_lng, u.last_active, u.created_at,
              u.employee_id, emp.name as employee_name, emp.code as employee_code,
-             u.face_photo, u.fingerprint_credential, u.work_start_time, u.work_end_time
+             CASE WHEN u.face_photo IS NOT NULL AND u.face_photo != '' THEN 1 ELSE 0 END AS has_face_photo,
+             u.fingerprint_credential, u.work_start_time, u.work_end_time
       FROM users u
       LEFT JOIN employees emp ON u.employee_id = emp.id
       ORDER BY u.id ASC
