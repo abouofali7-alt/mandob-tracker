@@ -5,6 +5,10 @@ const jwt = require('jsonwebtoken');
 const { db } = require('../config/db');
 const { JWT_SECRET, verifyToken } = require('../middleware/auth');
 const { loginIpHitLimiter, loginAccountLimiter, forgotPasswordLimiter } = require('../middleware/security');
+
+// A stolen token is only usable until it expires, so the default lifetime is one week rather
+// than the previous 30 days. Override with JWT_EXPIRES_IN (e.g. '12h' or '30d').
+const JWT_EXPIRES_IN = (process.env.JWT_EXPIRES_IN || '7d').trim();
 const {
   getCairoTimeData,
   getShiftContext,
@@ -99,7 +103,7 @@ router.post('/login', loginIpHitLimiter, loginAccountLimiter, async (req, res) =
         tv: Number(user.token_version || 1)
       },
       JWT_SECRET,
-      { expiresIn: '30d' }
+      { expiresIn: JWT_EXPIRES_IN }
     );
 
     // Update last_active

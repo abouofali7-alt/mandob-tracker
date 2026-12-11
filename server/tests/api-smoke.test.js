@@ -66,6 +66,18 @@ test('the seeded admin can log in and the payload carries no face photo', async 
   assert.equal(me.json.user.face_photo, undefined);
 });
 
+test('issued tokens expire within a week', async () => {
+  const login = await api('/api/auth/login', {
+    method: 'POST',
+    body: { username: 'admin', password: 'admin123' }
+  });
+  assert.equal(login.status, 200);
+
+  const payload = JSON.parse(Buffer.from(login.json.token.split('.')[1], 'base64url').toString('utf8'));
+  const lifetimeDays = (payload.exp - payload.iat) / 86400;
+  assert.ok(lifetimeDays > 6.9 && lifetimeDays < 7.1, `expected a 7 day token, got ${lifetimeDays}`);
+});
+
 test('device history is redacted for anonymous visitors', async () => {
   const productId = await seedProduct(db, { code: 'DEV-API-1' });
   const trip = await db.runAsync(
