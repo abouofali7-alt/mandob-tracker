@@ -1,5 +1,11 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import { api, reconnectAuthenticatedSocket, disconnectSocket } from '../services/api';
+import {
+  touchActivity,
+  isSessionExpired,
+  markSessionStart,
+  clearSessionActivity
+} from '../utils/sessionGuard';
 
 const AuthContext = createContext(null);
 
@@ -17,6 +23,17 @@ export function AuthProvider({ children }) {
         setLoading(false);
         return;
       }
+
+      // Reopening the installed app hours later must not drop the next person into the
+      // previous account: an idle session is discarded before any request is made.
+      if (isSessionExpired()) {
+        clearSessionActivity();
+        localStorage.removeItem('token');
+        setToken(null);
+        setLoading(false);
+        return;
+      }
+
       try {
         const res = await api.getMe();
         if (res.success && res.user) {
@@ -53,6 +70,7 @@ export function AuthProvider({ children }) {
     const res = await api.login(username, password);
     if (res.success && res.token) {
       localStorage.setItem('token', res.token);
+      markSessionStart();
       setToken(res.token);
       setUser(res.user);
       setLockStatus({ locked: false, reason: null, leave: null });
@@ -68,6 +86,7 @@ export function AuthProvider({ children }) {
       api.logout().catch(() => {});
     }
     disconnectSocket();
+    clearSessionActivity();
     localStorage.removeItem('token');
     setToken(null);
     setUser(null);
@@ -75,6 +94,39 @@ export function AuthProvider({ children }) {
     setLockReason(null);
     setActiveLeave(null);
   };
+
+  // While the app stays open, expire the session once it has been idle past the limit.
+  useEffect(() => {
+    if (!token) return undefined;
+
+    const onActivity = () => touchActivity();
+    const events = ['mousemove', 'mousedown', 'keydown', 'touchstart', 'scroll'];
+    events.forEach((event) => window.addEventListener(event, onActivity, { passive: true }));
+
+    const dropSession = () => {
+      clearSessionActivity();
+      disconnectSocket();
+      localStorage.removeItem('token');
+      setToken(null);
+      setUser(null);
+    };
+
+    const checkIdle = () => {
+      if (isSessionExpired()) dropSession();
+    };
+
+    const timer = setInterval(checkIdle, 60 * 1000);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') checkIdle();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+
+    return () => {
+      events.forEach((event) => window.removeEventListener(event, onActivity));
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [token]);
 
   const setLockStatus = ({ locked, reason, leave }) => {
     setIsLocked(locked);

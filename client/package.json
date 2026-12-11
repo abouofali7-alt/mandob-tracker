@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "lint": "oxlint",
-    "test": "node --test tests/offline-queue.test.js",
+    "test": "node --test tests/offline-queue.test.js tests/session-guard.test.js",
     "preview": "vite preview"
   },
   "dependencies": {

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../services/api';
+import { IDLE_TIMEOUT_MINUTES } from '../utils/sessionGuard';
 import { Truck, User, Lock, ArrowLeft, Eye, EyeOff, X, KeyRound, CheckCircle2 } from 'lucide-react';
 
 export default function LoginPage() {
@@ -144,6 +145,11 @@ export default function LoginPage() {
           >
             نسيت كلمة المرور؟
           </button>
+
+          <p className="text-center text-[10px] text-slate-400 pt-1 leading-relaxed">
+            لأمان حسابك: يتم تسجيل الخروج تلقائياً بعد {IDLE_TIMEOUT_MINUTES} دقيقة من عدم النشاط
+            على الجهاز.
+          </p>
         </form>
       </div>
 
