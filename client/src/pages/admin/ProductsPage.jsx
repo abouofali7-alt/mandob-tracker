@@ -33,6 +33,8 @@ export default function ProductsPage() {
   const [statusModalProduct, setStatusModalProduct] = useState(null);
   const [selectedCategoryFilter, setSelectedCategoryFilter] = useState('all');
   const [selectedProductIds, setSelectedProductIds] = useState([]);
+  const [productsPage, setProductsPage] = useState(1);
+  const PRODUCTS_PAGE_SIZE = 50;
 
   // Modals state
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
@@ -999,6 +1001,16 @@ export default function ProductsPage() {
     });
   }, [products, debouncedSearch, typeFilter, selectedCategoryFilter, statusFilter, sortOrder]);
 
+  // Rendering every product at once (and an O(n) includes() per row) froze phones. Only the
+  // current page is mounted, and selection lookups use a Set.
+  const productsTotalPages = Math.max(1, Math.ceil(filteredProducts.length / PRODUCTS_PAGE_SIZE));
+  const safeProductsPage = Math.min(productsPage, productsTotalPages);
+  const pagedProducts = useMemo(
+    () => filteredProducts.slice((safeProductsPage - 1) * PRODUCTS_PAGE_SIZE, safeProductsPage * PRODUCTS_PAGE_SIZE),
+    [filteredProducts, safeProductsPage]
+  );
+  const selectedProductIdSet = useMemo(() => new Set(selectedProductIds.map(Number)), [selectedProductIds]);
+
   // Serials Filtered
   const filteredSerials = useMemo(() => {
     return selectedProductSerials.filter(s => {
@@ -1272,11 +1284,12 @@ export default function ProductsPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {filteredProducts.map((p, index) => {
+                {pagedProducts.map((p, index) => {
+                  const rowNumber = (safeProductsPage - 1) * PRODUCTS_PAGE_SIZE + index + 1;
                   const isService = p.item_type === 'service';
                   const isLowStock = !isService && p.stock_quantity <= 5;
                   const isOutOfStock = !isService && p.stock_quantity === 0;
-                  const isSelected = selectedProductIds.includes(p.id);
+                  const isSelected = selectedProductIdSet.has(Number(p.id));
                   const wholesalePrice = p.wholesale_price !== null && p.wholesale_price !== undefined ? Number(p.wholesale_price) : Number(p.unit_price);
 
                   // Active discount check
@@ -1311,7 +1324,7 @@ export default function ProductsPage() {
                       </td>
 
                       <td className="py-3 px-2 text-center text-slate-400 font-mono text-[11px] font-bold">
-                        {index + 1}
+                        {rowNumber}
                       </td>
 
                       <td className="py-3 px-4 font-mono font-bold text-slate-600">
@@ -1609,6 +1622,32 @@ export default function ProductsPage() {
                 })}
               </tbody>
             </table>
+
+            {productsTotalPages > 1 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-t border-slate-100 text-xs">
+                <span className="text-slate-500 font-semibold">
+                  عرض {pagedProducts.length} من {filteredProducts.length} صنف — صفحة {safeProductsPage} من {productsTotalPages}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setProductsPage((p) => Math.max(1, p - 1))}
+                    disabled={safeProductsPage <= 1}
+                    className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold disabled:opacity-40 cursor-pointer"
+                  >
+                    السابق
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setProductsPage((p) => Math.min(productsTotalPages, p + 1))}
+                    disabled={safeProductsPage >= productsTotalPages}
+                    className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold disabled:opacity-40 cursor-pointer"
+                  >
+                    التالي
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>

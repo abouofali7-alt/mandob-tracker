@@ -13,18 +13,34 @@ import { useActionGuard } from '../utils/actionGuard';
 import { verifyBiometricFingerprint, enrollDeviceBiometricFingerprint } from '../utils/biometrics';
 import { formatTime12hAr, isOvernightShift, formatShiftDurationAr } from '../utils/shiftTime';
 
+function LiveClock() {
+  const [now, setNow] = useState(new Date());
+
+  useEffect(() => {
+    const timer = setInterval(() => setNow(new Date()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  return (
+    <>
+      <div className="text-xs text-blue-200 font-bold mb-1">
+        {now.toLocaleDateString('ar-EG', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}
+      </div>
+      <div className="text-3xl sm:text-4xl font-mono font-black tracking-wider text-emerald-400 dir-ltr">
+        {now.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })}
+      </div>
+    </>
+  );
+}
+
 export default function AttendancePage() {
   const { user, refreshUser, setLockStatus } = useAuth();
   const isAdmin = user?.role === 'admin';
   const { guardModal, runGuardedAction, closeGuardModal } = useActionGuard();
   const [clockOutToken, setClockOutToken] = useState(null);
 
-  // Live Clock State
-  const [currentTime, setCurrentTime] = useState(new Date());
-  useEffect(() => {
-    const timer = setInterval(() => setCurrentTime(new Date()), 1000);
-    return () => clearInterval(timer);
-  }, []);
+  // The ticking clock lives in <LiveClock /> so a second passing re-renders only that widget
+  // instead of the whole page (which lists every employee and every attendance row).
 
   const [activeTab, setActiveTab] = useState('today'); // 'today' | 'my_history' | 'admin_overview'
   const [loading, setLoading] = useState(true);
@@ -380,12 +396,7 @@ export default function AttendancePage() {
 
           {/* Live Digital Clock Widget */}
           <div className="bg-white/10 backdrop-blur-md border border-white/10 rounded-2xl p-4 sm:p-5 text-center min-w-[200px] shadow-lg">
-            <div className="text-xs text-blue-200 font-bold mb-1">
-              {currentTime.toLocaleDateString('ar-EG', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}
-            </div>
-            <div className="text-3xl sm:text-4xl font-mono font-black tracking-wider text-emerald-400 dir-ltr">
-              {currentTime.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })}
-            </div>
+            <LiveClock />
             <div className="text-[11px] text-slate-400 mt-1">توقيت جمهورية مصر العربية الرسمي</div>
           </div>
         </div>
