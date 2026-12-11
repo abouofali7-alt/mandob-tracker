@@ -3,6 +3,7 @@ import { AuthProvider, useAuth } from './context/AuthContext';
 import Sidebar from './components/Sidebar';
 import LoginPage from './pages/LoginPage';
 import ErrorBoundary from './components/ErrorBoundary';
+import OfflineQueueBanner from './components/OfflineQueueBanner';
 import DevicePublicHistoryCard from './components/DevicePublicHistoryCard';
 import AdminDiscountModal from './components/AdminDiscountModal';
 import AdminActionApprovalModal from './components/AdminActionApprovalModal';
@@ -243,6 +244,8 @@ function MainApp() {
       <Sidebar activeTab={activeTab} setActiveTab={setActiveTab} />
 
       <div className="flex-1 flex flex-col min-w-0 min-h-screen">
+        <OfflineQueueBanner />
+
         {/* Active Overtime Floating Alert Banner */}
         {!isAdmin && todayAttendance?.active_overtime && (
           <div className="bg-gradient-to-r from-indigo-900 via-indigo-800 to-purple-900 text-white px-4 py-2.5 flex flex-wrap items-center justify-between text-xs font-bold shadow-md sticky top-0 z-40">

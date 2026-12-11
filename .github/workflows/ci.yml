@@ -60,5 +60,8 @@ jobs:
       - name: Lint
         run: npm run lint
 
+      - name: Run the client tests
+        run: npm test
+
       - name: Production build
         run: npm run build

@@ -1,4 +1,5 @@
 import { io } from 'socket.io-client';
+import { enqueueInvoice } from './offlineQueue';
 
 const API_BASE = '';
 
@@ -231,6 +232,19 @@ export async function apiFetch(endpoint, options = {}) {
           return fallback.data;
         }
       }
+      // A sale created without a connection is kept on the device and sent automatically once
+      // the network returns; the Idempotency-Key makes that retry safe.
+      if (isNetworkError && needsIdempotencyKey(endpoint, method) && headers['Idempotency-Key']) {
+        const queued = enqueueInvoice({
+          endpoint,
+          body: options.body,
+          idempotencyKey: headers['Idempotency-Key']
+        });
+        if (queued) {
+          throw new Error('تم حفظ الفاتورة على جهازك — سيتم إرسالها تلقائياً عند عودة الشبكة.');
+        }
+      }
+
       if (isNetworkError) {
         const friendlyMsg = (typeof navigator !== 'undefined' && !navigator.onLine)
           ? 'لا يوجد اتصال بالإنترنت حالياً. يرجى التحقق من الشبكة والمحاولة مرة أخرى.'
