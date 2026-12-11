@@ -130,6 +130,46 @@ test('retrying an invoice with the same idempotency key creates one invoice', as
   assert.equal(linesAfter.length, 2, 'a new key must create a new invoice');
 });
 
+test('a maintenance work order advances its stage on its own', async () => {
+  const customer = await db.runAsync(
+    "INSERT INTO customers (name, phone, latitude, longitude) VALUES ('عميل صيانة', '0111000000', 30.1, 31.2)"
+  );
+  const trip = await db.runAsync(
+    "INSERT INTO trips (rep_id, status, order_type, category, maintenance_status) VALUES (1, 'pending_start', 'service', 'maintenance', 'received')"
+  );
+  await db.runAsync(
+    "INSERT INTO trip_customers (trip_id, customer_id, status) VALUES (?, ?, 'pending')",
+    [trip.lastID, customer.lastID]
+  );
+
+  const stageOf = async () =>
+    (await db.getAsync('SELECT maintenance_status FROM trips WHERE id = ?', [trip.lastID])).maintenance_status;
+
+  const started = await api(`/api/trips/${trip.lastID}/start`, { method: 'POST', body: {}, token: adminToken });
+  assert.equal(started.status, 200);
+  assert.equal(await stageOf(), 'en_route', 'starting the trip means heading to the customer');
+
+  const arrived = await api(`/api/trips/${trip.lastID}/arrive`, {
+    method: 'POST',
+    body: { customer_id: customer.lastID, lat: 30.1, lng: 31.2 },
+    token: adminToken
+  });
+  assert.equal(arrived.status, 200);
+  assert.equal(await stageOf(), 'under_inspection');
+
+  const returned = await api(`/api/trips/${trip.lastID}/return`, { method: 'POST', body: {}, token: adminToken });
+  assert.equal(returned.status, 200);
+  assert.equal(await stageOf(), 'repaired');
+
+  const settled = await api(`/api/trips/${trip.lastID}/settle`, {
+    method: 'POST',
+    body: { returns: [], cash_collected: 0 },
+    token: adminToken
+  });
+  assert.equal(settled.status, 200);
+  assert.equal(await stageOf(), 'delivered');
+});
+
 test('forgot password raises a request that the admin can resolve', async () => {
   // An unknown username must not reveal that it does not exist.
   const unknown = await api('/api/auth/forgot-password', { method: 'POST', body: { username: 'no-such-user' } });

@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { db } = require('../config/db');
 const { safeErrorMessage } = require('../utils/securityHelpers');
+const { advanceMaintenanceStatus } = require('../utils/workOrderStages');
 const jwt = require('jsonwebtoken');
 const { verifyToken, hydrateUserFromDb, JWT_SECRET, requireAdmin, requireAdminOrPermission } = require('../middleware/auth');
 
@@ -642,6 +643,9 @@ router.post('/:id/start', verifyToken, async (req, res) => {
         [tripId]
       );
 
+      // The rep is now heading to the customer.
+      await advanceMaintenanceStatus(tx, trip, 'en_route');
+
       if (startLat && startLng) {
         await tx.runAsync(
           `INSERT INTO location_logs (trip_id, rep_id, latitude, longitude, speed, battery, recorded_at)
@@ -1066,6 +1070,9 @@ router.post('/:id/arrive', verifyToken, async (req, res) => {
       [repLat, repLng, tcRow.id]
     );
 
+    // Reaching the site means the device is now being inspected there.
+    await advanceMaintenanceStatus(db, trip, 'under_inspection');
+
     const updatedTc = await db.getAsync('SELECT * FROM trip_customers WHERE id = ?', [tcRow.id]);
 
     const io = req.app.get('io');
@@ -1476,6 +1483,9 @@ router.post('/:id/return', verifyToken, async (req, res) => {
     }
 
     await db.runAsync(`UPDATE trips SET status = 'returned' WHERE id = ?`, [tripId]);
+
+    // The rep has finished the visit and is back; the work itself is complete.
+    await advanceMaintenanceStatus(db, trip, 'repaired');
     const rReps = await db.allAsync('SELECT rep_id FROM trip_reps WHERE trip_id = ?', [tripId]);
     await syncRepIsOnTrip(db, [trip.rep_id, ...rReps.map(r => r.rep_id)]);
 
@@ -1605,6 +1615,9 @@ router.post('/:id/settle', verifyToken, requireAdmin, async (req, res) => {
         err.status = 409;
         throw err;
       }
+
+      // Closing the order is the final stage for a maintenance work order.
+      await advanceMaintenanceStatus(tx, trip, 'delivered');
 
       // Process each manual custody return item inside transaction
       for (const ret of returnList) {
