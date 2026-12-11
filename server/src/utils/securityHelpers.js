@@ -143,11 +143,25 @@ async function validateSafeOutboundWebhookUrl(rawUrl) {
   return { valid: true, url: parsed.toString() };
 }
 
+/**
+ * Returns a message that is safe to send to the client.
+ * Explicit 4xx messages are validation messages written for the user, so they pass through;
+ * anything else (database, driver, unexpected errors) becomes a generic text so schema and
+ * query details never leak into an HTTP response.
+ */
+function safeErrorMessage(err, fallback = 'حدث خطأ غير متوقع، يرجى المحاولة مرة أخرى') {
+  const status = Number(err?.status || err?.statusCode || 500);
+  const raw = err && typeof err.message === 'string' ? err.message.trim() : '';
+  if (status >= 400 && status < 500 && raw) return raw;
+  return fallback;
+}
+
 module.exports = {
   isValidRasterImageDataUrl,
   isValidAttachmentUri,
   toFiniteNumber,
   isNonNegativeNumber,
   isPositiveInt,
-  validateSafeOutboundWebhookUrl
+  validateSafeOutboundWebhookUrl,
+  safeErrorMessage
 };

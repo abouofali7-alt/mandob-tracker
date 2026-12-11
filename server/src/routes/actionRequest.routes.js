@@ -3,6 +3,7 @@ const router = express.Router();
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const { db } = require('../config/db');
+const { safeErrorMessage } = require('../utils/securityHelpers');
 const { verifyToken, requireAdmin } = require('../middleware/auth');
 const { executeApprovedSafeTransfer } = require('../utils/cashDrawerHelper');
 const { syncAllUserRequestsToManagerRequests, processManagerDecision } = require('../utils/actionRequestHelper');
@@ -470,7 +471,7 @@ router.post('/audit-log', verifyToken, requireAdmin, async (req, res) => {
 
     res.status(201).json({ success: true, id: result.lastID });
   } catch (e) {
-    res.status(500).json({ success: false, message: e.message });
+    res.status(500).json({ success: false, message: safeErrorMessage(e, 'خطأ في معالجة طلب الإجراء') });
   }
 });
 

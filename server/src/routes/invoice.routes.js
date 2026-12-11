@@ -3,7 +3,7 @@ const router = express.Router();
 const { db } = require('../config/db');
 const { verifyToken, requireAdminOrPermission, requireScopedActionToken } = require('../middleware/auth');
 const requireInvoiceEditAction = requireScopedActionToken({ actionTypes: ['edit'], resourceNames: ['فاتورة / حركة مالية', 'invoice'] });
-const { isValidRasterImageDataUrl } = require('../utils/securityHelpers');
+const { isValidRasterImageDataUrl, safeErrorMessage } = require('../utils/securityHelpers');
 const { reconcileInvoiceDrawerFlow } = require('../utils/cashDrawerHelper');
 const { validateAndPrepareRepInvoice, commitRepInvoice } = require('../utils/repInvoiceHelper');
 const {
@@ -34,7 +34,7 @@ router.post('/', verifyToken, async (req, res) => {
     });
   } catch (err) {
     console.error('Invoice creation error:', err);
-    res.status(err.status || 500).json({ success: false, message: err.message || 'خطأ في إنشاء الفاتورة' });
+    res.status(err.status || 500).json({ success: false, message: safeErrorMessage(err, 'خطأ في إنشاء الفاتورة') });
   }
 });
 
@@ -137,7 +137,7 @@ router.post('/request-completion', verifyToken, async (req, res) => {
     });
   } catch (err) {
     console.error('Error requesting completion approval:', err);
-    res.status(err.status || 500).json({ success: false, message: err.message || 'فشل في إرسال طلب تأكيد العملية للمدير' });
+    res.status(err.status || 500).json({ success: false, message: safeErrorMessage(err, 'فشل في إرسال طلب تأكيد العملية للمدير') });
   }
 });
 

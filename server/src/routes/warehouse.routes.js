@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const { db } = require('../config/db');
+const { safeErrorMessage } = require('../utils/securityHelpers');
 const { verifyToken, requireAdmin, requireAdminOrPermission } = require('../middleware/auth');
 const {
   resolveSideVehicleId,
@@ -523,7 +524,7 @@ router.post('/transfer', verifyToken, requireAdmin, async (req, res) => {
     });
   } catch (err) {
     console.error('Error executing transfer:', err);
-    res.status(err.status || 400).json({ success: false, message: err.message || 'خطأ في تنفيذ عملية التحويل' });
+    res.status(err.status || 400).json({ success: false, message: safeErrorMessage(err, 'خطأ في تنفيذ عملية التحويل') });
   }
 });
 
@@ -594,7 +595,7 @@ router.post('/adjust', verifyToken, requireAdmin, async (req, res) => {
     });
   } catch (err) {
     console.error('Error adjusting stock:', err);
-    res.status(err.status || 400).json({ success: false, message: err.message || 'خطأ في تسوية الرصيد' });
+    res.status(err.status || 400).json({ success: false, message: safeErrorMessage(err, 'خطأ في تسوية الرصيد') });
   }
 });
 
@@ -717,7 +718,7 @@ router.post('/audits', verifyToken, requireAdmin, async (req, res) => {
     });
   } catch (err) {
     console.error('Error committing inventory audit:', err);
-    res.status(err.status || 500).json({ success: false, message: err.message || 'خطأ في اعتماد وتسوية الجرد' });
+    res.status(err.status || 500).json({ success: false, message: safeErrorMessage(err, 'خطأ في اعتماد وتسوية الجرد') });
   }
 });
 
@@ -1137,7 +1138,7 @@ router.post('/stock-requests/:id/respond', verifyToken, requireAdminOrPermission
     });
   } catch (err) {
     console.error('Error responding to stock request:', err);
-    res.status(err.status || 500).json({ success: false, message: err.message || 'خطأ في معالجة طلب الصرف' });
+    res.status(err.status || 500).json({ success: false, message: safeErrorMessage(err, 'خطأ في معالجة طلب الصرف') });
   }
 });
 

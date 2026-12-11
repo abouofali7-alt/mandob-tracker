@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const bcrypt = require('bcryptjs');
 const { db } = require('../config/db');
+const { safeErrorMessage } = require('../utils/securityHelpers');
 const { verifyToken, requireAdmin, requireAdminOrPermission } = require('../middleware/auth');
 const { isValidRasterImageDataUrl } = require('../utils/securityHelpers');
 const {
@@ -267,7 +268,7 @@ router.put('/reps/:id', verifyToken, requireAdmin, async (req, res) => {
     );
     res.json({ success: true, message: 'تم تحديث بيانات المندوب بنجاح', rep: updated });
   } catch (err) {
-    res.status(err.statusCode || 500).json({ success: false, message: err.message || 'خطأ في تحديث حساب المندوب' });
+    res.status(err.statusCode || 500).json({ success: false, message: safeErrorMessage(err, 'خطأ في تحديث حساب المندوب') });
   }
 });
 
@@ -567,7 +568,7 @@ router.put('/:id', verifyToken, requireAdmin, async (req, res) => {
     });
   } catch (err) {
     console.error('Error updating user:', err);
-    res.status(err.statusCode || 500).json({ success: false, message: err.message || 'خطأ في تحديث الحساب' });
+    res.status(err.statusCode || 500).json({ success: false, message: safeErrorMessage(err, 'خطأ في تحديث الحساب') });
   }
 });
 

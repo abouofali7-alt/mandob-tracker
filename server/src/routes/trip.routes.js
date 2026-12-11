@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const { db } = require('../config/db');
+const { safeErrorMessage } = require('../utils/securityHelpers');
 const jwt = require('jsonwebtoken');
 const { verifyToken, hydrateUserFromDb, JWT_SECRET, requireAdmin, requireAdminOrPermission } = require('../middleware/auth');
 
@@ -993,7 +994,7 @@ router.post('/:id/approve-execution', verifyToken, requireAdmin, async (req, res
     });
   } catch (err) {
     console.error('Error in approve-execution:', err);
-    res.status(err.status || 500).json({ success: false, message: err.message || 'فشل في تأكيد أمر الشغل' });
+    res.status(err.status || 500).json({ success: false, message: safeErrorMessage(err, 'فشل في تأكيد أمر الشغل') });
   }
 });
 

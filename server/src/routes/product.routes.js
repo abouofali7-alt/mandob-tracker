@@ -2,6 +2,7 @@ const express = require('express');
 const crypto = require('crypto');
 const router = express.Router();
 const { db } = require('../config/db');
+const { safeErrorMessage } = require('../utils/securityHelpers');
 const { verifyToken, requireAdmin, requireAdminOrPermission, requireScopedActionToken } = require('../middleware/auth');
 const { resolveSideVehicleId, adjustVehicleProductStock } = require('../utils/vehicleStock');
 
@@ -1004,7 +1005,7 @@ router.post('/:id/adjust-stock', verifyToken, requireAdmin, async (req, res) => 
     const updated = await db.getAsync('SELECT * FROM products WHERE id = ?', [productId]);
     res.json({ success: true, message: `تم تعديل رصيد ${targetWh === 'main' ? 'المقر الرئيسي' : 'المخزن الجانبي'} بنجاح`, product: updated });
   } catch (err) {
-    res.status(err.status || 500).json({ success: false, message: err.message || 'خطأ في تعديل الرصيد' });
+    res.status(err.status || 500).json({ success: false, message: safeErrorMessage(err, 'خطأ في تعديل الرصيد') });
   }
 });
 

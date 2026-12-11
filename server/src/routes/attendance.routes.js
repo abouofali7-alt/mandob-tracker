@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const crypto = require('crypto');
 const { db } = require('../config/db');
+const { safeErrorMessage } = require('../utils/securityHelpers');
 const { verifyToken, requireAdmin } = require('../middleware/auth');
 const {
   timeToMinutes,
@@ -1239,7 +1240,7 @@ router.get('/overtime-requests/active', verifyToken, async (req, res) => {
       overtime: active || null
     });
   } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
+    res.status(500).json({ success: false, message: safeErrorMessage(err, 'خطأ في تحميل بيانات الوقت الإضافي') });
   }
 });
 
@@ -1260,7 +1261,7 @@ router.get('/overtime-requests/pending', verifyToken, requireAdmin, async (req, 
 
     res.json({ success: true, requests });
   } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
+    res.status(500).json({ success: false, message: safeErrorMessage(err, 'خطأ في تحميل طلبات الوقت الإضافي المعلقة') });
   }
 });
 
@@ -1319,7 +1320,7 @@ router.put('/overtime-requests/:id/respond', verifyToken, requireAdmin, async (r
     });
   } catch (err) {
     console.error('Error responding to overtime request:', err);
-    res.status(500).json({ success: false, message: err.message });
+    res.status(500).json({ success: false, message: safeErrorMessage(err, 'خطأ في الرد على طلب الوقت الإضافي') });
   }
 });
 
