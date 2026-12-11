@@ -170,6 +170,43 @@ test('a maintenance work order advances its stage on its own', async () => {
   assert.equal(await stageOf(), 'delivered');
 });
 
+test('a forward-only stage endpoint moves the order exactly once', async () => {
+  const trip = await db.runAsync(
+    "INSERT INTO trips (rep_id, status, order_type, category, maintenance_status) VALUES (1, 'in_progress', 'service', 'maintenance', 'under_inspection')"
+  );
+
+  const stageOf = async () =>
+    (await db.getAsync('SELECT maintenance_status FROM trips WHERE id = ?', [trip.lastID])).maintenance_status;
+
+  const first = await api(`/api/trips/${trip.lastID}/stage`, {
+    method: 'POST',
+    body: { stage: 'in_progress' },
+    token: adminToken
+  });
+  assert.equal(first.status, 200);
+  assert.equal(first.json.changed, true);
+  assert.equal(await stageOf(), 'in_progress');
+
+  // Repeating it, or asking for an earlier stage, must change nothing.
+  const again = await api(`/api/trips/${trip.lastID}/stage`, {
+    method: 'POST',
+    body: { stage: 'in_progress' },
+    token: adminToken
+  });
+  assert.equal(again.json.changed, false);
+
+  const backwards = await api(`/api/trips/${trip.lastID}/stage`, {
+    method: 'POST',
+    body: { stage: 'en_route' },
+    token: adminToken
+  });
+  assert.equal(backwards.json.changed, false);
+  assert.equal(await stageOf(), 'in_progress');
+
+  // Leave no in-progress trip behind for the remaining tests.
+  await db.runAsync("UPDATE trips SET status = 'settled' WHERE id = ?", [trip.lastID]);
+});
+
 test('forgot password raises a request that the admin can resolve', async () => {
   // An unknown username must not reveal that it does not exist.
   const unknown = await api('/api/auth/forgot-password', { method: 'POST', body: { username: 'no-such-user' } });

@@ -2828,5 +2828,40 @@ router.post('/:id/promote', verifyToken, requireAdmin, async (req, res) => {
   }
 });
 
+// POST /api/trips/:id/stage - move a maintenance work order forward (never backwards).
+// Used by the rep app when real work starts, so the stage does not have to be set by hand.
+router.post('/:id/stage', verifyToken, async (req, res) => {
+  const tripId = req.params.id;
+  const { stage } = req.body || {};
+
+  try {
+    const trip = await db.getAsync('SELECT * FROM trips WHERE id = ?', [tripId]);
+    if (!trip) {
+      return res.status(404).json({ success: false, message: 'أمر الشغل غير موجود' });
+    }
+
+    const assignedRep = await isUserAssignedToTrip(trip, req.user.id);
+    if (req.user.role !== 'admin' && !assignedRep) {
+      return res.status(403).json({ success: false, message: 'غير مصرح لك بتحديث مرحلة هذا الأمر' });
+    }
+
+    const changed = await advanceMaintenanceStatus(db, trip, String(stage || ''));
+
+    const io = req.app.get('io');
+    if (changed && io) {
+      io.to('role:admin').to('perm:work-plan').to('perm:active-trips').emit('trip-stage-advanced', {
+        tripId: Number(tripId),
+        stage,
+        maintenance_status: trip.maintenance_status
+      });
+    }
+
+    res.json({ success: true, changed, maintenance_status: trip.maintenance_status });
+  } catch (err) {
+    console.error('Error advancing work order stage:', err);
+    res.status(500).json({ success: false, message: safeErrorMessage(err, 'تعذر تحديث مرحلة أمر الشغل') });
+  }
+});
+
 module.exports = router;
 

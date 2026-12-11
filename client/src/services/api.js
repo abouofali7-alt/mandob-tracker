@@ -712,6 +712,10 @@ export const api = {
 
   // Tracking (Mapbox & Make)
   getLiveRepsTracking: () => apiFetch('/api/tracking/live', { cacheTtl: 0 }),
+  advanceWorkOrderStage: (tripId, stage) => apiFetch(`/api/trips/${tripId}/stage`, {
+    method: 'POST',
+    body: JSON.stringify({ stage })
+  }),
   getTripTrail: (tripId) => apiFetch(`/api/tracking/trail/${tripId}`),
   getTrackingConfig: () => apiFetch('/api/tracking/config'),
   saveTrackingConfig: (config) => apiFetch('/api/tracking/config', {

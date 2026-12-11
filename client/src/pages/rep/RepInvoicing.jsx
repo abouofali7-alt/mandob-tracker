@@ -44,6 +44,18 @@ export default function RepInvoicing({ setActiveTab, preSelectedCustomer }) {
   const [serviceFee, setServiceFee] = useState(0);
   const [servicesList, setServicesList] = useState([]);
   const [selectedServices, setSelectedServices] = useState([]);
+
+  // The first invoice line means the technician has actually started working on the device.
+  const stageAdvancedRef = useRef(false);
+  const hasInvoiceLines =
+    Object.values(quantities).some((qty) => Number(qty) > 0) || selectedServices.length > 0;
+
+  useEffect(() => {
+    if (!hasInvoiceLines || stageAdvancedRef.current) return;
+    if (!trip || trip.category !== 'maintenance') return;
+    stageAdvancedRef.current = true;
+    api.advanceWorkOrderStage(trip.id, 'in_progress').catch(() => {});
+  }, [hasInvoiceLines, trip]);
   const [serviceSearch, setServiceSearch] = useState('');
   const [serviceFilter, setServiceFilter] = useState('maintenance'); // 'maintenance' | 'all'
   const [catalogProducts, setCatalogProducts] = useState([]);
