@@ -1,0 +1,43 @@
+name: Turso backup
+
+# Daily logical backup of the production database.
+# Requires two repository secrets: TURSO_DATABASE_URL and TURSO_AUTH_TOKEN
+# (Settings -> Secrets and variables -> Actions).
+on:
+  schedule:
+    # 02:00 UTC = 04:00 Africa/Cairo
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+jobs:
+  dump:
+    name: Dump Turso to JSON
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Dump the database
+        env:
+          TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+        run: node scripts/dump-turso.js
+
+      - name: Upload the backup
+        uses: actions/upload-artifact@v4
+        with:
+          name: turso-backup-${{ github.run_id }}
+          path: server/backups/turso-*
+          retention-days: 90
+          if-no-files-found: error
