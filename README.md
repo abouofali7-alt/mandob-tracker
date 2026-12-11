@@ -1,92 +1,129 @@
-﻿# نظام متابعة المناديب وإدارة المخزن والعهدة والتتبع اللحظي (Web + Mobile App)
+# نظام متابعة المناديب والعهدة والمخازن
 
-نظام متكامل واحترافي تم بناؤه لتلبية احتياجات شركات التوزيع، المبيعات الميدانية، والشحن:
-- **لوحة تحكم الإدارة (Admin Dashboard):** إدارة المنتجات، الأسعار، المخزن، العملاء وتثبيت مواقعهم، تسليم العهد، والمتابعة الحية على خريطة تفاعلية بدون تكاليف.
-- **واجهة المندوب (Rep Mobile PWA / APK):** شاشة مخصصة للموبايل لمعرفة العهدة المسلمة، إصدار الفواتير بأسعار نظامية محمية، والتتبع الجغرافي اللحظي GPS عبر الأقمار الصناعية.
-- **تسوية وجرد نهاية اليوم:** مطابقة دقيقة بين (العهدة المسلمة - الفواتير = المتبقي المحسوب) ومقارنته بالمرتجع الفعلي المستلم لكشف أي عجز أو زيادة وإرجاع البضاعة للمخزن.
+نظام تشغيل ميداني لشركات التوزيع: إدارة مخزن وعهدة، فواتير مناديب، تتبع لحظي، حضور وانصراف،
+رواتب وعمولات، شركاء، وخزائن نقدية — بواجهة عربية كاملة تعمل على الموبايل.
 
 ---
 
-## 🚀 بيانات الدخول التجريبية (Default Credentials)
+## التشغيل السريع
 
-| الدور | اسم المستخدم | كلمة المرور | الصلاحيات |
-|---|---|---|---|
-| **المدير العام (Admin)** | `admin` | `admin123` | تحكم كامل في المخزن، المناديب، الخريطة، تسليم العهدة، والتسوية |
-| **المندوب (Representative)** | `rep1` | `rep123` | شاشة الموبايل، استعراض العهدة، إصدار الفواتير، إشعار العودة |
+```bash
+# 1) الخادم (يخدم الـ API والواجهة المبنية معاً)
+cd server
+npm install
+npm start            # http://localhost:5000
+
+# 2) الواجهة أثناء التطوير (اختياري، مع Hot Reload)
+cd client
+npm install
+npm run dev          # http://localhost:5173
+```
+
+> أول تشغيل ينشئ قاعدة البيانات ويشغّل الهجرات تلقائياً.
 
 ---
 
-## 💻 طريقة التشغيل المحلي (Local Running)
+## التقنيات
 
-### 1. تشغيل السيرفر والمشروع بالكامل:
-افتح سطر الأوامر (Terminal) في مجلد `server`:
+| الطبقة | المستخدم |
+|---|---|
+| الخادم | Node.js 22 + Express 4 + Socket.IO |
+| قاعدة البيانات | SQLite محلياً / Turso (LibSQL) في الإنتاج |
+| الواجهة | React 19 + Vite 8 + Tailwind 4 |
+| الخرائط | Mapbox GL + Turf |
+| الاختبارات | Node test runner (بدون اعتماديات إضافية) |
+| CI | GitHub Actions |
+
+---
+
+## متغيّرات البيئة
+
+توضع في `server/.env` محلياً، وفي **Environment** على Render في الإنتاج.
+
+| المتغيّر | إلزامي | الوصف |
+|---|---|---|
+| `JWT_SECRET` | ✅ في الإنتاج | مفتاح توقيع الجلسات (24 حرفاً على الأقل). السيرفر يرفض الإقلاع بدونه في production |
+| `TURSO_DATABASE_URL` | للإنتاج | رابط قاعدة Turso. بدونه يعمل على SQLite محلي مؤقت |
+| `TURSO_AUTH_TOKEN` | للإنتاج | توكن Turso (يمكن لصقه بفواصل أسطر، يُنظَّف تلقائياً) |
+| `PORT` | — | افتراضي 5000 |
+| `NODE_ENV` | — | `production` في الإنتاج |
+| `TRUST_PROXY` | — | افتراضي `1` (خلف Nginx/Cloudflare). اضبطه `false` لو السيرفر مكشوف مباشرة |
+| `LOGIN_MAX_ATTEMPTS` | — | محاولات الدخول المسموحة للحساب قبل الحجب المؤقت (افتراضي 20) |
+| `LOGIN_IP_MAX_ATTEMPTS` | — | محاولات الدخول من نفس الجهاز (افتراضي 100) |
+| `LOGIN_WINDOW_MINUTES` | — | مدة نافذة الحجب بالدقائق (افتراضي 15) |
+| `ADMIN_INIT_PASSWORD` | — | كلمة مرور المدير عند إنشاء قاعدة فارغة |
+| `USE_LOCAL_SQLITE` | ⚠️ | اضبطها `true` فقط للتطوير. **لا تضبطها في الإنتاج** — تُلغي Turso |
+
+---
+
+## الاختبارات
+
 ```bash
 cd server
-npm start
+npm test             # 19 اختباراً: تسعير، صندوق، تسوية، مرتجع، دخول، صلاحيات، تكرار فواتير
 ```
-سيعمل السيرفر فوراً على الرابط:
-👉 **`http://localhost:5000`**
-(يقوم السيرفر بخدمة واجهة الويب كاملة مع الـ APIs والـ WebSockets معاً في منفذ واحد).
 
----
+الاختبارات تعمل على قاعدة مؤقتة في `%TEMP%` — **لا تلمس** `server/data.db`.
 
-## 📱 تصدير التطبيق كـ Android APK عبر Capacitor
-
-تم تهيئة المشروع بالكامل مع **Capacitor**:
-1. من داخل مجلد `client`، قم ببناء النسخة الإنتاجية:
-   ```bash
-   cd client
-   npm run build
-   ```
-2. أضف منصة أندرويد (تتطلب وجود Android Studio مسبقاً):
-   ```bash
-   npx cap add android
-   npx cap copy
-   ```
-3. افتح المشروع في Android Studio واستخرج الـ APK:
-   ```bash
-   npx cap open android
-   ```
-   ومن قائمة `Build` في Android Studio اختر `Build Bundle(s) / APK(s) -> Build APK(s)`.
-
-> 💡 **ملاحظة:** يمكن لأي مندوب استخدام النظام فوراً عبر متصفح الهاتف (Chrome / Safari) كـ **PWA** بالضغط على "إضافة إلى الشاشة الرئيسية (Add to Home Screen)" بدون الحاجة لملف APK!
-
----
-
-## 🌐 رفع المشروع على سيرفر خارجي (VPS / Cloud Deployment)
-
-المشروع مجهز بالكامل في مجلد `deployment` بالملفات التالية:
-- `Dockerfile` & `docker-compose.yml` للتشغيل عبر حاويات Docker.
-- `nginx.conf` لربط الدومين مع شهادة SSL ودعم الـ WebSockets.
-- `ecosystem.config.js` لتشغيل وإدارة السيرفر عبر PM2.
-- `setup-vps.sh` سكريبت تثبيت تلقائي لسيرفرات Ubuntu / Debian.
-
-للتشغيل السريع عبر Docker على السيرفر:
+اختبار الواجهة:
 ```bash
-docker-compose -f deployment/docker-compose.yml up -d --build
+cd client
+npm run lint         # oxlint — 0 أخطاء
+npm run build        # بناء إنتاجي
 ```
 
 ---
 
-## 🛠️ هيكلية المجلدات الرئيسية
+## الفروع والنشر
 
 ```
-D:\نظام متابعة المناديب\
-├── server/                     # Backend API & WebSocket Server
-│   ├── src/
-│   │   ├── config/db.js        # قاعدة بيانات SQLite والجداول المجهزة
-│   │   ├── middleware/auth.js  # التوثيق والتحقق من صلاحيات المدير والمندوب
-│   │   ├── routes/             # مسارات المنتجات، العملاء، المناديب، الفواتير، التتبع، والعهد
-│   │   ├── sockets/            # محرك الـ Live Tracking اللحظي
-│   │   └── server.js           # خادم Express و Socket.io
-│   └── test-lifecycle.js       # فحص واختبار دورة العمل بالكامل
-│
-├── client/                     # Frontend (React + Vite + Tailwind + Leaflet)
-│   ├── src/
-│   │   ├── components/         # خريطة Leaflet، المودال، الكروت، والهيدر
-│   │   ├── pages/admin/        # شاشات الإدارة (المخزن، الخريطة، تسليم العهدة، التسوية)
-│   │   └── pages/rep/          # شاشات المندوب (العهدة، الفاتورة، التتبع الجغرافي)
-│   └── dist/                   # الحزمة الإنتاجية المدمجة
-│
-└── deployment/                 # ملفات تجهيز الرفع على السيرفر (Docker, Nginx, PM2)
+dev   →  التطوير اليومي (لا يُنشر)
+main  →  الإنتاج (Render يبني منه)
 ```
+
+الدورة الكاملة في [`CONTRIBUTING.md`](CONTRIBUTING.md).
+
+| البيئة | الرابط |
+|---|---|
+| الإنتاج | https://mandob-tracker.onrender.com |
+| فحص الحالة | https://mandob-tracker.onrender.com/api/health |
+| قاعدة البيانات | Turso — `mandob-db-abouofali7` (eu-central-1) |
+
+---
+
+## بنية المشروع
+
+```
+server/
+├── src/
+│   ├── config/db.js          # المخطط + الهجرات + محوّل Turso
+│   ├── middleware/           # auth, security (حدود + رؤوس), idempotency
+│   ├── routes/               # 23 مجموعة مسارات
+│   ├── utils/                # فواتير، صندوق، عهدة، رواتب، أمان
+│   └── server.js             # Express + Socket.IO
+├── scripts/dump-turso.js     # نسخة احتياطية JSON
+└── tests/                    # 19 اختباراً آلياً
+client/
+├── src/pages/                # شاشات الإدارة والمناديب
+├── src/components/           # مكوّنات مشتركة
+├── src/services/api.js       # طبقة الـ API + كاش + Socket
+└── public/sw.js              # Service Worker (PWA)
+```
+
+---
+
+## الأمان — قبل أي استخدام حقيقي
+
+1. **غيّر كلمة مرور `admin`** فوراً (الحساب الافتراضي `admin / admin123`).
+2. اجعل مستودع GitHub **Private**.
+3. لا تضع أي سر في الكود أو في صورة Docker — المتغيّرات فقط.
+4. دوّر `JWT_SECRET` و`TURSO_AUTH_TOKEN` و`Deploy Hook` إن ظهر أي منها في محادثة أو لوج.
+
+---
+
+## المراقبة والنسخ الاحتياطي
+
+- `GET /api/health` → `{ status: "ok" }` مع زمن استجابة قاعدة البيانات.
+- نسخة احتياطية يومية آلية عبر GitHub Actions (`.github/workflows/backup.yml`)
+  تحتاج سيكرتس `TURSO_DATABASE_URL` و`TURSO_AUTH_TOKEN`.
+- نسخة يدوية: `cd server && node scripts/dump-turso.js`.
