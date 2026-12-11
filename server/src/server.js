@@ -137,6 +137,23 @@ app.get('/api/status-logs/:entityType/:id', verifyToken, requireAdminOrPermissio
   }
 });
 
+// Liveness/readiness probe for uptime monitors. Public, but exposes no configuration.
+app.get('/api/health', async (req, res) => {
+  const startedAt = Date.now();
+  try {
+    const row = await db.getAsync('SELECT 1 AS ok');
+    return res.json({
+      success: true,
+      status: row && row.ok === 1 ? 'ok' : 'degraded',
+      database: db.isTurso ? 'turso' : 'local_sqlite',
+      uptime_seconds: Math.round(process.uptime()),
+      latency_ms: Date.now() - startedAt
+    });
+  } catch (err) {
+    return res.status(503).json({ success: false, status: 'degraded', message: 'قاعدة البيانات غير متاحة' });
+  }
+});
+
 // System & Database Health Status Endpoint
 app.get('/api/system-status', (req, res) => {
   res.json({
