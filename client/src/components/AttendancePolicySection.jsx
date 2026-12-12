@@ -12,6 +12,7 @@ function dateOffset(days) {
 const DEFAULT_SCAN_FROM = dateOffset(-7);
 const DEFAULT_SCAN_TO = dateOffset(-1);
 const DEFAULT_MONTH = new Date().toISOString().slice(0, 7);
+const DEFAULT_YEAR = new Date().getFullYear();
 
 /**
  * Official holidays and the absence scan.
@@ -40,6 +41,9 @@ export default function AttendancePolicySection() {
   const [calendarMonth, setCalendarMonth] = useState(DEFAULT_MONTH);
   const [calendar, setCalendar] = useState(null);
   const [calendarLoading, setCalendarLoading] = useState(false);
+
+  const [holidayYear, setHolidayYear] = useState(DEFAULT_YEAR);
+  const [importingHolidays, setImportingHolidays] = useState(false);
 
   const loadHolidays = useCallback(async () => {
     try {
@@ -124,6 +128,23 @@ export default function AttendancePolicySection() {
     }
   };
 
+  const importOfficialHolidays = async () => {
+    setImportingHolidays(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await api.importHolidays(holidayYear);
+      if (res?.success) {
+        setHolidays(res.holidays || []);
+        setNotice(res.message);
+      }
+    } catch (err) {
+      setError(err.message || 'تعذر استيراد الأعياد');
+    } finally {
+      setImportingHolidays(false);
+    }
+  };
+
   const runScan = async () => {
     setScanning(true);
     setError('');
@@ -199,6 +220,34 @@ export default function AttendancePolicySection() {
           <span>{savingHoliday ? 'جاري...' : 'إضافة'}</span>
         </button>
       </form>
+
+      <div className="p-3 rounded-xl bg-amber-50/60 border border-amber-200 space-y-2">
+        <div className="text-[11px] font-black text-amber-900">إضافة الأعياد الرسمية تلقائياً</div>
+        <div className="text-[10px] text-amber-800 leading-relaxed">
+          تستورد قائمة الأعياد الرسمية المعتمدة لهذه السنة (الأعياد الثابتة والأعياد الهجرية).
+          الأعياد المسجّلة مسبقاً لا تتكرر، ويمكنك حذف أي يوم بعد الاستيراد.
+        </div>
+        <div className="flex items-center gap-2">
+          <select
+            value={holidayYear}
+            onChange={(e) => setHolidayYear(Number(e.target.value))}
+            className="p-2 bg-white border border-amber-300 rounded-xl text-xs font-black text-slate-800 outline-none"
+          >
+            {[DEFAULT_YEAR - 1, DEFAULT_YEAR, DEFAULT_YEAR + 1].map((year) => (
+              <option key={year} value={year}>{year}</option>
+            ))}
+          </select>
+          <button
+            type="button"
+            onClick={importOfficialHolidays}
+            disabled={importingHolidays}
+            className="px-3 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-black rounded-xl flex items-center gap-1 cursor-pointer disabled:opacity-50"
+          >
+            {importingHolidays ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
+            <span>{importingHolidays ? 'جاري الاستيراد...' : `استيراد أعياد ${holidayYear}`}</span>
+          </button>
+        </div>
+      </div>
 
       <div className="space-y-1.5">
         {loading ? (

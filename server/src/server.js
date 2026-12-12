@@ -251,6 +251,28 @@ async function startServer() {
   try {
     await initDB();
 
+    // Official holidays: import the announced list once per year. The flag in system_settings
+    // keeps manual deletions intact (a restart will not re-add what was removed on purpose).
+    try {
+      const { buildYearHolidays, importHolidaysForYear } = require('./utils/egyptHolidays');
+      const currentYear = new Date().getFullYear();
+      const built = buildYearHolidays(currentYear);
+      if (built.complete) {
+        const flagKey = `holidays_imported_${currentYear}`;
+        const already = await db.getAsync('SELECT value FROM system_settings WHERE key = ?', [flagKey]);
+        if (!already) {
+          const result = await importHolidaysForYear(db, currentYear);
+          await db.runAsync('INSERT OR REPLACE INTO system_settings (key, value) VALUES (?, ?)', [
+            flagKey,
+            String(result.inserted)
+          ]);
+          console.log(`Official holidays ${currentYear}: imported ${result.inserted}/${result.total}`);
+        }
+      }
+    } catch (err) {
+      console.error('Holiday auto-import failed:', err.message);
+    }
+
     // Absence automation is opt-in: enabling it on an existing database would immediately
     // deduct every past day that has no attendance record. Review a manual scan first.
     if (process.env.ABSENCE_AUTO_SCAN === 'true') {

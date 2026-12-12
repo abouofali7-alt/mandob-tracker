@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const { db } = require('../config/db');
 const { safeErrorMessage } = require('../utils/securityHelpers');
 const { scanAbsences } = require('../utils/absence');
+const { buildYearHolidays, importHolidaysForYear } = require('../utils/egyptHolidays');
 const { verifyToken, requireAdmin } = require('../middleware/auth');
 const {
   timeToMinutes,
@@ -1384,6 +1385,58 @@ router.post('/holidays', verifyToken, requireAdmin, async (req, res) => {
     res.status(201).json({ success: true, holidays: holidays || [] });
   } catch (err) {
     res.status(500).json({ success: false, message: safeErrorMessage(err, 'تعذر إضافة العيد') });
+  }
+});
+
+// GET /api/attendance/holidays/suggest?year=2026 - official list, not saved yet
+router.get('/holidays/suggest', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    const year = Number(req.query.year) || new Date().getFullYear();
+    const result = buildYearHolidays(year);
+    const saved = await db.allAsync(
+      'SELECT holiday_date FROM company_holidays WHERE holiday_date BETWEEN ? AND ?',
+      [`${year}-01-01`, `${year}-12-31`]
+    );
+    const savedDates = new Set((saved || []).map((row) => String(row.holiday_date).slice(0, 10)));
+
+    res.json({
+      success: true,
+      year: result.year,
+      complete: result.complete,
+      holidays: result.holidays.map((holiday) => ({
+        ...holiday,
+        already_saved: savedDates.has(holiday.date)
+      }))
+    });
+  } catch (err) {
+    console.error('Error suggesting holidays:', err);
+    res.status(500).json({ success: false, message: safeErrorMessage(err, 'تعذر جلب اقتراح الأعياد') });
+  }
+});
+
+// POST /api/attendance/holidays/import - add the official holidays of a year
+router.post('/holidays/import', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    const year = Number((req.body || {}).year) || new Date().getFullYear();
+    const result = await importHolidaysForYear(db, year);
+    const holidays = await db.allAsync(
+      'SELECT * FROM company_holidays WHERE holiday_date BETWEEN ? AND ? ORDER BY holiday_date ASC',
+      [`${year}-01-01`, `${year}-12-31`]
+    );
+
+    res.json({
+      success: true,
+      year,
+      inserted: result.inserted,
+      skipped: result.total - result.inserted,
+      holidays: holidays || [],
+      message: result.inserted > 0
+        ? `تمت إضافة ${result.inserted} عيد رسمي لسنة ${year}`
+        : `كل أعياد سنة ${year} مسجّلة بالفعل`
+    });
+  } catch (err) {
+    console.error('Error importing holidays:', err);
+    res.status(500).json({ success: false, message: safeErrorMessage(err, 'تعذر استيراد الأعياد') });
   }
 });
 

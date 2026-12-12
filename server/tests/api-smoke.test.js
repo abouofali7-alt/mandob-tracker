@@ -339,6 +339,24 @@ test('annual leave beyond the balance is refused unless forced', async () => {
   assert.equal(forced.status, 200);
 });
 
+test('official holidays are imported once and never duplicated', async () => {
+  const first = await api('/api/attendance/holidays/import', {
+    method: 'POST',
+    token: adminToken,
+    body: { year: 2026 }
+  });
+  assert.equal(first.status, 200);
+  assert.equal(first.json.inserted, 20);
+
+  const second = await api('/api/attendance/holidays/import', {
+    method: 'POST',
+    token: adminToken,
+    body: { year: 2026 }
+  });
+  assert.equal(second.json.inserted, 0, 'a second import must not duplicate');
+  assert.ok(second.json.holidays.length >= 20);
+});
+
 test('a settlement that ignores custody stock is refused, then accepted', async () => {
   const productId = await seedProduct(db, { code: 'CUST-API-1', unitPrice: 100, stock: 0 });
   const trip = await db.runAsync(
