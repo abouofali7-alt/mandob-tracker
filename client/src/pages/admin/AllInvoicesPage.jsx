@@ -124,9 +124,10 @@ export default function AllInvoicesPage() {
   };
 
   // 2. Print Receipt using unified printer engine (thermal & A4 with barcode)
-  const handlePrint = (tx) => {
+  const handlePrint = (tx, options = {}) => {
     if (!tx) return;
     printInvoiceDocument({
+      includeStoreHeader: options.includeStoreHeader,
       invoice: {
         invoice_number: tx.doc_number || tx.invoice_number || `INV-${tx.id}`,
         created_at: tx.date || tx.created_at,
@@ -677,6 +678,15 @@ export default function AllInvoicesPage() {
               >
                 <Printer className="w-4 h-4" />
                 <span>طباعة الفاتورة</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handlePrint(viewTx, { includeStoreHeader: false })}
+                className="px-4 py-2.5 bg-slate-800 hover:bg-slate-900 text-white rounded-xl text-xs font-bold transition-all shadow-md flex items-center gap-2 cursor-pointer"
+                title="طباعة بدون اسم المقر وعنوانه"
+              >
+                <Printer className="w-4 h-4" />
+                <span>طباعة بدون المقر</span>
               </button>
             </div>
           </div>

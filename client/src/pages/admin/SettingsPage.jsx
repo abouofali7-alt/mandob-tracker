@@ -35,6 +35,7 @@ export default function SettingsPage() {
     default_barcode_printer: '40x30',      // '38x25', '40x30', '50x25', '50x30', 'a4_sheet'
     print_auto_print: '1',
     print_show_barcode: '1',
+    print_store_header: '1',
     print_receipt_footer: 'شكراً لتعاملكم معنا ونسعد بخدمتكم دائماً',
     // System Font & Theme
     system_font: 'Cairo',
@@ -95,6 +96,7 @@ export default function SettingsPage() {
           default_barcode_printer: s.default_barcode_printer || '40x30',
           print_auto_print: s.print_auto_print !== undefined ? String(s.print_auto_print) : '1',
           print_show_barcode: s.print_show_barcode !== undefined ? String(s.print_show_barcode) : '1',
+      print_store_header: s.print_store_header !== undefined ? String(s.print_store_header) : '1',
           print_receipt_footer: s.print_receipt_footer || 'شكراً لتعاملكم معنا ونسعد بخدمتكم دائماً',
           system_font: s.system_font || 'Cairo',
           system_theme: currentSavedTheme
@@ -508,6 +510,35 @@ export default function SettingsPage() {
                 <option value="a4_single">ورقة A4 عادية (ملصق فردي بحجمه الفعلي للقص)</option>
                 <option value="a4_sheet">ورقة A4 كاملة متعددة الملصقات (Sheet)</option>
               </select>
+            </div>
+
+            <div className="p-4 bg-slate-50 border border-slate-200/80 rounded-2xl space-y-2 sm:col-span-2">
+              <label className="block text-xs font-bold text-slate-700">شكل الفاتورة المطبوعة</label>
+              <p className="text-[11px] text-slate-500">
+                اختر الشكل الافتراضي. ويمكن طباعة أي فاتورة بالشكل الآخر مباشرة من شاشة الفواتير.
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setStoreData({ ...storeData, print_store_header: '1' })}
+                  className={`p-3 rounded-xl border text-[11px] font-black cursor-pointer text-right ${storeData.print_store_header === '1' ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white text-slate-700 border-slate-200 hover:border-indigo-300'}`}
+                >
+                  🏢 ببيانات المقر
+                  <div className={`text-[10px] font-normal mt-0.5 ${storeData.print_store_header === '1' ? 'text-indigo-100' : 'text-slate-500'}`}>
+                    اسم المقر + الهاتف + العنوان في أعلى الفاتورة
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStoreData({ ...storeData, print_store_header: '0' })}
+                  className={`p-3 rounded-xl border text-[11px] font-black cursor-pointer text-right ${storeData.print_store_header === '0' ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white text-slate-700 border-slate-200 hover:border-indigo-300'}`}
+                >
+                  📄 بدون بيانات المقر
+                  <div className={`text-[10px] font-normal mt-0.5 ${storeData.print_store_header === '0' ? 'text-indigo-100' : 'text-slate-500'}`}>
+                    عنوان «فاتورة» فقط بدون بيانات المقر
+                  </div>
+                </button>
+              </div>
             </div>
           </div>
 

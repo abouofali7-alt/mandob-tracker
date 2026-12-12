@@ -656,7 +656,7 @@ router.get('/store-settings', verifyToken, async (req, res) => {
       WHERE key IN (
         'store_name', 'store_phone', 'store_address', 'store_lat', 'store_lng', 'store_notes',
         'default_invoice_printer', 'default_barcode_printer', 'print_auto_print', 'print_show_barcode',
-        'print_receipt_footer', 'system_font', 'system_theme'
+        'print_store_header', 'print_receipt_footer', 'system_font', 'system_theme'
       )
     `);
 
@@ -696,6 +696,7 @@ router.post('/store-settings', verifyToken, requireAdminOrPermission('settings')
     name, phone, address, lat, lng, notes,
     default_invoice_printer, default_barcode_printer,
     print_auto_print, print_show_barcode, print_receipt_footer,
+    print_store_header,
     system_font, system_theme
   } = req.body;
 
@@ -710,6 +711,7 @@ router.post('/store-settings', verifyToken, requireAdminOrPermission('settings')
     { key: 'default_barcode_printer', val: default_barcode_printer },
     { key: 'print_auto_print', val: print_auto_print != null ? String(print_auto_print) : undefined },
     { key: 'print_show_barcode', val: print_show_barcode != null ? String(print_show_barcode) : undefined },
+    { key: 'print_store_header', val: print_store_header != null ? String(print_store_header) : undefined },
     { key: 'print_receipt_footer', val: print_receipt_footer },
     { key: 'system_font', val: system_font },
     { key: 'system_theme', val: system_theme }

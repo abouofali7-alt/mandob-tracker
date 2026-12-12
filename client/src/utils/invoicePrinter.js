@@ -36,7 +36,8 @@ export function printInvoiceDocument({
   storeSettings = null,
   printerType = null,
   showBarcode = true,
-  autoPrint = true
+  autoPrint = true,
+  includeStoreHeader = null
 }) {
   if (!invoice) return;
 
@@ -51,6 +52,12 @@ export function printInvoiceDocument({
   settings = settings || {};
 
   const profile = printerType || settings.default_invoice_printer || 'thermal_80';
+
+  // Two shapes: with the head office block (default) or without it. The settings switch picks
+  // the default, and an explicit argument wins (the per-invoice button in the invoice list).
+  const withStoreHeader = includeStoreHeader === null || includeStoreHeader === undefined
+    ? settings.print_store_header !== '0'
+    : Boolean(includeStoreHeader);
   const shouldShowBarcode = showBarcode && (settings.print_show_barcode !== '0' && settings.print_show_barcode !== false);
   const footerText = settings.print_receipt_footer || 'شكراً لتعاملكم معنا ونسعد بخدمتكم دائماً';
 
@@ -234,11 +241,17 @@ export function printInvoiceDocument({
     </head>
     <body class="${containerClass}">
       <div class="invoice-wrapper">
-        <div class="header-box">
-          <div class="store-title">${safeStoreName}</div>
-          ${safeStorePhone ? `<div class="store-phone">هاتف: ${safeStorePhone}</div>` : ''}
-          ${safeStoreAddress ? `<div class="store-phone">${safeStoreAddress}</div>` : ''}
-        </div>
+        ${withStoreHeader ? `
+          <div class="header-box">
+            <div class="store-title">${safeStoreName}</div>
+            ${safeStorePhone ? `<div class="store-phone">هاتف: ${safeStorePhone}</div>` : ''}
+            ${safeStoreAddress ? `<div class="store-phone">${safeStoreAddress}</div>` : ''}
+          </div>
+        ` : `
+          <div class="header-box">
+            <div class="store-title">فاتورة</div>
+          </div>
+        `}
 
         ${shouldShowBarcode && barcodeSvg ? `
           <div class="barcode-box">
