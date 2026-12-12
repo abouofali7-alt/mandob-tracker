@@ -128,6 +128,7 @@ export default function AllInvoicesPage() {
     if (!tx) return;
     printInvoiceDocument({
       includeStoreHeader: options.includeStoreHeader,
+      printerType: options.printerType,
       invoice: {
         invoice_number: tx.doc_number || tx.invoice_number || `INV-${tx.id}`,
         created_at: tx.date || tx.created_at,
@@ -687,6 +688,15 @@ export default function AllInvoicesPage() {
               >
                 <Printer className="w-4 h-4" />
                 <span>طباعة بدون المقر</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handlePrint(viewTx, { printerType: 'a4' })}
+                className="px-4 py-2.5 bg-emerald-700 hover:bg-emerald-800 text-white rounded-xl text-xs font-bold transition-all shadow-md flex items-center gap-2 cursor-pointer"
+                title="طباعة بتصميم مستند A4 كامل"
+              >
+                <FileText className="w-4 h-4" />
+                <span>طباعة A4</span>
               </button>
             </div>
           </div>
