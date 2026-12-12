@@ -5,6 +5,7 @@ const { db } = require('../config/db');
 const { safeErrorMessage } = require('../utils/securityHelpers');
 const { scanAbsences } = require('../utils/absence');
 const { buildYearHolidays, importHolidaysForYear } = require('../utils/egyptHolidays');
+const { resolveDayStatus, pendingCandidates, setDayDecision, tomorrowCandidates } = require('../utils/workday');
 const { verifyToken, requireAdmin } = require('../middleware/auth');
 const {
   timeToMinutes,
@@ -327,6 +328,16 @@ router.post('/clock-in', verifyToken, async (req, res) => {
     let lateMinutes = 0;
     let lateDeductionAmount = 0;
     let status = 'present';
+
+    // A day announced as a holiday accepts no attendance at all.
+    const clockInDayStatus = await resolveDayStatus(db, getCairoTimeData().dateStr);
+    if (clockInDayStatus.status === 'holiday' && user.role !== 'admin') {
+      return res.status(400).json({
+        success: false,
+        holiday_blocked: true,
+        message: `اليوم إجازة (${clockInDayStatus.name || 'إجازة معلنة من الإدارة'}) — لا يمكن تسجيل الحضور.`
+      });
+    }
 
     // Strict Enforcement: Block early clock-in before official shift start time
     if (user.role !== 'admin' && shiftCtx.isBeforeShift) {
@@ -1385,6 +1396,78 @@ router.post('/holidays', verifyToken, requireAdmin, async (req, res) => {
     res.status(201).json({ success: true, holidays: holidays || [] });
   } catch (err) {
     res.status(500).json({ success: false, message: safeErrorMessage(err, 'تعذر إضافة العيد') });
+  }
+});
+
+// GET /api/attendance/day-status?date=YYYY-MM-DD - today's (or any day's) status
+router.get('/day-status', verifyToken, async (req, res) => {
+  try {
+    const date = String(req.query.date || '').trim() || require('../utils/shiftTime').getCairoTimeData().dateStr;
+    const status = await resolveDayStatus(db, date);
+    res.json({
+      success: true,
+      ...status,
+      attendance_allowed: status.status !== 'holiday'
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: safeErrorMessage(err, 'تعذر جلب حالة اليوم') });
+  }
+});
+
+// GET /api/attendance/day-decisions?from&to - candidate days (holidays and Fridays) with decisions
+router.get('/day-decisions', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    const { addDays, getCairoTimeData } = require('../utils/shiftTime');
+    const today = getCairoTimeData().dateStr;
+    const from = String(req.query.from || '').trim() || today;
+    const to = String(req.query.to || '').trim() || addDays(today, 14);
+
+    const days = [];
+    for (let cursor = from; cursor <= to; cursor = addDays(cursor, 1)) {
+      const status = await resolveDayStatus(db, cursor);
+      if (status.status === 'normal') continue;
+      days.push(status);
+    }
+
+    const tomorrow = await tomorrowCandidates(db);
+    res.json({ success: true, from, to, today, days, pending_tomorrow: tomorrow });
+  } catch (err) {
+    res.status(500).json({ success: false, message: safeErrorMessage(err, 'تعذر جلب قرارات الأيام') });
+  }
+});
+
+// POST /api/attendance/day-decisions - holiday or working day for a specific date
+router.post('/day-decisions', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    const { date, status, note = '' } = req.body || {};
+    const result = await setDayDecision(db, date, status, req.user.id, note);
+    if (!result.ok) {
+      return res.status(400).json({ success: false, message: result.message });
+    }
+
+    const resolved = await resolveDayStatus(db, result.date);
+    const io = req.app.get('io');
+    if (io) {
+      // Every employee must know before the day starts.
+      io.emit('workday-decision', {
+        date: resolved.date,
+        status: resolved.status,
+        attendance_allowed: resolved.status !== 'holiday',
+        name: resolved.name || '',
+        note: resolved.note || ''
+      });
+    }
+
+    res.json({
+      success: true,
+      ...resolved,
+      message: resolved.status === 'holiday'
+        ? `تم إعلان ${resolved.date} إجازة — سيُمنع تسجيل الحضور فيها`
+        : `تم إعلان ${resolved.date} يوم عمل عادي — يُطبق نظام الحضور والانصراف والجزاءات`
+    });
+  } catch (err) {
+    console.error('Error setting workday decision:', err);
+    res.status(500).json({ success: false, message: safeErrorMessage(err, 'تعذر حفظ قرار اليوم') });
   }
 });
 

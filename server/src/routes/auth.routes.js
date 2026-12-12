@@ -93,6 +93,21 @@ router.post('/login', loginIpHitLimiter, loginAccountLimiter, async (req, res) =
       });
     }
 
+    // A day the manager announced as a holiday closes employee accounts for that day.
+    if (user.role !== 'admin') {
+      const { resolveDayStatus } = require('../utils/workday');
+      const { getCairoTimeData } = require('../utils/shiftTime');
+      const dayStatus = await resolveDayStatus(db, getCairoTimeData().dateStr);
+      if (dayStatus.status === 'holiday') {
+        return res.status(403).json({
+          success: false,
+          locked: true,
+          lock_reason: 'holiday',
+          message: `اليوم إجازة (${dayStatus.name || 'إجازة معلنة من الإدارة'}) — لا يمكن تسجيل الحضور أو فتح الحساب في هذا اليوم.`
+        });
+      }
+    }
+
     const token = jwt.sign(
       {
         id: user.id,

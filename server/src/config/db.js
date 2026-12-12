@@ -8,7 +8,7 @@ const bcrypt = require('bcryptjs');
 
 let db;
 
-const SCHEMA_VERSION = '2026.12.11.5';
+const SCHEMA_VERSION = '2026.12.11.6';
 
 const rawTursoUrl = process.env.TURSO_DATABASE_URL ? process.env.TURSO_DATABASE_URL.trim() : '';
 // Dashboard copy/paste often introduces line breaks and the token is base64url, so it never
@@ -2265,6 +2265,17 @@ async function initDB() {
       holiday_date DATE NOT NULL UNIQUE,
       name TEXT,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+  `);
+
+  // 13.25 The manager's optional decision for an official holiday or a Friday.
+  await db.runAsync(`
+    CREATE TABLE IF NOT EXISTS workday_decisions (
+      work_date DATE PRIMARY KEY,
+      status TEXT NOT NULL,
+      decided_by INTEGER,
+      decided_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      note TEXT
     );
   `);
 

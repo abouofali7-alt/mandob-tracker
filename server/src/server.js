@@ -273,6 +273,41 @@ async function startServer() {
       console.error('Holiday auto-import failed:', err.message);
     }
 
+    // Evening reminder: the manager decides about tomorrow's candidate (official holiday or
+    // Friday) at the end of the day, so employees learn before that day starts.
+    try {
+      const { tomorrowCandidates } = require('./utils/workday');
+      const { getCairoTimeData } = require('./utils/shiftTime');
+      const reminded = new Set();
+
+      const remindTomorrow = async () => {
+        try {
+          const time = getCairoTimeData();
+          if (Number(time.timeStr.slice(0, 2)) < 20) return; // only after the working day ends
+          const pending = await tomorrowCandidates(db);
+          if (!pending.length) return;
+          const key = pending[0].date;
+          if (reminded.has(key)) return;
+          reminded.add(key);
+          if (io) {
+            io.to('role:admin').emit('workday-decision-needed', {
+              date: key,
+              candidates: pending
+            });
+          }
+          console.log(`Workday decision needed for ${key}`);
+        } catch (err) {
+          // a reminder must never take the server down
+        }
+      };
+
+      const reminderTimer = setInterval(remindTomorrow, 30 * 60 * 1000);
+      if (typeof reminderTimer.unref === 'function') reminderTimer.unref();
+      remindTomorrow();
+    } catch (err) {
+      console.error('Workday reminder setup failed:', err.message);
+    }
+
     // Absence automation is opt-in: enabling it on an existing database would immediately
     // deduct every past day that has no attendance record. Review a manual scan first.
     if (process.env.ABSENCE_AUTO_SCAN === 'true') {

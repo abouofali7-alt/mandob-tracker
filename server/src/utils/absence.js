@@ -41,6 +41,25 @@ async function scanAbsences(db, { fromDate, toDate } = {}) {
   );
   const holidays = new Set((holidayRows || []).map((row) => dateOf(row.holiday_date)));
 
+  const decisionRows = await db.allAsync(
+    'SELECT work_date, status FROM workday_decisions WHERE work_date BETWEEN ? AND ?',
+    [start, end]
+  );
+  const decisions = new Map((decisionRows || []).map((row) => [dateOf(row.work_date), row.status]));
+
+  // holiday -> not counted; undecided (an unconfirmed Friday) -> not counted either, because
+  // nobody should be charged for a decision the manager never took.
+  const dayStatus = (date) => {
+    const decided = decisions.get(date);
+    if (decided) return decided;
+    if (holidays.has(date)) return 'holiday';
+    return new Date(`${date}T00:00:00Z`).getUTCDay() === 5 ? 'undecided' : 'normal';
+  };
+  const countedDates = new Set();
+  for (let cursor = start; cursor <= end; cursor = addDays(cursor, 1)) {
+    if (dayStatus(cursor) === 'normal' || dayStatus(cursor) === 'working') countedDates.add(cursor);
+  }
+
   const employees = await db.allAsync(
     "SELECT id, name, basic_salary, created_at FROM employees WHERE status = 'active'"
   );
@@ -88,7 +107,7 @@ async function scanAbsences(db, { fromDate, toDate } = {}) {
     const presents = attended.get(employeeId) || new Set();
 
     for (const date of dates) {
-      if (holidays.has(date)) continue;
+      if (!countedDates.has(date)) continue;
       if (date < hiredOn) continue;
       if (presents.has(date)) continue;
       if (alreadyRecorded.has(`${employeeId}|${date}`)) continue;

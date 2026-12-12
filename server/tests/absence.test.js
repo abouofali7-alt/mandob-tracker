@@ -77,16 +77,16 @@ test('an official holiday is not an absence', async () => {
 
 test('a second absence in the same month is reported to the manager', async () => {
   const today = getCairoTimeData().dateStr;
-  const end = addDays(today, -1);
-  const start = addDays(today, -2);
+  const monthStart = `${today.slice(0, 7)}-01`;
+  const first = monthStart;
+  const second = addDays(monthStart, 1);
+  const weekday = (date) => new Date(`${date}T00:00:00Z`).getUTCDay();
 
-  if (today.slice(0, 7) !== start.slice(0, 7)) {
-    // The range crosses into the previous month; the repetition rule is monthly by design.
-    return;
-  }
+  // Two working days inside the current month are needed; skip early in the month and Fridays
+  // (an undecided Friday is deliberately excluded from absence).
+  if (second >= today || weekday(first) === 5 || weekday(second) === 5) return;
 
-  const result = await scanAbsences(db, { fromDate: start, toDate: end });
-  assert.ok(result.created >= 0);
+  const result = await scanAbsences(db, { fromDate: first, toDate: second });
   const flagged = result.repeated.find((item) => item.employee_id === employeeId);
   assert.ok(flagged, 'two or more absences in the month must be flagged');
   assert.ok(flagged.absences_this_month >= 2);
