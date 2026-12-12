@@ -49,6 +49,30 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
   const [custody, setCustody] = useState([]);
   const [stockRequests, setStockRequests] = useState([]);
   const [vehicleShortages, setVehicleShortages] = useState([]);
+  const [stockStatement, setStockStatement] = useState(null);
+  const [statementLoading, setStatementLoading] = useState(false);
+  const [bulkTransferring, setBulkTransferring] = useState(false);
+
+  useEffect(() => {
+    if (!tripData?.id || tripData.status !== 'preparing') return undefined;
+    let cancelled = false;
+    // Deferred one tick so the fetch does not set state synchronously inside the effect.
+    const timer = setTimeout(async () => {
+      setStatementLoading(true);
+      try {
+        const res = await api.getTripStockStatement(tripData.id);
+        if (!cancelled && res?.success) setStockStatement(res);
+      } catch {
+        // keep the previous statement on failure
+      } finally {
+        if (!cancelled) setStatementLoading(false);
+      }
+    }, 0);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [tripData?.id, tripData?.status]);
   const [shortageNotification, setShortageNotification] = useState(null);
   const [catalogProducts, setCatalogProducts] = useState([]);
   const [transferProductId, setTransferProductId] = useState('');
@@ -368,6 +392,35 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
       alert(err.message || 'فشل في إرسال طلب تحويل المخزون للعربية');
     } finally {
       setSubmittingTransfer(false);
+    }
+  };
+
+  const loadStockStatement = async () => {
+    if (!tripData?.id) return;
+    setStatementLoading(true);
+    try {
+      const res = await api.getTripStockStatement(tripData.id);
+      if (res?.success) setStockStatement(res);
+    } catch {
+      // the panel keeps the existing shortage list when the statement cannot be loaded
+    } finally {
+      setStatementLoading(false);
+    }
+  };
+
+  const requestAllShortages = async () => {
+    if (!tripData?.id) return;
+    setBulkTransferring(true);
+    try {
+      const res = await api.requestTransferFromStatement(tripData.id);
+      if (res?.success) {
+        alert(res.message || 'تم إرسال طلبات التحويل');
+        await loadStockStatement();
+      }
+    } catch (err) {
+      alert(err.message || 'تعذر إنشاء طلبات التحويل');
+    } finally {
+      setBulkTransferring(false);
     }
   };
 
@@ -1168,6 +1221,67 @@ export default function RepHome({ setActiveTab, onSelectCustomerForInvoice }) {
               </p>
             </div>
           </div>
+
+          {/* Invoice statement: what must travel with this work order, with the struck serials */}
+          {tripData?.status === 'preparing' && (
+            <div className="bg-indigo-50/70 border-2 border-indigo-200 rounded-2xl p-3.5 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-black text-indigo-900 text-xs flex items-center gap-1.5">
+                  📋 بيان الفاتورة الخارجة مع أمر الشغل
+                </span>
+                <button
+                  type="button"
+                  onClick={loadStockStatement}
+                  className="text-[10px] font-bold px-2 py-1 rounded-lg bg-white border border-indigo-300 text-indigo-800 cursor-pointer"
+                >
+                  {statementLoading ? 'جاري التحديث...' : 'تحديث البيان'}
+                </button>
+              </div>
+
+              {stockStatement?.lines?.length > 0 ? (
+                <div className="space-y-1.5">
+                  {stockStatement.lines.map((line) => (
+                    <div key={line.product_id} className="bg-white rounded-xl border border-indigo-200 p-2.5 space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-black text-slate-900">{line.product_name}</span>
+                        <span className={`text-[10px] font-black px-2 py-0.5 rounded-full ${line.shortage_qty > 0 ? 'bg-rose-100 text-rose-700' : 'bg-emerald-100 text-emerald-700'}`}>
+                          {line.shortage_qty > 0 ? `ناقص ${line.shortage_qty}` : 'متوفر بالعربية'}
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-slate-600 font-mono">
+                        المطلوب {line.required_qty} | بالعربية {line.vehicle_qty} | بالمقر {line.main_stock_qty}
+                      </div>
+                      {line.serial_numbers?.length > 0 && (
+                        <div className="flex flex-wrap gap-1 pt-1">
+                          {line.serial_numbers.map((sn) => (
+                            <span key={sn} className="text-[9px] font-mono bg-slate-100 text-slate-700 px-1.5 py-0.5 rounded border border-slate-200">{sn}</span>
+                          ))}
+                        </div>
+                      )}
+                      {line.pending_request_id && (
+                        <div className="text-[10px] font-bold text-amber-700">⏳ طلب تحويل قائم بانتظار الموافقة</div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="text-[11px] text-indigo-800 font-bold">
+                  {statementLoading ? 'جاري تحميل البيان...' : 'لا توجد أصناف تحتاج تحويلاً لهذا الأمر.'}
+                </div>
+              )}
+
+              {stockStatement?.lines?.some((line) => line.shortage_qty > 0) && (
+                <button
+                  type="button"
+                  onClick={requestAllShortages}
+                  disabled={bulkTransferring}
+                  className="w-full py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-[11px] font-black cursor-pointer disabled:opacity-50"
+                >
+                  {bulkTransferring ? 'جاري إنشاء الطلبات...' : '📤 طلب تحويل كل النواقص دفعة واحدة'}
+                </button>
+              )}
+            </div>
+          )}
 
           {/* Persistent Vehicle Shortages Alert List */}
           {vehicleShortages.length > 0 && (

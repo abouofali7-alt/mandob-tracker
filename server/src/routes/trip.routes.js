@@ -2828,6 +2828,232 @@ router.post('/:id/promote', verifyToken, requireAdmin, async (req, res) => {
   }
 });
 
+// GET /api/trips/:id/stock-statement - the invoice items that must travel with this work order,
+// with the serials struck on the invoice and what is still missing from the vehicle.
+router.get('/:id/stock-statement', verifyToken, async (req, res) => {
+  const tripId = req.params.id;
+
+  try {
+    const trip = await db.getAsync('SELECT * FROM trips WHERE id = ?', [tripId]);
+    if (!trip) {
+      return res.status(404).json({ success: false, message: 'أمر الشغل غير موجود' });
+    }
+
+    const assignedRep = await isUserAssignedToTrip(trip, req.user.id);
+    const hasOpsPerm = Array.isArray(req.user.permissions) &&
+      ['work-plan', 'dispatch', 'side-warehouse', 'inventory-audit'].some((p) => req.user.permissions.includes(p));
+    if (req.user.role !== 'admin' && !assignedRep && !hasOpsPerm) {
+      return res.status(403).json({ success: false, message: 'غير مصرح لك بعرض بيان هذا الأمر' });
+    }
+
+    let payload = trip.pending_invoice_payload;
+    if (typeof payload === 'string' && payload.trim()) {
+      try {
+        payload = JSON.parse(payload);
+      } catch (_) {
+        payload = null;
+      }
+    }
+
+    const shortagesResult = trip.vehicle_id
+      ? await computeVehicleStockShortages({
+          vehicleId: Number(trip.vehicle_id),
+          pendingInvoicePayload: payload
+        })
+      : { requiredItems: [], shortages: [] };
+
+    const serialsByProduct = new Map();
+    for (const item of (payload && Array.isArray(payload.items) ? payload.items : [])) {
+      if (Array.isArray(item?.serial_numbers) && item.serial_numbers.length > 0) {
+        serialsByProduct.set(
+          Number(item.product_id),
+          item.serial_numbers.map((sn) => String(sn).trim()).filter(Boolean)
+        );
+      }
+    }
+
+    const pendingRequests = await db.allAsync(
+      "SELECT id, product_id, quantity, status FROM stock_requests WHERE trip_id = ? AND status = 'pending'",
+      [Number(tripId)]
+    );
+    const pendingByProduct = new Map((pendingRequests || []).map((row) => [Number(row.product_id), row]));
+
+    const lines = (shortagesResult.requiredItems || []).map((item) => ({
+      ...item,
+      serial_numbers: serialsByProduct.get(Number(item.product_id)) || [],
+      pending_request_id: pendingByProduct.get(Number(item.product_id))?.id || null
+    }));
+
+    const vehicle = trip.vehicle_id
+      ? await db.getAsync('SELECT id, name FROM side_warehouses WHERE id = ?', [Number(trip.vehicle_id)])
+      : null;
+
+    res.json({
+      success: true,
+      trip: {
+        id: trip.id,
+        status: trip.status,
+        category: trip.category,
+        vehicle_id: trip.vehicle_id,
+        stock_source: trip.stock_source
+      },
+      vehicle,
+      lines,
+      shortages_count: (shortagesResult.shortages || []).length,
+      pending_requests: (pendingRequests || []).length,
+      ready_for_field: (shortagesResult.shortages || []).length === 0
+    });
+  } catch (err) {
+    console.error('Error building stock statement:', err);
+    res.status(500).json({ success: false, message: safeErrorMessage(err, 'تعذر إنشاء بيان أمر الشغل') });
+  }
+});
+
+// POST /api/trips/:id/stock-requests/from-statement - one transfer request per missing item
+router.post('/:id/stock-requests/from-statement', verifyToken, async (req, res) => {
+  const tripId = req.params.id;
+
+  try {
+    const trip = await db.getAsync('SELECT * FROM trips WHERE id = ?', [tripId]);
+    if (!trip) {
+      return res.status(404).json({ success: false, message: 'أمر الشغل غير موجود' });
+    }
+
+    const assignedRep = await isUserAssignedToTrip(trip, req.user.id);
+    const hasOpsPerm = Array.isArray(req.user.permissions) &&
+      ['work-plan', 'dispatch', 'side-warehouse', 'inventory-audit'].some((p) => req.user.permissions.includes(p));
+    if (req.user.role !== 'admin' && !assignedRep && !hasOpsPerm) {
+      return res.status(403).json({ success: false, message: 'غير مصرح لك بطلب تحويل لهذا الأمر' });
+    }
+
+    if (trip.stock_source !== 'vehicle' || !trip.vehicle_id) {
+      return res.status(400).json({ success: false, message: 'أمر الشغل غير مرتبط بعربية — لا حاجة لطلب تحويل' });
+    }
+
+    let payload = trip.pending_invoice_payload;
+    if (typeof payload === 'string' && payload.trim()) {
+      try {
+        payload = JSON.parse(payload);
+      } catch (_) {
+        payload = null;
+      }
+    }
+    if (!payload || !Array.isArray(payload.items) || payload.items.length === 0) {
+      return res.status(400).json({ success: false, message: 'لا توجد أصناف مسجلة على هذا الأمر لطلب تحويلها' });
+    }
+
+    const { shortages } = await computeVehicleStockShortages({
+      vehicleId: Number(trip.vehicle_id),
+      pendingInvoicePayload: payload
+    });
+
+    if (!shortages || shortages.length === 0) {
+      return res.json({
+        success: true,
+        created: 0,
+        skipped: 0,
+        insufficient: 0,
+        requests: [],
+        message: 'كل أصناف الفاتورة متوفرة في العربية — لا حاجة لطلب تحويل'
+      });
+    }
+
+    const serialsByProduct = new Map();
+    for (const item of payload.items) {
+      if (Array.isArray(item?.serial_numbers) && item.serial_numbers.length > 0) {
+        serialsByProduct.set(Number(item.product_id), item.serial_numbers.map((sn) => String(sn).trim()).filter(Boolean));
+      }
+    }
+
+    const existing = await db.allAsync(
+      "SELECT product_id FROM stock_requests WHERE trip_id = ? AND status = 'pending'",
+      [Number(tripId)]
+    );
+    const existingProducts = new Set((existing || []).map((row) => Number(row.product_id)));
+
+    const dateStr = new Date().toISOString().slice(2, 10).replace(/-/g, '');
+    const created = [];
+    const skipped = [];
+    const insufficient = [];
+
+    for (const item of shortages) {
+      const productId = Number(item.product_id);
+      if (existingProducts.has(productId)) {
+        skipped.push({ product_id: productId, product_name: item.product_name });
+        continue;
+      }
+      if (Number(item.main_stock_qty) < Number(item.shortage_qty)) {
+        insufficient.push({
+          product_id: productId,
+          product_name: item.product_name,
+          shortage_qty: item.shortage_qty,
+          main_stock_qty: item.main_stock_qty
+        });
+        continue;
+      }
+
+      const requestNumber = `SRQ-${dateStr}-${Math.floor(1000 + Math.random() * 9000)}`;
+      const serials = (serialsByProduct.get(productId) || []).slice(0, Number(item.shortage_qty));
+      const serialsJson = serials.length > 0 ? JSON.stringify(serials) : null;
+
+      const ins = await db.runAsync(
+        `INSERT INTO stock_requests
+           (request_number, product_id, from_warehouse, to_warehouse, side_warehouse_id, to_side_warehouse_id,
+            trip_id, quantity, serial_numbers, notes, requested_by_user_id, status)
+         VALUES (?, ?, 'main', 'side', ?, ?, ?, ?, ?, ?, ?, 'pending')`,
+        [
+          requestNumber,
+          productId,
+          Number(trip.vehicle_id),
+          Number(trip.vehicle_id),
+          Number(tripId),
+          Number(item.shortage_qty),
+          serialsJson,
+          `طلب تحويل آلي من بيان أمر الشغل #${tripId}`,
+          req.user.id
+        ]
+      );
+
+      created.push({
+        id: ins.lastID,
+        request_number: requestNumber,
+        product_id: productId,
+        product_name: item.product_name,
+        quantity: Number(item.shortage_qty)
+      });
+    }
+
+    const io = req.app.get('io');
+    if (io && created.length > 0) {
+      io.to('role:admin').to('perm:side-warehouse').to('perm:inventory-audit')
+        .to(`user:${trip.rep_id}`)
+        .emit('stock-requests-created-from-statement', {
+          tripId: Number(tripId),
+          count: created.length,
+          requests: created
+        });
+    }
+
+    const parts = [];
+    if (created.length) parts.push(`تم إنشاء ${created.length} طلب تحويل`);
+    if (skipped.length) parts.push(`${skipped.length} لديه طلب قائم بالفعل`);
+    if (insufficient.length) parts.push(`${insufficient.length} غير متوفر بالمخزن الرئيسي`);
+
+    res.status(created.length > 0 ? 201 : 200).json({
+      success: true,
+      created: created.length,
+      skipped: skipped.length,
+      insufficient: insufficient.length,
+      requests: created,
+      insufficient_items: insufficient,
+      message: parts.join(' — ') || 'لا جديد'
+    });
+  } catch (err) {
+    console.error('Error creating stock requests from statement:', err);
+    res.status(500).json({ success: false, message: safeErrorMessage(err, 'تعذر إنشاء طلبات التحويل') });
+  }
+});
+
 // POST /api/trips/:id/stage - move a maintenance work order forward (never backwards).
 // Used by the rep app when real work starts, so the stage does not have to be set by hand.
 router.post('/:id/stage', verifyToken, async (req, res) => {

@@ -357,6 +357,54 @@ test('official holidays are imported once and never duplicated', async () => {
   assert.ok(second.json.holidays.length >= 20);
 });
 
+test('a work order with missing vehicle stock orders the transfer from its statement', async () => {
+  const product = await db.runAsync(
+    "INSERT INTO products (name, code, unit_price, stock_quantity, has_serial, item_type) VALUES ('صنف بيان', 'STMT-1', 100, 10, 0, 'product')"
+  );
+  const vehicle = await db.runAsync(
+    "INSERT INTO side_warehouses (name, plate_number) VALUES ('عربية بيان', 'ABC-123')"
+  );
+
+  const payload = { items: [{ product_id: product.lastID, quantity: 3, unit_price: 100 }] };
+  const trip = await db.runAsync(
+    `INSERT INTO trips (rep_id, status, order_type, category, stock_source, vehicle_id, pending_invoice_payload)
+     VALUES (1, 'preparing', 'products', 'maintenance', 'vehicle', ?, ?)`,
+    [vehicle.lastID, JSON.stringify(payload)]
+  );
+
+  const statement = await api(`/api/trips/${trip.lastID}/stock-statement`, { token: adminToken });
+  assert.equal(statement.status, 200);
+  assert.equal(statement.json.ready_for_field, false);
+  assert.equal(statement.json.lines.length, 1);
+  assert.equal(statement.json.lines[0].shortage_qty, 3);
+  assert.equal(statement.json.lines[0].vehicle_qty, 0);
+
+  const created = await api(`/api/trips/${trip.lastID}/stock-requests/from-statement`, {
+    method: 'POST',
+    token: adminToken,
+    body: {}
+  });
+  assert.equal(created.status, 201);
+  assert.equal(created.json.created, 1);
+
+  const saved = await db.getAsync(
+    "SELECT * FROM stock_requests WHERE trip_id = ? AND product_id = ? AND status = 'pending'",
+    [trip.lastID, product.lastID]
+  );
+  assert.ok(saved, 'the transfer request must be stored');
+  assert.equal(Number(saved.quantity), 3);
+  assert.equal(saved.from_warehouse, 'main');
+  assert.equal(saved.to_warehouse, 'side');
+
+  const again = await api(`/api/trips/${trip.lastID}/stock-requests/from-statement`, {
+    method: 'POST',
+    token: adminToken,
+    body: {}
+  });
+  assert.equal(again.json.created, 0, 'an existing pending request must not be duplicated');
+  assert.equal(again.json.skipped, 1);
+});
+
 test('a settlement that ignores custody stock is refused, then accepted', async () => {
   const productId = await seedProduct(db, { code: 'CUST-API-1', unitPrice: 100, stock: 0 });
   const trip = await db.runAsync(

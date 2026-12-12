@@ -733,6 +733,11 @@ export const api = {
 
   // Tracking (Mapbox & Make)
   getLiveRepsTracking: () => apiFetch('/api/tracking/live', { cacheTtl: 0 }),
+  getTripStockStatement: (tripId) => apiFetch(`/api/trips/${tripId}/stock-statement`, { bypassCache: true }),
+  requestTransferFromStatement: (tripId) => apiFetch(`/api/trips/${tripId}/stock-requests/from-statement`, {
+    method: 'POST',
+    body: JSON.stringify({})
+  }),
   advanceWorkOrderStage: (tripId, stage) => apiFetch(`/api/trips/${tripId}/stage`, {
     method: 'POST',
     body: JSON.stringify({ stage })
