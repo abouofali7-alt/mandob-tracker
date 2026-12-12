@@ -287,6 +287,11 @@ export const api = {
     body: JSON.stringify({ holiday_date, name })
   }),
   deleteHoliday: (id) => apiFetch(`/api/attendance/holidays/${id}`, { method: 'DELETE' }),
+  exportDatabaseBackup: () => apiFetch('/api/system/backup'),
+  resetDatabase: (password, confirmation) => apiFetch('/api/system/reset-database', {
+    method: 'POST',
+    body: JSON.stringify({ password, confirmation })
+  }),
   getDayStatus: (date) => apiFetch(`/api/attendance/day-status?date=${encodeURIComponent(date || '')}`),
   getDayDecisions: () => apiFetch('/api/attendance/day-decisions', { bypassCache: true }),
   setDayDecision: (date, status, note) => apiFetch('/api/attendance/day-decisions', {

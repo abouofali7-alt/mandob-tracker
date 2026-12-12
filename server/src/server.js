@@ -119,6 +119,7 @@ app.use('/api/attendance', require('./routes/attendance.routes'));
 app.use('/api/expenses', require('./routes/expense.routes'));
 app.use('/api/offers', require('./routes/offer.routes'));
 app.use('/api/notifications', require('./routes/notification.routes'));
+app.use('/api/system', require('./routes/system.routes'));
 app.use('/api/promotions', require('./routes/promotion.routes'));
 
 // Status Change Logs Endpoint (Customer, Supplier, Product)

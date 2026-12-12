@@ -222,6 +222,14 @@ export function printInvoiceDocument({
         .total-row { display: flex; justify-content: space-between; }
         .grand-total { border-top: 1px dashed #000; padding-top: 4px; margin-top: 4px; }
         .footer-box { text-align: center; padding-top: 6px; border-top: 1px dashed #666; color: #444; }
+        .barcode-box svg, .barcode-box img, .barcode-box canvas { display: block; margin: 0 auto; width: 100%; height: auto; max-height: 60px; }
+        img { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+        @media print {
+          html, body { margin: 0 !important; padding: 0 !important; }
+          .invoice-wrapper { border: none !important; border-radius: 0 !important; padding: 0 !important; }
+          table { page-break-inside: auto; }
+          tr { page-break-inside: avoid; }
+        }
       </style>
     </head>
     <body class="${containerClass}">
@@ -356,9 +364,25 @@ export function printInvoiceDocument({
 
       ${autoPrint ? `
         <script>
-          window.onload = function() {
-            window.print();
-          };
+          (function () {
+            function whenReady() {
+              var images = Array.prototype.slice.call(document.images || []);
+              var pending = images.map(function (img) {
+                if (img.complete) return Promise.resolve();
+                return new Promise(function (resolve) { img.onload = img.onerror = resolve; });
+              });
+              var fonts = (document.fonts && document.fonts.ready) ? document.fonts.ready : Promise.resolve();
+              return Promise.all([fonts].concat(pending));
+            }
+            window.addEventListener('load', function () {
+              whenReady().then(function () {
+                setTimeout(function () { window.focus(); window.print(); }, 150);
+              });
+            });
+            window.addEventListener('afterprint', function () {
+              setTimeout(function () { window.close(); }, 400);
+            });
+          })();
         </script>
       ` : ''}
     </body>
