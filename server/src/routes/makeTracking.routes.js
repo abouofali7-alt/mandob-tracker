@@ -675,7 +675,8 @@ router.get('/store-settings', verifyToken, async (req, res) => {
       default_barcode_printer: map.default_barcode_printer || '40x30',
       print_auto_print: map.print_auto_print !== undefined ? map.print_auto_print : '1',
       print_show_barcode: map.print_show_barcode !== undefined ? map.print_show_barcode : '1',
-      print_receipt_footer: map.print_receipt_footer || 'شكراً لتعاملكم معنا',
+      print_store_header: map.print_store_header !== undefined ? String(map.print_store_header) : '1',
+  print_receipt_footer: map.print_receipt_footer || 'شكراً لتعاملكم معنا',
       system_font: map.system_font || 'Cairo',
       system_theme: map.system_theme || 'light'
     };
